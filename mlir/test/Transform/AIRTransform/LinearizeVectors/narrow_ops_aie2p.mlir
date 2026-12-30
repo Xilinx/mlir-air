@@ -108,6 +108,124 @@ func.func @divf_scalable(%a: vector<[64]xf32>, %b: vector<[64]xf32>) -> vector<[
   return %0 : vector<[64]xf32>
 }
 
+// A value per row computed from bytes (zero-extended, scaled, compared,
+// chosen) and replicated across its row is computed on the replicated bytes:
+// AIE2P has no integer op on fewer than 512 bits, nor a register-wide
+// rewrite of ops on bytes.
+// CHECK-LABEL: @per_row_bytes
+// CHECK-NOT: vector<4xi16>
+// CHECK: vector.shuffle %{{.*}}, %{{.*}} [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3] : vector<4xi8>, vector<4xi8>
+// CHECK-DAG: arith.extsi %{{.*}} : vector<32xi8> to vector<32xi16>
+// CHECK-DAG: arith.muli %{{.*}}, %{{.*}} : vector<32xi16>
+// CHECK-DAG: arith.cmpi eq, %{{.*}}, %{{.*}} : vector<32xi16>
+// CHECK: arith.select %{{.*}}, %{{.*}}, %{{.*}} : vector<32xi1>, vector<32xbf16>
+// CHECK: arith.mulf %{{.*}}, %{{.*}} : vector<32xbf16>
+func.func @per_row_bytes(%s: vector<4xi8>, %x: vector<32xbf16>) -> vector<32xbf16> {
+  %c255 = arith.constant dense<255> : vector<4xi16>
+  %c128 = arith.constant dense<128> : vector<4xi16>
+  %nan = arith.constant dense<0x7FC0> : vector<4xbf16>
+  %e = arith.extsi %s : vector<4xi8> to vector<4xi16>
+  %z = arith.andi %e, %c255 : vector<4xi16>
+  %m = arith.muli %z, %c128 : vector<4xi16>
+  %b = arith.bitcast %m : vector<4xi16> to vector<4xbf16>
+  %n = arith.cmpi eq, %z, %c255 : vector<4xi16>
+  %v = arith.select %n, %nan, %b : vector<4xi1>, vector<4xbf16>
+  %r = vector.shuffle %v, %v [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3] : vector<4xbf16>, vector<4xbf16>
+  %y = arith.mulf %x, %r : vector<32xbf16>
+  return %y : vector<32xbf16>
+}
+
+// The nibbles of bytes widened to 16 bits (each byte replicated over two
+// lanes, shifted right by 0 and 4 and masked) are unpacked; another mask of
+// the same shift, of the nibble's low 3 bits, takes them from the nibbles.
+// CHECK-LABEL: @nibbles_of_bytes
+// CHECK-NOT: arith.shrui
+// CHECK: vector.bitcast %{{.*}} : vector<32xi8> to vector<64xi4>
+// CHECK: arith.extui %{{.*}} : vector<64xi4> to vector<64xi8>
+// CHECK: %[[F:.*]] = arith.extsi %{{.*}} : vector<32xi8> to vector<32xi16>
+// CHECK: %[[M:.*]] = arith.andi %[[F]], %{{.*}} : vector<32xi16>
+// CHECK: return %[[F]], %[[M]]
+func.func @nibbles_of_bytes(%b: vector<16xi8>) -> (vector<32xi16>, vector<32xi16>) {
+  %c255 = arith.constant dense<255> : vector<32xi16>
+  %c15 = arith.constant dense<15> : vector<32xi16>
+  %c7 = arith.constant dense<7> : vector<32xi16>
+  %sh = arith.constant dense<[0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4]> : vector<32xi16>
+  %r = vector.shuffle %b, %b [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15] : vector<16xi8>, vector<16xi8>
+  %e = arith.extsi %r : vector<32xi8> to vector<32xi16>
+  %z = arith.andi %e, %c255 : vector<32xi16>
+  %s = arith.shrui %z, %sh : vector<32xi16>
+  %n = arith.andi %s, %c15 : vector<32xi16>
+  %m = arith.andi %s, %c7 : vector<32xi16>
+  return %n, %m : vector<32xi16>, vector<32xi16>
+}
+
+// 64 nibbles of zero-extended bytes, one unpack's worth, are aievec.unpack.
+// The other mask of the shift, defined after it, is applied where it was.
+// CHECK-LABEL: @nibbles_of_bytes_64
+// CHECK-NOT: arith.shrui
+// CHECK: %[[U:.*]] = aievec.unpack %{{.*}} : vector<32xi8>, vector<64xi8>
+// CHECK: %[[F:.*]] = arith.extsi %[[U]] : vector<64xi8> to vector<64xi16>
+// CHECK: %[[C7:.*]] = arith.constant dense<7> : vector<64xi16>
+// CHECK: %[[M:.*]] = arith.andi %[[F]], %[[C7]] : vector<64xi16>
+// CHECK: return %[[F]], %[[M]]
+func.func @nibbles_of_bytes_64(%b: vector<32xi8>) -> (vector<64xi16>, vector<64xi16>) {
+  %c15 = arith.constant dense<15> : vector<64xi16>
+  %sh = arith.constant dense<[0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4]> : vector<64xi16>
+  %r = vector.shuffle %b, %b [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 24, 25, 25, 26, 26, 27, 27, 28, 28, 29, 29, 30, 30, 31, 31] : vector<32xi8>, vector<32xi8>
+  %e = arith.extui %r : vector<64xi8> to vector<64xi16>
+  %s = arith.shrui %e, %sh : vector<64xi16>
+  %n = arith.andi %s, %c15 : vector<64xi16>
+  %c7 = arith.constant dense<7> : vector<64xi16>
+  %m = arith.andi %s, %c7 : vector<64xi16>
+  return %n, %m : vector<64xi16>, vector<64xi16>
+}
+
+// A mask wider than a nibble keeps the shift.
+// CHECK-LABEL: @nibbles_of_bytes_wider_mask
+// CHECK: %[[S:.*]] = arith.shrui
+// CHECK: arith.extui %{{.*}} : vector<64xi4> to vector<64xi8>
+// CHECK: arith.andi %[[S]], %{{.*}} : vector<32xi16>
+func.func @nibbles_of_bytes_wider_mask(%b: vector<16xi8>) -> (vector<32xi16>, vector<32xi16>) {
+  %c15 = arith.constant dense<15> : vector<32xi16>
+  %c31 = arith.constant dense<31> : vector<32xi16>
+  %sh = arith.constant dense<[0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4]> : vector<32xi16>
+  %r = vector.shuffle %b, %b [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15] : vector<16xi8>, vector<16xi8>
+  %e = arith.extui %r : vector<32xi8> to vector<32xi16>
+  %s = arith.shrui %e, %sh : vector<32xi16>
+  %n = arith.andi %s, %c15 : vector<32xi16>
+  %m = arith.andi %s, %c31 : vector<32xi16>
+  return %n, %m : vector<32xi16>, vector<32xi16>
+}
+
+// Sign-extended bytes masked to 7 bits are not the bytes: their high nibbles
+// lose a bit, so the shifts stay.
+// CHECK-LABEL: @nibbles_of_bytes_masked_narrower
+// CHECK-NOT: xi4>
+// CHECK: arith.shrui
+func.func @nibbles_of_bytes_masked_narrower(%b: vector<16xi8>) -> vector<32xi16> {
+  %c127 = arith.constant dense<127> : vector<32xi16>
+  %c15 = arith.constant dense<15> : vector<32xi16>
+  %sh = arith.constant dense<[0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4]> : vector<32xi16>
+  %r = vector.shuffle %b, %b [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15] : vector<16xi8>, vector<16xi8>
+  %e = arith.extsi %r : vector<32xi8> to vector<32xi16>
+  %z = arith.andi %e, %c127 : vector<32xi16>
+  %s = arith.shrui %z, %sh : vector<32xi16>
+  %n = arith.andi %s, %c15 : vector<32xi16>
+  return %n : vector<32xi16>
+}
+
+// A compare of 16 i32 lanes reads 512 bits, a register's worth, though its
+// result is narrow: it is not moved below the shuffle replicating it.
+// CHECK-LABEL: @wide_operands_not_replicated
+// CHECK: arith.cmpi slt, %{{.*}}, %{{.*}} : vector<16xi32>
+// CHECK: vector.shuffle
+// CHECK-NOT: vector<32xi32>
+func.func @wide_operands_not_replicated(%a: vector<16xi32>, %b: vector<16xi32>) -> vector<32xi1> {
+  %c = arith.cmpi slt, %a, %b : vector<16xi32>
+  %r = vector.shuffle %c, %c [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15] : vector<16xi1>, vector<16xi1>
+  return %r : vector<32xi1>
+}
+
 module attributes {transform.with_named_sequence} {
   transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
     %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op

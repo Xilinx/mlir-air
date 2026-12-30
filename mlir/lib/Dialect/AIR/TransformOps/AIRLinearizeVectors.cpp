@@ -340,6 +340,31 @@ static Value traceLanes(Value v, SmallVector<int64_t> &lanes) {
   }
 }
 
+// The narrower integer `v` is an extension of: the operand of an extui or
+// extsi, or of an extsi masked to its width; null otherwise.
+static Value extendedFrom(Value v) {
+  Operation *op = v.getDefiningOp();
+  if (isa_and_present<arith::ExtUIOp, arith::ExtSIOp>(op))
+    return op->getOperand(0);
+  auto andOp = dyn_cast_if_present<arith::AndIOp>(op);
+  if (!andOp)
+    return nullptr;
+  for (auto [x, m] : {std::make_pair(andOp.getLhs(), andOp.getRhs()),
+                      std::make_pair(andOp.getRhs(), andOp.getLhs())}) {
+    SplatElementsAttr mask;
+    Operation *ext = x.getDefiningOp();
+    if (!isa_and_present<arith::ExtUIOp, arith::ExtSIOp>(ext) ||
+        !matchPattern(m, m_Constant(&mask)))
+      continue;
+    unsigned w = getElementTypeOrSelf(ext->getOperand(0).getType())
+                     .getIntOrFloatBitWidth();
+    if (mask.getSplatValue<APInt>() ==
+        APInt::getLowBitsSet(mask.getSplatValue<APInt>().getBitWidth(), w))
+      return ext->getOperand(0);
+  }
+  return nullptr;
+}
+
 // `(X >> [0, 4, 8, ...]) & 15` where lane l of X is word l / k of a vector
 // W (k 4-bit fields per word): the 4-bit fields of W in order. Rewritten as
 // `extsi(extui(bitcast(W) to i4) to i8)`, or aievec.unpack on AIE2P; AIE has
@@ -356,9 +381,9 @@ struct NibbleUnpackFromShifts : public OpRewritePattern<arith::AndIOp> {
     if (!vt || vt.getRank() != 1)
       return failure();
     auto elemTy = dyn_cast<IntegerType>(vt.getElementType());
-    if (!elemTy || elemTy.getWidth() <= 8 || elemTy.getWidth() % 4 != 0)
+    if (!elemTy || elemTy.getWidth() <= 8)
       return failure();
-    int64_t k = elemTy.getWidth() / 4, n = vt.getNumElements();
+    int64_t n = vt.getNumElements();
     // Constants may come reshaped or replicated: look through lane
     // permutations.
     auto constantOf = [](Value v, DenseIntElementsAttr &attr) {
@@ -377,6 +402,23 @@ struct NibbleUnpackFromShifts : public OpRewritePattern<arith::AndIOp> {
     Operation *shOp = shifted.getDefiningOp();
     if (!isa_and_present<arith::ShRSIOp, arith::ShRUIOp>(shOp))
       return failure();
+    SmallVector<int64_t> lanes;
+    Value words = traceLanes(shOp->getOperand(0), lanes);
+    // Narrower words extended: the fields are theirs. The shifts stay
+    // within them, so a sign extension's bits are masked off.
+    if (Value narrow = extendedFrom(words)) {
+      SmallVector<int64_t> inner;
+      words = traceLanes(narrow, inner);
+      for (int64_t &l : lanes)
+        l = inner[l];
+    }
+    auto wt = dyn_cast<VectorType>(words.getType());
+    auto wordTy =
+        wt ? dyn_cast<IntegerType>(wt.getElementType()) : IntegerType();
+    if (!wt || wt.isScalable() || !wordTy || wordTy.getWidth() <= 4 ||
+        wordTy.getWidth() % 4 != 0 || wordTy.getWidth() > elemTy.getWidth())
+      return failure();
+    int64_t k = wordTy.getWidth() / 4;
     // The shift amounts: a constant, possibly replicated by shuffles.
     SmallVector<int64_t> shiftLanes;
     Value shiftBase = traceLanes(shOp->getOperand(1), shiftLanes);
@@ -387,11 +429,6 @@ struct NibbleUnpackFromShifts : public OpRewritePattern<arith::AndIOp> {
       if (shifts[shiftLanes[l]].getZExtValue() !=
           static_cast<uint64_t>(4 * (l % k)))
         return failure();
-    SmallVector<int64_t> lanes;
-    Value words = traceLanes(shOp->getOperand(0), lanes);
-    auto wt = dyn_cast<VectorType>(words.getType());
-    if (!wt || wt.isScalable() || wt.getElementType() != elemTy)
-      return failure();
     for (int64_t l = 0; l < n; ++l)
       if (lanes[l] != l / k)
         return failure();
@@ -402,11 +439,34 @@ struct NibbleUnpackFromShifts : public OpRewritePattern<arith::AndIOp> {
 
     Location loc = andOp.getLoc();
     Type i8 = rewriter.getI8Type();
+    // (after the shift: every mask of it takes the fields)
+    rewriter.setInsertionPointAfter(shOp);
+    // The fields as `vt`, for this mask and any other of at most 4 bits of
+    // the same shift, which takes those bits of the fields.
+    auto finish = [&](Value fields8) {
+      Value wide = arith::ExtSIOp::create(rewriter, loc, vt, fields8);
+      for (OpOperand &use : llvm::make_early_inc_range(shOp->getUses())) {
+        auto other = dyn_cast<arith::AndIOp>(use.getOwner());
+        if (!other || other == andOp)
+          continue;
+        Value mask = other->getOperand(1 - use.getOperandNumber());
+        DenseIntElementsAttr bits;
+        if (!constantOf(mask, bits) || !bits.isSplat() ||
+            bits.getSplatValue<APInt>().ugt(15))
+          continue;
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPoint(other);
+        rewriter.replaceOpWithNewOp<arith::AndIOp>(other, wide, mask);
+      }
+      rewriter.replaceOp(andOp, wide);
+      if (shOp->use_empty())
+        rewriter.eraseOp(shOp);
+    };
     if (wt.getRank() != 1) {
-      wt = VectorType::get({wt.getNumElements()}, elemTy);
+      wt = VectorType::get({wt.getNumElements()}, wordTy);
       words = vector::ShapeCastOp::create(rewriter, loc, wt, words);
     }
-    int64_t wordBytes = elemTy.getWidth() / 8;
+    int64_t wordBytes = wordTy.getWidth() / 8;
 #if AIR_ENABLE_AIE
     // Exactly one unpack's worth of bytes: emit aievec.unpack itself, since
     // canonicalization folds the bitcast and extui spelling apart.
@@ -416,9 +476,7 @@ struct NibbleUnpackFromShifts : public OpRewritePattern<arith::AndIOp> {
           rewriter, loc, VectorType::get({n / 2}, i8), words);
       Value unpacked = xilinx::aievec::UnpackOp::create(
           rewriter, loc, VectorType::get({n}, i8), bytes);
-      rewriter.replaceOpWithNewOp<arith::ExtSIOp>(andOp, vt, unpacked);
-      if (shOp->use_empty())
-        rewriter.eraseOp(shOp);
+      finish(unpacked);
       return success();
     }
 #endif
@@ -441,10 +499,8 @@ struct NibbleUnpackFromShifts : public OpRewritePattern<arith::AndIOp> {
     Value lanesN =
         vector::ShuffleOp::create(rewriter, loc, unpacked, unpacked,
                                   llvm::to_vector(llvm::seq<int64_t>(0, n)));
-    // 0..15 in i8: sign and zero extension agree.
-    rewriter.replaceOpWithNewOp<arith::ExtSIOp>(andOp, vt, lanesN);
-    if (shOp->use_empty())
-      rewriter.eraseOp(shOp);
+    // (0..15 in i8: sign and zero extension agree)
+    finish(lanesN);
     return success();
   }
 };
@@ -566,22 +622,45 @@ struct SinkExtFBelowInsertIntoPoison
   }
 };
 
-// `shuffle(op(a, b), _)` reading only its first operand, for an f32
-// add/sub/mul on fewer than 16 lanes, as `op(shuffle(a, a), shuffle(b, b))`:
-// AIE2P has no f32 vector op that narrow, and such ops come from a value
-// computed once per row and replicated across it.
-struct SinkNarrowF32BelowShuffle : public OpRewritePattern<vector::ShuffleOp> {
+// `shuffle(op(a, b), _)` reading only its first operand, for an elementwise
+// op narrower than a register, as `op(shuffle(a, a), shuffle(b, b))`: such
+// ops come from a value computed once per row and replicated across it, and
+// AIE2P has none that narrow. They are an f32 add/sub/mul on fewer than 16
+// lanes, and any elementwise op on integers (comparisons, choices and
+// conversions from or to them included) on fewer than 512 bits: 8-bit
+// elements, which no register-wide rewrite takes, among them.
+struct SinkNarrowBelowShuffle : public OpRewritePattern<vector::ShuffleOp> {
   using OpRewritePattern<vector::ShuffleOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(vector::ShuffleOp shuffle,
                                 PatternRewriter &rewriter) const override {
     Operation *op = shuffle.getV1().getDefiningOp();
-    if (!isa_and_present<arith::AddFOp, arith::SubFOp, arith::MulFOp>(op))
+    if (!op || !op->hasTrait<OpTrait::Elementwise>() ||
+        op->getNumResults() != 1)
       return failure();
-    auto vt = cast<VectorType>(op->getResult(0).getType());
+    auto vt = dyn_cast<VectorType>(op->getResult(0).getType());
+    if (!vt || vt.getRank() != 1 || vt.isScalable())
+      return failure();
     int64_t n1 = vt.getNumElements();
-    if (!vt.getElementType().isF32() || n1 >= 16 ||
-        llvm::any_of(shuffle.getMask(), [&](int64_t m) { return m >= n1; }))
+    if (llvm::any_of(shuffle.getMask(), [&](int64_t m) { return m >= n1; }))
+      return failure();
+    auto isInt = [](Value v) {
+      return isa<IntegerType>(getElementTypeOrSelf(v.getType()));
+    };
+    bool narrowF32 = isa<arith::AddFOp, arith::SubFOp, arith::MulFOp>(op) &&
+                     vt.getElementType().isF32() && n1 < 16;
+    // The result and every operand fewer than 512 bits.
+    auto narrow = [&](Type t) {
+      Type e = getElementTypeOrSelf(t);
+      return e.isIntOrFloat() && n1 * e.getIntOrFloatBitWidth() < 512;
+    };
+    bool narrowInt =
+        (isInt(op->getResult(0)) || llvm::any_of(op->getOperands(), isInt)) &&
+        narrow(vt) && llvm::all_of(op->getOperands(), [&](Value v) {
+          auto ot = dyn_cast<VectorType>(v.getType());
+          return ot && ot.getShape() == vt.getShape() && narrow(ot);
+        });
+    if (!narrowF32 && !narrowInt)
       return failure();
     SmallVector<Value> wide;
     for (Value operand : op->getOperands())
@@ -1275,7 +1354,7 @@ transform::LinearizeVectorsOp::apply(transform::TransformRewriter &rewriter,
     unpackPatterns.add<SplitWideElementwise>(ctx, getF32Lanes());
     unpackPatterns.add<MulAddToFMA>(ctx, getContract(), /*benefit=*/2);
     unpackPatterns.add<SinkExtFBelowShuffle>(ctx, /*benefit=*/2);
-    unpackPatterns.add<SinkNarrowF32BelowShuffle>(ctx, /*benefit=*/2);
+    unpackPatterns.add<SinkNarrowBelowShuffle>(ctx, /*benefit=*/2);
     unpackPatterns.add<TransposedSpreadToShuffle>(ctx, /*benefit=*/3);
     vector::ExtractStridedSliceOp::getCanonicalizationPatterns(unpackPatterns,
                                                                ctx);

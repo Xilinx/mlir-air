@@ -2075,17 +2075,22 @@ def LinearizeVectorsOp : Op<Transform_Dialect, "air.linearize_vectors",
        reshaped with `vector.shape_cast`; transfers, contractions and loops
        keep their n-D types.
     3. Rank-1 rewrites:
-       - `(x >> [0, 4, 8, ...]) & 15` on 16- or 32-bit words, where lane l
-         of `x` is word `l / k` of one vector (`k` fields per word), is
-         unpacked as `vector.bitcast` to i4 and `arith.extui`, or with
-         `aievec.unpack` on AIE2P when it is exactly 64 or 128 fields;
+       - `(x >> [0, 4, 8, ...]) & 15` on 16- or 32-bit lanes, where lane l
+         of `x` is word `l / k` of one vector (`k` fields per word), the
+         words its lanes or narrower ones extended to them (bytes, two
+         fields each), is unpacked as `vector.bitcast` to i4 and
+         `arith.extui`, or with `aievec.unpack` on AIE2P when it is exactly
+         64 or 128 fields; another mask of at most 4 bits of the same shift
+         takes those bits of the fields;
        - an f32 `addf(mulf(a, b), c)` with `a` and `b` widened from bf16
          becomes `vector.fma`, when both ops carry the `contract` fast-math
          flag or `contract` is set here: contraction drops the product's
          rounding;
        - elementwise float ops wider than the native width are halved until
          they fit: 32 lanes for bf16, `f32_lanes` for ops on f32;
-       - an f32 add, sub or mul on fewer than 16 lanes whose result is only
+       - an f32 add, sub or mul on fewer than 16 lanes, or an elementwise
+         op on integers (comparisons, choices and conversions from or to
+         them included) on fewer than 512 bits, whose result is only
          replicated (a value per row, broadcast across the row) is done on
          replicated operands instead;
        - a strided rank-1 read that is in bounds is read element by element.
