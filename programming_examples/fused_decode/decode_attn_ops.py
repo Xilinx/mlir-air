@@ -592,12 +592,16 @@ def kv_blk(s, v, y, l, blk, rtp, sc, m_last=None, tok=None):
     rescale is rounded first; the product is then added to it, or with
     seeded accumulated onto it. A block whose corrections are all exactly 1
     skips the rescale. A block past the context is skipped. tok is the
-    score buffer's (full, empty) pair, held for the copy out of s -- or for
-    the call, when kv_blk is a function."""
+    score buffer's (full, empty) pair, held for the copy out of s."""
     if sc.outline:
         assert m_last is None and sc.lut
-        with handoff(tok):
-            _outlined("kv_blk", kv_blk, sc, s, v, y, l, blk, rtp)
+        # The copy is inside the function, behind the block's guards, and a
+        # token is not a function argument.
+        if tok:
+            raise NotImplementedError(
+                "kv_blk takes no token when it is a function (outline=True)"
+            )
+        _outlined("kv_blk", kv_blk, sc, s, v, y, l, blk, rtp)
         return
     dh, kv, rows, sn = sc.dh, sc.kv, sc.rows, sc.sn
     tile = rows * 8

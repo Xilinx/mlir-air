@@ -2198,11 +2198,17 @@ static LogicalResult lowerCountingTokens(AIE::DeviceOp aie_device,
   // producer lock's init.
   llvm::SmallDenseSet<Value> aliases;
   air::collectBufferAliases(sharedBuffer.getResult(), aliases);
+  // A cascade transfer is the core's own access, not its DMA's: its acquire
+  // and release stay with the core.
   SmallVector<air::ChannelInterface> transfers;
   aie_device.walk([&](air::ChannelInterface chan) {
-    if (chan->getParentOfType<AIE::CoreOp>() &&
-        aliases.contains(chan.getMemref()))
-      transfers.push_back(chan);
+    if (!chan->getParentOfType<AIE::CoreOp>() ||
+        !aliases.contains(chan.getMemref()))
+      return;
+    auto decl = air::getChannelDeclarationThroughSymbol(chan);
+    if (decl && decl.getChannelType() == "npu_cascade")
+      return;
+    transfers.push_back(chan);
   });
   // Each core's accesses to the buffer, and its acquires and releases.
   SmallVector<BufferAccess> accesses;
@@ -2285,7 +2291,10 @@ static LogicalResult lowerCountingTokens(AIE::DeviceOp aie_device,
            tokenReaches(rel, other.op)) &&
           !llvm::any_of(coreTokenOps, [&](Operation *op) {
             return op != acq && tokenOf(op) == tokenOf(rel) &&
-                   isa<air::TokenAcquireOp>(op) && tokenReaches(op, other.op);
+                   isa<air::TokenAcquireOp>(op) &&
+                   (tokenReaches(chan.getOperation(), op) ||
+                    tokenReaches(rel, op)) &&
+                   tokenReaches(op, other.op);
           })) {
         InFlightDiagnostic d = chan->emitOpError(
             "becomes a DMA transfer of a buffer with counting tokens, which "
@@ -3543,6 +3552,18 @@ LogicalResult createAIEModulesAndOutlineCores(
   // This includes both local L1 buffers (used by single herd) and shared L1
   // buffers (used by multiple herds for inter-herd communication).
   std::vector<Value> sharedL1Memrefs;
+  // The buffer a herd's token operand is bound to, under any views of it.
+  auto tokenBuffer = [](Value operand) -> Value {
+    auto t = operand.getDefiningOp<air::TokenAllocOp>();
+    if (!t)
+      return nullptr;
+    Value m = t.getMemref();
+    while (auto view = m.getDefiningOp<ViewLikeOpInterface>())
+      m = view.getViewSource();
+    if (!m.getDefiningOp() || !air::isL1(cast<MemRefType>(m.getType())))
+      return nullptr;
+    return m;
+  };
   for (auto &p : aie_modules) {
     auto h = std::get<1>(p);
     for (unsigned i = 0; i < h.getNumKernelOperands(); i++) {
@@ -3556,6 +3577,11 @@ LogicalResult createAIEModulesAndOutlineCores(
         continue;
       push_back_if_unique<Value>(sharedL1Memrefs, oper);
     }
+    // A herd that orders its work with a buffer's counting tokens but does
+    // not take the buffer itself still shares it.
+    for (unsigned i = 0; i < h.getNumKernelOperands(); i++)
+      if (Value m = tokenBuffer(h.getKernelOperand(i)))
+        push_back_if_unique<Value>(sharedL1Memrefs, m);
   }
 
   // Map each L1 memref alloc to the set of cores that use it
@@ -3594,6 +3620,9 @@ LogicalResult createAIEModulesAndOutlineCores(
         continue;
       sharedL1AllocsToHerdMap[oper.getDefiningOp()].insert(h);
     }
+    for (unsigned i = 0; i < h.getNumKernelOperands(); i++)
+      if (Value m = tokenBuffer(h.getKernelOperand(i)))
+        sharedL1AllocsToHerdMap[m.getDefiningOp()].insert(h);
   }
 
   // Process L1 memrefs: distinguish between local and shared cases.
