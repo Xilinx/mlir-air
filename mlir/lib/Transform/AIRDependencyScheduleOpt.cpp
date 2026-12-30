@@ -12028,17 +12028,35 @@ private:
       return nullptr;
     auto defOp = index.getDefiningOp();
     if (defOp) {
-      SetVector<Value> opers = getOperandsToOpOrExecute(defOp);
-      for (auto oper : opers) {
+      IRMapping zeroed;
+      for (auto oper : getOperandsToOpOrExecute(defOp)) {
         auto herdOp = air::getHerdArgOwner(oper);
         if (!herdOp)
           continue;
         rewriter.setInsertionPointToStart(&herdOp.getBody().front());
-        Value constZero = arith::ConstantIndexOp::create(
-            rewriter, rewriter.getUnknownLoc(), 0);
-        defOp->replaceUsesOfWith(oper, constZero);
+        zeroed.map(oper, arith::ConstantIndexOp::create(
+                             rewriter, rewriter.getUnknownLoc(), 0));
+      }
+      if (zeroed.getValueMap().empty())
+        return nullptr;
+      // The offset may have other users -- a transfer of another buffer, say
+      // -- whose accesses do not shrink: zero the tile indices in a copy of
+      // its definition, which only this access uses.
+      if (isMemoryEffectFree(defOp) ||
+          (isa<air::ExecuteOp>(defOp) &&
+           llvm::all_of(
+               cast<air::ExecuteOp>(defOp).getChildOps(),
+               [](Operation &op) { return isMemoryEffectFree(&op); }))) {
+        rewriter.setInsertionPointAfter(defOp);
+        Operation *copy = rewriter.clone(*defOp, zeroed);
+        return copy->getResult(cast<OpResult>(index).getResultNumber());
+      }
+      // A definition with effects cannot be duplicated; it is rewritten in
+      // place, and so are its other users.
+      for (auto [oper, zero] : zeroed.getValueMap()) {
+        defOp->replaceUsesOfWith(oper, zero);
         for (auto &reg : defOp->getRegions())
-          replaceAllUsesInRegionWith(oper, constZero, reg);
+          replaceAllUsesInRegionWith(oper, zero, reg);
       }
     } else if (auto herdOp = air::getHerdArgOwner(index)) {
       rewriter.setInsertionPointToStart(&herdOp.getBody().front());
