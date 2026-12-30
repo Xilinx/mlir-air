@@ -102,6 +102,7 @@ is wrong; the replacement is pending or recorded).
 | D87 | `air.refeed_count = N` on an L2 get (into memory space 1) is N receives of its pattern into the same place, in order, its token firing after the last: the loop of N gets `air-opt-memtile-dma-bds` folds, keeping N; the memtile's descriptor repeats for them, so the lowering does not count it. The channel's count does not apply to a get. A count on a get outside L2 is refused (a core takes its lock once). Replaces D61's "a get is unaffected" for a get's own count | ✅ 2026-12-25 ("option 1, reuse air.refeed_count") | `Instance.channelInstance` | `Chan.*` theorems (the receives are ordinary transfers) |
 | D88 | Refinement of D22, upstream semantics: `vector.transfer_read` reads its memref and writes none (upstream `MemoryEffects::Read`); its result stays opaque. Its footprint reads the whole buffer, as D22's other ops do; `vector.transfer_write` stays a D22 op (reads and writes its memref) | upstream semantics; no AIR decision involved | `writtenBuffers` | footprints |
 | D89 | A host chain: an `air.channel.issue` marked `air.host_chain`, with the channel ops tagged `air.host_chain = i`, its `issue_id`. Unlike D54, one issue serves every transfer of those ops in its launch instance: each takes the issue's `length` as D54 (3) says, and moves no element before the issue has run. One such issue per id and launch instance; its `count`, when given, is the number of those transfers, and any other number is an error. One id is a host chain's or D54's, not both | ✅ 2026-12-29 ("write it", after the host-chain draft) | `Instance.issueInstance`, `Instance.channelInstance`, pairing in `analyzeChannels` | `Chan.*` theorems (the issue is an event; each transfer waits for it) |
+| D90 | A counting token bound to a buffer: `air.token.alloc %m {init = n}` (`!air.token`), taken by `air.token.acquire %t {amount = v}` (waits until the count is at least v, then subtracts v) and given back by `air.token.release %t {amount = v}` (adds v), each sync (blocking) or async (its token fires once done). A token's acquires are ordered by tokens, and so are its releases (else an error, as D33); each acquire then waits for the release after which the initial count and the amounts released cover the amounts acquired up to it. Everything ordered before that release is ordered before everything ordered after the acquire, as by a token path (as AIE locks do: a core runs in program order, T1, T4). An acquire never covered, or a cycle of waits, deadlocks. Device: `%m` and every core and DMA using its tokens must be adjacent tiles on npu1/npu2, else a compile error (D47) | ✅ 2026-12-29 ("all three agreed": separate acquire/release ops; `!air.token` from `air.token.alloc` bound to a memref; acquires ordered, releases ordered) | `Instance` (`air.token.*` events), `IProgram.withTokens` (pairing, waits, renumbering) | `Chan.*` theorems (the waits are graph edges) |
 | D80 | `scf.parallel`, `scf.forall` and `affine.parallel` mean what upstream says: the iterations may run in any order, overlapping or one at a time (D27 said all at once). Run one at a time in an order, each iteration waits for the blocking ops of the iterations before it, so a program must complete in every such order: a blocking op that needs an event of another iteration of a loop it is in, or of another loop's iteration that in turn waits, deadlocks in some order. Concurrency is only `air.herd`'s and `air.segment`'s (D37) | ✅ 2026-12-10 (from the upstream-draft review: AIR's loops follow upstream's meaning) | `Veir.Air.Permute` (`serialize`, `Gss`, `gssOkB`), `Exe/AirVeir.lean` (`d80Lines`) | `Chan.d80_free`, `Chan.d80_free_chunked`, `Chan.d80_deadlock`, `Chan.d80_deadlock_chunked`, `Chan.serialize_completes` |
 
 ## D1. Blocking `air.wait_all` ✅
@@ -765,3 +766,59 @@ transfer's issue, and starts it with a repeat count. In AIR, one `air.channel.is
 The model checks `count` when it pairs the transfers with the issue, so the count must be known
 before running (`--args`); otherwise the function is refused, and a loop template does not cover a
 host chain yet. Test: `formal/test/d89.mlir`.
+
+## D90. A counting token bound to a buffer (✅ 2026-12-29)
+
+Cores of one herd that hand a buffer allocated outside the herd to each other (one writes it, the
+next reads it, in turn) had no way to say so in AIR: tokens do not cross between the cores of a
+herd, and a channel moves data, it does not order other accesses (D82). `air-to-aie` inferred
+producer/consumer locks for such buffers from the cores' accesses. D90 states the hand-over in the
+program, as the hardware does it (AIE locks, T1 in `AIE_SEMANTICS.md`):
+
+```mlir
+%buf   = memref.alloc() : memref<192xbf16, 2 : i32>
+%full  = air.token.alloc %buf {init = 0} : memref<192xbf16, 2 : i32> -> !air.token
+%empty = air.token.alloc %buf {init = 1} : memref<192xbf16, 2 : i32> -> !air.token
+air.herd ... args(%b=%buf, %f=%full, %e=%empty) ... {
+  // the writing core, each trip
+  air.token.acquire %e
+  func.call @produce(%b)
+  air.token.release %f
+  // the reading core, each trip
+  air.token.acquire %f
+  func.call @consume(%b, ...)
+  air.token.release %e
+}
+```
+
+1. `air.token.alloc %m {init = n}` is a counter bound to the buffer `%m`, starting at n. It is created
+   outside the herds that use it and passed to them through `args`; every core sees the same counter.
+2. `air.token.acquire %t {amount = v}` waits until the count is at least v, then subtracts v;
+   `air.token.release %t {amount = v}` adds v. `amount` defaults to 1. Without a result each is
+   blocking, in program order (D81); with one, it is async and its token fires once it is done.
+3. A token's acquires are totally ordered by tokens (program order of synchronous ops included), and
+   so are its releases; otherwise the program is an error, as two endpoints of one subchannel are
+   (D33). The j-th acquire then waits for one release: the first after which the initial count plus
+   the amounts released cover the amounts acquired up to and including the j-th.
+4. Everything ordered before that release is ordered before everything ordered after the acquire,
+   on every buffer, as a token path from the release to the acquire would order it (decided
+   2026-12-29, "remove it, follow the hardware": an AIE core runs in program order, so what it did
+   before releasing a lock is done before another core's acquire of that lock returns, T1, T4).
+   `%m` decides where the token lives (point 6), not what it orders.
+5. An acquire that the releases never cover waits forever, and so do acquires and releases that wait
+   for each other in a cycle: the program deadlocks. The count left at the end is not constrained.
+6. Device (D47's device part): `%m`'s tile and every core and DMA acquiring or releasing its tokens
+   must be adjacent tiles of an npu1/npu2 device; otherwise the compiler reports an error. npu3 has
+   no shared L1.
+
+Several writers of one buffer and one reader: one pair of tokens per writer, and the reader taking
+each writer's part on its own (for a DMA, one transfer per part, each between that writer's acquire
+and release). One pair shared by the writers is refused by point 3, and rightly: a count does not
+say who released it, so a writer that runs ahead takes a second turn and writes its part again
+before the reader has read the first.
+
+The model (`IProgram.withTokens`) pairs each acquire with its release after instantiation, adds the
+wait as an edge (point 4), and numbers the events again in an order of the new graph (the channel
+model needs every edge to point forward). Not yet: tokens in a loop template (refused); points 3 and
+5 are reported as errors, not as proven verdicts. Test:
+`formal/test/d90.mlir`.
