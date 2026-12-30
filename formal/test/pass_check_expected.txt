@@ -705,6 +705,9 @@
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_overlap.mlir#3 @keep_attrs_execute: fragment
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_overlap.mlir#4 @keep_attrs_plain: fragment
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_shared.mlir#0: unchanged
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_shared_offset.mlir#0 @copy_blocks: outcome differs in opaque values
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_shared_offset.mlir#1 @copy_blocks_async: outcome differs in opaque values
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_shared_offset.mlir#2 @loop_offset_async: outcome differs in opaque values
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_slots.mlir#0: unchanged
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_subview_loop.mlir#0 @strided_slices: ok
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_subview_loop.mlir#1 @overlapping_windows: ok

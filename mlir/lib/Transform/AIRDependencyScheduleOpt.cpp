@@ -12042,12 +12042,23 @@ private:
       // The offset may have other users -- a transfer of another buffer, say
       // -- whose accesses do not shrink: zero the tile indices in a copy of
       // its definition, which only this access uses.
-      if (isMemoryEffectFree(defOp) ||
-          (isa<air::ExecuteOp>(defOp) &&
-           llvm::all_of(
-               cast<air::ExecuteOp>(defOp).getChildOps(),
-               [](Operation &op) { return isMemoryEffectFree(&op); }))) {
-        rewriter.setInsertionPointAfter(defOp);
+      rewriter.setInsertionPointAfter(defOp);
+      // An air.execute's body is copied out of it rather than the execute
+      // itself, which would give a token no consumer waits for. The body has
+      // no effects, so it needs no ordering.
+      if (auto exec = dyn_cast<air::ExecuteOp>(defOp);
+          exec && llvm::all_of(exec.getChildOps(), [](Operation &op) {
+            return isMemoryEffectFree(&op);
+          })) {
+        for (Operation &op : exec.getChildOps()) {
+          if (auto term = dyn_cast<air::ExecuteTerminatorOp>(op))
+            // Result 0 is the token; result k + 1 is the terminator's k.
+            return zeroed.lookupOrDefault(
+                term->getOperand(cast<OpResult>(index).getResultNumber() - 1));
+          rewriter.clone(op, zeroed);
+        }
+      }
+      if (!isa<air::ExecuteOp>(defOp) && isMemoryEffectFree(defOp)) {
         Operation *copy = rewriter.clone(*defOp, zeroed);
         return copy->getResult(cast<OpResult>(index).getResultNumber());
       }

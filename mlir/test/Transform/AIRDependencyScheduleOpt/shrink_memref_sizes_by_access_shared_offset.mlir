@@ -17,11 +17,11 @@
 // CHECK: air.dma_memcpy_nd (%{{.*}}[] [] [], %{{.*}}[%[[OFF]]] [2] [1])
 // CHECK: vector.transfer_write %{{.*}}, %{{.*}}[%c0] {{.*}} memref<2xi32, 2>
 // CHECK: vector.transfer_read %{{.*}}[%c0], {{.*}} memref<2xi32, 2>
-func.func @copy_blocks(%src: memref<4xi32>, %dst: memref<2x2xi32, 2>) {
+func.func @copy_blocks(%src: memref<4xi32>, %dst: memref<4xi32>) {
   %c1 = arith.constant 1 : index
   %c2 = arith.constant 2 : index
   air.herd @workers tile (%x, %y) in (%nx=%c2, %ny=%c1)
-      args(%a=%src, %b=%dst) : memref<4xi32>, memref<2x2xi32, 2> {
+      args(%a=%src, %b=%dst) : memref<4xi32>, memref<4xi32> {
     %c0 = arith.constant 0 : index
     %step = arith.constant 2 : index
     %pad = arith.constant 0 : i32
@@ -32,7 +32,8 @@ func.func @copy_blocks(%src: memref<4xi32>, %dst: memref<2x2xi32, 2>) {
     %data = vector.transfer_read %stage[%c0], %pad {in_bounds = [true]} : memref<2xi32, 2>, vector<2xi32>
     vector.transfer_write %data, %tmp[%off] {in_bounds = [true]} : vector<2xi32>, memref<4xi32, 2>
     %out = vector.transfer_read %tmp[%off], %pad {in_bounds = [true]} : memref<4xi32, 2>, vector<2xi32>
-    vector.transfer_write %out, %b[%x, %c0] {in_bounds = [true]} : vector<2xi32>, memref<2x2xi32, 2>
+    vector.transfer_write %out, %stage[%c0] {in_bounds = [true]} : vector<2xi32>, memref<2xi32, 2>
+    air.dma_memcpy_nd (%b[%off] [2] [1], %stage[] [] []) : (memref<4xi32>, memref<2xi32, 2>)
     memref.dealloc %tmp : memref<4xi32, 2>
     memref.dealloc %stage : memref<2xi32, 2>
   }
@@ -49,11 +50,11 @@ func.func @copy_blocks(%src: memref<4xi32>, %dst: memref<2x2xi32, 2>) {
 // CHECK-NEXT: arith.muli
 // CHECK: air.dma_memcpy_nd async {{.*}}, %{{.*}}[%[[OFF]]] [2] [1])
 // CHECK-NOT: [%[[OFF]]] {in_bounds
-func.func @copy_blocks_async(%src: memref<4xi32>, %dst: memref<2x2xi32, 2>) {
+func.func @copy_blocks_async(%src: memref<4xi32>, %dst: memref<4xi32>) {
   %c1 = arith.constant 1 : index
   %c2 = arith.constant 2 : index
   %0 = air.herd @workers async tile (%x, %y) in (%nx=%c2, %ny=%c1)
-      args(%a=%src, %b=%dst) : memref<4xi32>, memref<2x2xi32, 2> {
+      args(%a=%src, %b=%dst) : memref<4xi32>, memref<4xi32> {
     %c0 = arith.constant 0 : index
     %step = arith.constant 2 : index
     %pad = arith.constant 0 : i32
@@ -82,13 +83,79 @@ func.func @copy_blocks_async(%src: memref<4xi32>, %dst: memref<2x2xi32, 2>) {
       air.execute_terminator %v : vector<2xi32>
     }
     %t6 = air.execute [%t5] {
-      vector.transfer_write %out, %b[%x, %c0] {in_bounds = [true]} : vector<2xi32>, memref<2x2xi32, 2>
+      vector.transfer_write %out, %stage[%c0] {in_bounds = [true]} : vector<2xi32>, memref<2xi32, 2>
     }
+    %t9 = air.dma_memcpy_nd async [%t6] (%b[%off] [2] [1], %stage[] [] []) : (memref<4xi32>, memref<2xi32, 2>)
     %t7 = air.execute [%t5] {
       memref.dealloc %tmp : memref<4xi32, 2>
     }
-    %t8 = air.execute [%t3] {
+    %t8 = air.execute [%t9] {
       memref.dealloc %stage : memref<2xi32, 2>
+    }
+  }
+  return
+}
+
+// -----
+
+// An offset in an air.execute that stays non-constant once the tile index is
+// 0 (x * 2 + i over a loop): the execute's body is copied out of it, so the
+// shrunk buffer's accesses read a value that needs no token, and the transfer
+// keeps the original. The copy folds to the loop index.
+
+// CHECK-LABEL: func.func @loop_offset_async
+// CHECK: scf.for %[[I:[a-z0-9_]+]] =
+// CHECK: %{{.*}}, %[[OFF:.*]] = air.execute
+// CHECK-NOT: air.execute {{.*}}-> (index)
+// CHECK: air.dma_memcpy_nd async {{.*}}, %{{.*}}[%[[OFF]]] [1] [1])
+// CHECK: vector.transfer_write %{{.*}}, %{{.*}}[%[[I]]] {{.*}} memref<2xi32, 2>
+func.func @loop_offset_async(%src: memref<4xi32>, %dst: memref<4xi32>) {
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %0 = air.herd @workers async tile (%x, %y) in (%nx=%c2, %ny=%c1)
+      args(%a=%src, %b=%dst) : memref<4xi32>, memref<4xi32> {
+    %c0 = arith.constant 0 : index
+    %c1_0 = arith.constant 1 : index
+    %step = arith.constant 2 : index
+    %pad = arith.constant 0 : i32
+    %t1, %stage = air.execute -> (memref<1xi32, 2>) {
+      %alloc = memref.alloc() : memref<1xi32, 2>
+      air.execute_terminator %alloc : memref<1xi32, 2>
+    }
+    %t2, %tmp = air.execute -> (memref<4xi32, 2>) {
+      %alloc = memref.alloc() : memref<4xi32, 2>
+      air.execute_terminator %alloc : memref<4xi32, 2>
+    }
+    %w = air.wait_all async [%t1, %t2]
+    %1 = scf.for %i = %c0 to %step step %c1_0 iter_args(%dep = %w) -> (!air.async.token) {
+      %t0, %off = air.execute [%dep] -> (index) {
+        %m = arith.muli %x, %step : index
+        %s = arith.addi %m, %i : index
+        air.execute_terminator %s : index
+      }
+      %2 = air.dma_memcpy_nd async [%t0] (%stage[] [] [], %a[%off] [1] [1]) : (memref<1xi32, 2>, memref<4xi32>)
+      %t3, %data = air.execute [%2] -> (vector<1xi32>) {
+        %v = vector.transfer_read %stage[%c0], %pad {in_bounds = [true]} : memref<1xi32, 2>, vector<1xi32>
+        air.execute_terminator %v : vector<1xi32>
+      }
+      %t4 = air.execute [%t3] {
+        vector.transfer_write %data, %tmp[%off] {in_bounds = [true]} : vector<1xi32>, memref<4xi32, 2>
+      }
+      %t5, %back = air.execute [%t4] -> (vector<1xi32>) {
+        %v = vector.transfer_read %tmp[%off], %pad {in_bounds = [true]} : memref<4xi32, 2>, vector<1xi32>
+        air.execute_terminator %v : vector<1xi32>
+      }
+      %t6 = air.execute [%t5] {
+        vector.transfer_write %back, %stage[%c0] {in_bounds = [true]} : vector<1xi32>, memref<1xi32, 2>
+      }
+      %t9 = air.dma_memcpy_nd async [%t6] (%b[%off] [1] [1], %stage[] [] []) : (memref<4xi32>, memref<1xi32, 2>)
+      scf.yield %t9 : !air.async.token
+    }
+    %t7 = air.execute [%1] {
+      memref.dealloc %tmp : memref<4xi32, 2>
+    }
+    %t8 = air.execute [%1] {
+      memref.dealloc %stage : memref<1xi32, 2>
     }
   }
   return
