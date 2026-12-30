@@ -15,6 +15,11 @@ stage 0 finishes the softmax division, packs O and sends it out. Scores are in l
 The cores' kernels are generated assembly in fa_bfp16.o (kernels_bfp16/fa_gen): the 64 x 64 x 64 bfp16 GEMMs, the
 softmax sweeps, the O rescale, merge, pack and zero fill, the causal mask and the cascade copies; the per-row
 arithmetic between them is air.api code.
+
+Each kv-head step's K|V blocks of a stage are loaded into a memtile once and relayed to every q pass, while they
+fit a memtile buffer (head dim 128: up to 6144 keys); past that each q pass streams them from DDR again, in windows
+through two memtile buffers (bodies: STREAM). Tensors laid out for many rows (rows) take a transfer per head where a
+head's stride would be past a shim buffer descriptor's (bodies: SPLIT).
 """
 
 import sys
@@ -195,6 +200,42 @@ def bodies(
     WB = window // lkp if window else None  # the window in key blocks
     CPS = lk // lkp // NS  # K|V blocks per stage
     NB = 2 * CPS  # K and V^T operands per stage
+    # Past what one memtile buffer holds (and one buffer descriptor moves, 2^17 words) a stage's K|V blocks are not
+    # kept for every q pass: each q pass streams them from DDR again, in windows of KW blocks through two memtile
+    # buffers, every pass the same blocks [CL, CH) (those its first pass's window starts at to those its last pass
+    # reaches); a core takes them all and skips the ones outside its q block's view
+    STREAM = NB * QW > 7 * 64 * 1024
+    if STREAM:
+        CL = max(0, (LX0 - WB // NS) // 2 * 2) if WB else 0
+        CH = ((LX1 - 1) // 2 + 1) * 2 if causal else CPS
+        # the window: the most blocks two buffers of a memtile hold that divide the span, an even number of
+        # windows when one does (the buffers alternate), else one buffer
+        kw_max = (7 * 64 * 1024) // (2 * 2 * QW)
+        fits = [w for w in range(1, kw_max + 1) if (CH - CL) % w == 0]
+        even = [w for w in fits if (CH - CL) // w % 2 == 0]
+        KW = max(even or fits)
+        NWIN, PING = (CH - CL) // KW, bool(even)
+    # The head strides of qp's and kvp's transfers below grow with the rows the tensors hold; past 7/8 of a shim
+    # buffer descriptor's stride range (2^20 words) each head's (each step's) blocks go in a transfer of its own
+    nbl = rows // lkp
+    # the strides of qp's axes j and g and kvp's axis g, those that have more than one element
+    if HB > 1:  # j over gqa, g over G
+        strides = [nbl * QW] if gqa > 1 else []
+        strides += [gqa * nbl * QW, H * nbl * 2 * QW] if G > 1 else []
+    else:  # j over NJ, g over NG
+        strides = [nbl * BW] if NJ > 1 else []
+        strides += (
+            [H * NJ * nbl * BW, nbl * 2 * BW * (1 if gqa > 1 else H)] if NG > 1 else []
+        )
+    SPLIT = max(strides, default=0) > 7 * 2**19
+    # A SPLIT transfer still takes a step's q heads j (HB == 1) at a stride of
+    # nbl * BW: past the range, they would need a transfer each in the order
+    # the herd takes them (lx, j), which this does not issue
+    if HB == 1 and NJ > 1 and nbl * BW > 7 * 2**19:
+        raise ValueError(
+            f"flash_attn_bfp16: {rows} rows at head dim {hd} put a step's q heads "
+            "past a shim buffer descriptor's stride range"
+        )
 
     def nch(
         lx,
@@ -226,48 +267,109 @@ def bodies(
 
     qp, kvp, pa = t.qp, t.kvp, t.pa
 
+    def q_puts(u, x):
+        """qp's blocks of instance u's q heads for column x, in the order the herd takes them (step, q pass, head
+        j): one transfer, or with SPLIT or STREAM one per step."""
+        per_step = SPLIT or STREAM
+        if HB == 1:
+            # heads g*H*NJ + u*NJ + j, q block lx*NQ + x, walked (g, lx, j)
+            v = qp.reshape(NG, H, NJ, NLXA, NQ, BW)
+            gs = [slice(g, g + 1) for g in range(NG)] if per_step else [slice(None)]
+            return [
+                v[g, u : u + 1, :, LX0:LX1, x : x + 1, :].transpose(0, 1, 3, 2, 4, 5)
+                for g in gs
+            ]
+        # instance u's heads (q_order), q block lx*NQ + x, walked (j, g, lx)
+        v = qp.reshape(H, G, gqa, NLXA, NQ, QW)
+        if not per_step:
+            return [
+                v[u : u + 1, :, :, LX0:LX1, x : x + 1, :].transpose(2, 1, 0, 3, 4, 5)
+            ]
+        return [
+            v[u : u + 1, g : g + 1, j : j + 1, LX0:LX1, x : x + 1, :].transpose(
+                2, 1, 0, 3, 4, 5
+            )
+            for j in range(gqa)
+            for g in range(G)
+        ]
+
+    def kv_puts(u, s):
+        """kvp's K|V blocks of stage s (blocks 4 c + 3 - s) for instance u, in the order its memtile takes them:
+        per step (a kv head's), the stage's blocks [0, CPS) once, or with STREAM blocks [CL, CH) once per q pass
+        (one transfer repeating them, a stride-0 axis). One transfer over every step unless SPLIT or STREAM.
+        """
+        ss = NS - 1 - s  # stage s takes blocks 4c + 3 - s (the diagonal on stage 0)
+        a, b = (CL, CH) if STREAM else (0, CPS)
+        if HB > 1:  # kv heads g * H + u, once per q head j
+            v = kvp.reshape(G, H, CPSA, NS, 2, QW)
+            if not (SPLIT or STREAM):
+                return [v[:, u : u + 1, a:b, ss : ss + 1, :, :] for _j in range(gqa)]
+            views = [
+                v[g : g + 1, u : u + 1, a:b, ss : ss + 1, :, :]
+                for _j in range(gqa)
+                for g in range(G)
+            ]
+            shape = (1, 1, b - a, 1, 2, QW)
+        else:
+            if gqa > 1:  # every kv head
+                v = kvp.reshape(NG, CPSA, NS, 2, BW)
+                if not (SPLIT or STREAM):
+                    return [v[:, a:b, ss : ss + 1, :, :]]
+                views = [v[g : g + 1, a:b, ss : ss + 1, :, :] for g in range(NG)]
+                shape = (1, b - a, 1, 2, BW)
+            else:  # kv heads g * H + u
+                v = kvp.reshape(NG, H, CPSA, NS, 2, BW)
+                if not (SPLIT or STREAM):
+                    return [v[:, u : u + 1, a:b, ss : ss + 1, :, :]]
+                views = [
+                    v[g : g + 1, u : u + 1, a:b, ss : ss + 1, :, :] for g in range(NG)
+                ]
+                shape = (1, 1, b - a, 1, 2, BW)
+        if STREAM:
+            views = [w.broadcast_to(LX1 - LX0, *shape) for w in views]
+        return views
+
+    def issue_transfers():
+        """qp's and kvp's transfers, in the launch's sequence: per channel in turn, or with SPLIT or STREAM a step
+        at a time across every channel (the sequence keeps a bounded number of transfers in flight and waits on the
+        oldest before it starts another, so a transfer must not wait on blocks of one issued far after it).
+        """
+        if not (SPLIT or STREAM):
+            for u in range(H):
+                for x in range(NQ):
+                    for q_u in q_puts(u, x):
+                        qin[x].put(q_u, indices=[u])
+                for s in range(NS):
+                    for kv_u in kv_puts(u, s):
+                        kvin[s].put(kv_u, indices=[u])
+            return
+        qs = {(u, x): q_puts(u, x) for u in range(H) for x in range(NQ)}
+        kvs = {(u, s): kv_puts(u, s) for u in range(H) for s in range(NS)}
+        for g in range(NG):
+            for u in range(H):
+                for x in range(NQ):
+                    qin[x].put(qs[u, x][g], indices=[u])
+                for s in range(NS):
+                    kvin[s].put(kvs[u, s][g], indices=[u])
+
     @launch.body
     def _():
-        for u in range(H):
-            for x in range(NQ):
-                if HB == 1:
-                    # heads g*H*NJ + u*NJ + j, q block lx*NQ + x, walked (g, lx, j)
-                    q_u = qp.reshape(NG, H, NJ, NLXA, NQ, BW)[
-                        :, u : u + 1, :, LX0:LX1, x : x + 1, :
-                    ].transpose(0, 1, 3, 2, 4, 5)
-                else:
-                    # instance u's heads (q_order), q block lx*NQ + x, walked (j, g, lx)
-                    q_u = qp.reshape(H, G, gqa, NLXA, NQ, QW)[
-                        u : u + 1, :, :, LX0:LX1, x : x + 1, :
-                    ].transpose(2, 1, 0, 3, 4, 5)
-                qin[x].put(q_u, indices=[u])
-            for s in range(NS):
-                ss = (
-                    NS - 1 - s
-                )  # stage s takes blocks 4c + 3 - s (the diagonal on stage 0)
-                if HB > 1:  # kv heads g * H + u, once per q head j
-                    for _j in range(gqa):
-                        kvin[s].put(
-                            kvp.reshape(G, H, CPSA, NS, 2, QW)[
-                                :, u : u + 1, 0:CPS, ss : ss + 1, :, :
-                            ],
-                            indices=[u],
-                        )
-                    continue
-                if gqa > 1:  # every kv head
-                    kv_u = kvp.reshape(NG, CPSA, NS, 2, BW)[:, 0:CPS, ss : ss + 1, :, :]
-                else:  # kv heads g * H + u
-                    kv_u = kvp.reshape(NG, H, CPSA, NS, 2, BW)[
-                        :, u : u + 1, 0:CPS, ss : ss + 1, :, :
-                    ]
-                kvin[s].put(kv_u, indices=[u])
+        issue_transfers()
 
         with air.segment([range(H), range(1)], name="attn_seg") as seg:
 
             @seg.body
             def _(seg_x, seg_y):
+                # a stage's K|V blocks, or with STREAM a window of them (two buffers when they alternate)
                 kv_l2 = [
-                    [air.alloc([NB * QW], i8, scope=seg.private()) for _ in range(NBUF)]
+                    [
+                        air.alloc(
+                            [2 * KW * QW if STREAM else NB * QW],
+                            i8,
+                            scope=seg.private(),
+                        )
+                        for _ in range((2 if PING else 1) if STREAM else NBUF)
+                    ]
                     for _ in range(NS)
                 ]
                 q_l2 = [air.alloc([QW], i8, scope=seg.private()) for _ in range(NQ)]
@@ -297,6 +399,15 @@ def bodies(
                         )
 
                 for s in range(NS):
+                    if (
+                        STREAM
+                    ):  # per step and q pass, the same windows of blocks [CL, CH), each loaded and relayed
+                        nbuf = len(kv_l2[s])
+                        for _i in air.sequential(0, NG * (LX1 - LX0) * NWIN // nbuf):
+                            for kb in kv_l2[s]:
+                                kvin[s].get(kb, indices=[seg_x])
+                                kv2l1[s].put(kb, indices=[seg_x, 0, 0])
+                        continue
                     if NBUF == 1:  # each step's blocks loaded, then relayed
                         for _g in air.sequential(0, NG):
                             kvin[s].get(kv_l2[s][0], indices=[seg_x])
@@ -449,18 +560,25 @@ def bodies(
                                     else:
                                         heads()
 
-                                for c2 in air.sequential(0, CPS // 2):
-                                    if causal:
-                                        # the pairs memtile relays in this pass (c_lo, nch)
-                                        rel = [c2 * 2 <= lx]
-                                        if WB:
-                                            rel.append(c2 * 2 + 1 + WB // NS >= lx)
-                                        with _when(*rel):
-                                            chunk_body(c2 * 2, kv[0], vb[0])
-                                            chunk_body(c2 * 2 + 1, kv[1], vb[1])
-                                    else:
+                                if (
+                                    STREAM
+                                ):  # every block of [CL, CH); those out of view are skipped
+                                    for c2 in air.sequential(CL // 2, CH // 2):
                                         chunk_body(c2 * 2, kv[0], vb[0])
                                         chunk_body(c2 * 2 + 1, kv[1], vb[1])
+                                else:
+                                    for c2 in air.sequential(0, CPS // 2):
+                                        if causal:
+                                            # the pairs memtile relays in this pass (c_lo, nch)
+                                            rel = [c2 * 2 <= lx]
+                                            if WB:
+                                                rel.append(c2 * 2 + 1 + WB // NS >= lx)
+                                            with _when(*rel):
+                                                chunk_body(c2 * 2, kv[0], vb[0])
+                                                chunk_body(c2 * 2 + 1, kv[1], vb[1])
+                                        else:
+                                            chunk_body(c2 * 2, kv[0], vb[0])
+                                            chunk_body(c2 * 2 + 1, kv[1], vb[1])
 
                                 def merge(j, final):
                                     """The north neighbour's (O, max, sum) over the cascade, merged into head j's."""
