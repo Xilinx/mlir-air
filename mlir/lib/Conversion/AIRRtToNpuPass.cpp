@@ -7088,18 +7088,12 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   int64_t hostChainCount = 0;
 
   // Run the later segments of the host chains cut into segments, in the
-  // sequence's final order of DDR transfers and waits. A chain runs R times a
-  // dispatch; a DDR channel with a multiple of R transfers gives each run its
-  // share, in order, and one without gives its transfers to every run (they
-  // start before the first run, and finish after the last). Run r's later
-  // segments go right before the first wait for a transfer of run r or later
-  // (as late as that, so the host queues what it can first), and no earlier
-  // than run r - 1's; every transfer of runs up to r must have started by
-  // then. Each step awaits the
-  // chain's segment before (its BDs free), then starts the next, a segment of
-  // every chain per step: the chains feed cores that work together (a row of
-  // cores waits for the others' operands), so no chain may run ahead; that
-  // keeps them in pace only if their segments are alike.
+  // sequence's final order of DDR transfers and waits (see below for where
+  // each goes). Each step awaits the chain's segment before (its BDs free),
+  // then starts the next, a segment of every chain per step: the chains feed
+  // cores that work together (a row of cores waits for the others' operands),
+  // so no chain may run ahead; that keeps them in pace only if their segments
+  // are alike.
   LogicalResult placeHostChainSegments(ModuleOp module) {
     llvm::MapVector<Block *, SmallVector<AIEX::DMAConfigureTaskOp>> byBlock;
     module.walk([&](AIEX::DMAConfigureTaskOp t) {
@@ -7144,67 +7138,210 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
               "steps, one of each, which keeps the cores they feed together "
               "only for chains in segments alike");
       }
-      // The block's DDR tasks per channel, in order, and the runs each one
-      // serves (first and last).
+      // The chains' fills, counted from the dispatch's first: a run's fills are
+      // its segments' BDs; segment k of run r starts at fill r * F + first[k].
+      SmallVector<int64_t> first;
+      int64_t F = 0;
+      for (AIEX::DMAConfigureTaskOp seg : c0.segs) {
+        first.push_back(F);
+        seg.walk([&](AIE::DMABDOp) { F++; });
+      }
       llvm::DenseMap<Operation *, int64_t> index;
-      for (auto [i, op] : llvm::enumerate(*block))
-        index[&op] = i;
+      SmallVector<Operation *> ops;
+      for (Operation &op : *block) {
+        index[&op] = ops.size();
+        ops.push_back(&op);
+      }
+      int64_t end = static_cast<int64_t>(ops.size()) - 1;
+      auto device = any->getParentOfType<AIE::DeviceOp>();
+      // How far the sequence has fed each chain before each of its ops: the
+      // fills of the DDR tasks it has started on the shim channel whose flow
+      // ends at the chain's memtile channel, at a fill per the channel's
+      // bytes over the chains' fills. None when that cannot be read off.
+      // The symbols of the shim channel whose flow ends at a chain's memtile
+      // channel (one channel may carry several allocation symbols).
+      auto feedSymbols = [&](AIEX::DMAConfigureTaskOp seg) {
+        llvm::StringSet<> found;
+        if (!device)
+          return found;
+        for (auto flow : device.getOps<AIE::FlowOp>()) {
+          if (flow.getDest() != seg.getTile() ||
+              flow.getDestBundle() != AIE::WireBundle::DMA ||
+              flow.getDestChannel() != static_cast<int32_t>(seg.getChannel()) ||
+              flow.getSourceBundle() != AIE::WireBundle::DMA)
+            continue;
+          device.walk([&](AIE::ShimDMAAllocationOp alloc) {
+            if (alloc.getTile() == flow.getSource() &&
+                alloc.getChannelDir() == AIE::DMAChannelDir::MM2S &&
+                alloc.getChannelIndex() == flow.getSourceChannel())
+              found.insert(alloc.getSymName());
+          });
+        }
+        return found;
+      };
+      // A task's bytes: its BDs, every repeat. None for a repeat count known
+      // only at run time.
+      auto taskBytes =
+          [](AIEX::DMAConfigureTaskForOp t) -> std::optional<int64_t> {
+        if (t.getRepeatCountVal())
+          return std::nullopt;
+        int64_t n = 0;
+        t.walk([&](AIE::DMABDOp bd) { n += bd.getLenInBytes(); });
+        return n * (int64_t(t.getRepeatCount()) + 1);
+      };
+      // A fill per BD of the chain, all of one length (else the fills a
+      // feed's bytes reach cannot be counted).
+      std::optional<int64_t> chainBD;
+      bool evenFills = true;
+      for (AIEX::DMAConfigureTaskOp seg : c0.segs)
+        seg.walk([&](AIE::DMABDOp bd) {
+          int64_t len = bd.getLenInBytes();
+          if (chainBD && *chainBD != len)
+            evenFills = false;
+          chainBD = len;
+        });
+      int64_t total = runs * F;
+      // Per chain: the fills fed before each op. Per feed task: the last fill
+      // it carries.
+      SmallVector<SmallVector<int64_t>> fedAt;
+      llvm::DenseMap<Operation *, int64_t> lastFill;
+      for (auto &[id, c] : chains) {
+        llvm::StringSet<> syms;
+        if (c.segs.front().getDirection() == AIE::DMAChannelDir::S2MM)
+          syms = feedSymbols(c.segs.front());
+        SmallVector<std::pair<AIEX::DMAConfigureTaskForOp, int64_t>> feeds;
+        int64_t bytes = 0;
+        bool known = evenFills;
+        for (Operation *op : ops)
+          if (auto t = dyn_cast<AIEX::DMAConfigureTaskForOp>(op);
+              t && syms.contains(t.getAlloc().getRootReference().getValue())) {
+            std::optional<int64_t> n = taskBytes(t);
+            known &= n.has_value();
+            feeds.push_back({t, n.value_or(0)});
+            bytes += n.value_or(0);
+          }
+        if (!known || feeds.empty() || total <= 0 || bytes <= 0 ||
+            bytes % total != 0) {
+          fedAt.clear();
+          break;
+        }
+        int64_t fillBytes = bytes / total, cum = 0;
+        SmallVector<int64_t> fed(ops.size() + 1, 0);
+        for (auto [t, n] : feeds) {
+          cum += n;
+          lastFill[t] = llvm::divideCeil(cum, fillBytes) - 1;
+          for (Operation *u : t->getUsers())
+            if (isa<AIEX::DMAStartTaskOp>(u) && index.count(u))
+              fed[index[u] + 1] = cum / fillBytes;
+        }
+        for (size_t i = 1; i < fed.size(); i++)
+          fed[i] = std::max(fed[i], fed[i - 1]);
+        fedAt.push_back(std::move(fed));
+      }
+      // The last fill a wait needs: for a chain's own feed, the fills it
+      // carries; for another task, what every chain has been fed before it
+      // (the chains feed cores that work in step, so what a task waits for
+      // cannot run ahead of the chain fed least).
+      auto waitNeeds = [&](int64_t w) {
+        Operation *task = ops[w]->getOperand(0).getDefiningOp();
+        if (auto it = lastFill.find(task); it != lastFill.end())
+          return it->second;
+        int64_t least = total;
+        for (auto &fd : fedAt)
+          least = std::min(least, fd[w]);
+        return least - 1;
+      };
+      SmallVector<int64_t> waits;
+      for (Operation *op : ops)
+        if (isa<AIEX::DMAAwaitTaskOp, AIEX::DMAFreeTaskOp>(op) &&
+            isa_and_present<AIEX::DMAConfigureTaskForOp>(
+                op->getOperand(0).getDefiningOp()))
+          waits.push_back(index[op]);
       llvm::StringMap<SmallVector<AIEX::DMAConfigureTaskForOp>> ddr;
-      for (Operation &op : *block)
+      for (Operation *op : ops)
         if (auto t = dyn_cast<AIEX::DMAConfigureTaskForOp>(op))
           ddr[t.getAlloc().getRootReference().getValue()].push_back(t);
-      int64_t end = static_cast<int64_t>(block->getOperations().size()) - 1;
-      SmallVector<int64_t> at(runs, end);   // per run: where its segments go
-      SmallVector<int64_t> needs(runs, -1); // per run: its last task start
-      for (auto &[name, tasks] : ddr) {
-        int64_t n = tasks.size();
+      SmallVector<int64_t> runAt(runs, end), runNeeds(runs, -1);
+      for (auto &[name, channelTasks] : ddr) {
+        int64_t n = channelTasks.size();
         bool shared = n % runs != 0;
-        for (auto [j, t] : llvm::enumerate(tasks)) {
-          int64_t first = shared ? 0 : int64_t(j) / (n / runs);
-          int64_t last = shared ? runs - 1 : first;
+        for (auto [j, t] : llvm::enumerate(channelTasks)) {
+          int64_t r0 = shared ? 0 : int64_t(j) / (n / runs);
+          int64_t r1 = shared ? runs - 1 : r0;
           for (Operation *u : t->getUsers()) {
             if (!index.count(u))
               continue;
-            int64_t pos = index[u];
             if (isa<AIEX::DMAAwaitTaskOp, AIEX::DMAFreeTaskOp>(u))
-              for (int64_t r = 0; r <= last; r++)
-                at[r] = std::min(at[r], pos);
+              for (int64_t r = 0; r <= r1; r++)
+                runAt[r] = std::min(runAt[r], index[u]);
             if (isa<AIEX::DMAStartTaskOp>(u))
-              for (int64_t r = first; r < runs; r++)
-                needs[r] = std::max(needs[r], pos);
+              for (int64_t r = r0; r < runs; r++)
+                runNeeds[r] = std::max(runNeeds[r], index[u]);
           }
         }
       }
-      for (int64_t r = 1; r < runs; r++)
-        at[r] = std::max(at[r], at[r - 1]);
+      // Each later segment (run r, segment k; run 0's first is started with
+      // the chain) goes right before the first wait that needs one of its
+      // fills, as late as that so the host queues what it can first, and no
+      // earlier than the segment before; every chain must have been fed the
+      // segment before by then. A wait is taken to need what the sequence has
+      // fed the chains before it: air-to-std puts each input after the drains
+      // it reads, and the shim pacing above weaves the channels' feeds in
+      // step, so the inputs of a later phase come after the waits of an
+      // earlier one. (A design that sends a later phase's chain input ahead
+      // of an earlier phase's wait breaks this: its segments run early, and
+      // the host can wait on work that needs an input it has not yet sent.)
+      // Without the chains' feeds (no flow from a shim channel, or feeds that
+      // do not split into whole fills), a DDR channel with a multiple of R
+      // transfers gives each run its share, in order, and one without gives
+      // its transfers to every run; a run's segments then go before the first
+      // wait for a transfer of that run or a later one, once every transfer
+      // of runs up to it has started.
+      struct Step {
+        int64_t k, at;
+      };
+      SmallVector<Step> steps;
       for (int64_t r = 0; r < runs; r++)
-        if (needs[r] >= at[r])
-          return any->emitOpError(
-                     "is a host chain cut into segments whose run ")
-                 << r
-                 << " needs a DDR transfer the sequence starts after a wait "
-                    "that needs the run's later segments";
-      SmallVector<Operation *> anchors;
-      SmallVector<Operation *> ops;
-      for (Operation &op : *block)
-        ops.push_back(&op);
-      for (int64_t r = 0; r < runs; r++)
-        anchors.push_back(ops[at[r]]);
+        for (int64_t k = r ? 0 : 1; k < int64_t(c0.segs.size()); k++) {
+          int64_t f = r * F + first[k];
+          Step s{k, fedAt.empty() ? runAt[r] : end};
+          bool fed = true;
+          if (!fedAt.empty()) {
+            for (int64_t w : waits)
+              if (waitNeeds(w) >= f) {
+                s.at = w;
+                break;
+              }
+            if (!steps.empty())
+              s.at = std::max(s.at, steps.back().at);
+            fed = llvm::all_of(fedAt, [&](auto &fd) { return fd[s.at] >= f; });
+          } else {
+            if (!steps.empty())
+              s.at = std::max(s.at, steps.back().at);
+            fed = runNeeds[r] < s.at;
+          }
+          if (!fed)
+            return any->emitOpError(
+                       "is a host chain cut into segments whose run ")
+                   << r
+                   << " needs a DDR transfer the sequence starts after a wait "
+                      "that needs the run's later segments";
+          steps.push_back(s);
+        }
       Location loc = any->getLoc();
       SmallVector<Value> prev;
       for (auto &[id, c] : chains)
         prev.push_back(c.segs.front().getResult());
-      for (int64_t r = 0; r < runs; r++) {
-        OpBuilder q(anchors[r]);
-        for (size_t k = r ? 0 : 1; k < c0.segs.size(); k++)
-          for (auto [ci, entry] : llvm::enumerate(chains)) {
-            AIEX::DMAAwaitTaskOp::create(q, loc, prev[ci]);
-            auto next =
-                cast<AIEX::DMAConfigureTaskOp>(q.clone(*entry.second.segs[k]));
-            next->removeAttr(kSegmentTag);
-            AIEX::DMAStartTaskOp::create(q, loc, next.getResult());
-            prev[ci] = next.getResult();
-          }
+      for (const Step &s : steps) {
+        OpBuilder q(ops[s.at]);
+        for (auto [ci, entry] : llvm::enumerate(chains)) {
+          AIEX::DMAAwaitTaskOp::create(q, loc, prev[ci]);
+          auto next =
+              cast<AIEX::DMAConfigureTaskOp>(q.clone(*entry.second.segs[s.k]));
+          next->removeAttr(kSegmentTag);
+          AIEX::DMAStartTaskOp::create(q, loc, next.getResult());
+          prev[ci] = next.getResult();
+        }
       }
       // (a runtime sequence's body has no terminator)
       OpBuilder e = block->mightHaveTerminator()
