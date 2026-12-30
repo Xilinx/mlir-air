@@ -45,6 +45,7 @@
 #include "aie/Dialect/AIEX/IR/AIEXDialect.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Affine/Utils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
@@ -948,8 +949,11 @@ struct ShimTask {
   /// A stand-in for a transfer of a run that does not make it: its shim
   /// channel is allocated, but it moves nothing.
   bool phantom = false;
+  /// In the launch's loop of a run-time number of trips (Model::hostLoop):
+  /// one trip's task, which the sequence's loop starts every trip.
+  bool inHostLoop = false;
   /// The lowest and highest element offsets the task touches.
-  std::pair<int64_t, int64_t> extent() const {
+  std::pair<int64_t, int64_t> extent(bool lessDyn = false) const {
     int64_t lo = offset, hi = offset;
     SmallVector<Dim> ds(bdDims);
     if (iteration)
@@ -958,17 +962,35 @@ struct ShimTask {
       (d.stride < 0 ? lo : hi) += (d.size - 1) * d.stride;
     if (dynLen || dynRep)
       hi = std::numeric_limits<int64_t>::max();
-    if (!dynOff.empty() || offArg >= 0)
+    if ((!dynOff.empty() && !lessDyn) || offArg >= 0)
       return {std::numeric_limits<int64_t>::min(),
               std::numeric_limits<int64_t>::max()};
     return {lo, hi};
+  }
+  /// Whether the two tasks' run-time offset terms are the same (each value
+  /// times its stride, in any order): that part of their offsets cancels.
+  bool sameDynOff(const ShimTask &o) const {
+    if (dynOff.empty() || dynOff.size() != o.dynOff.size())
+      return false;
+    auto key = [](const std::pair<Value, int64_t> &x) {
+      return std::make_pair(x.first.getAsOpaquePointer(), x.second);
+    };
+    SmallVector<std::pair<const void *, int64_t>> a, b;
+    for (auto &x : dynOff)
+      a.push_back(key(x));
+    for (auto &x : o.dynOff)
+      b.push_back(key(x));
+    llvm::sort(a);
+    llvm::sort(b);
+    return a == b;
   }
   /// The element runs [begin, end) the task touches, sorted and merged; false
   /// when they are not known at compile time or number more than `cap`. With
   /// `lessOffArg`, the runs less the run-time offset the host sets.
   bool runs(SmallVectorImpl<std::pair<int64_t, int64_t>> &out, int64_t cap,
-            bool lessOffArg = false) const {
-    if (dynLen || dynRep || !dynOff.empty() || (offArg >= 0 && !lessOffArg))
+            bool lessOffArg = false, bool lessDyn = false) const {
+    if (dynLen || dynRep || (!dynOff.empty() && !lessDyn) ||
+        (offArg >= 0 && !lessOffArg))
       return false;
     SmallVector<Dim> ds(bdDims);
     if (iteration)
@@ -981,9 +1003,11 @@ struct ShimTask {
     // position, say): that part cancels.
     bool sameOffArg =
         offArg >= 0 && offArg == o.offArg && offScale == o.offScale;
+    // (likewise the same run-time terms the sequence adds)
+    bool sameDyn = sameDynOff(o);
     if (!sameOffArg) {
-      auto [lo, hi] = extent();
-      auto [olo, ohi] = o.extent();
+      auto [lo, hi] = extent(sameDyn);
+      auto [olo, ohi] = o.extent(sameDyn);
       if (hi < olo || ohi < lo)
         return false;
     }
@@ -991,7 +1015,8 @@ struct ShimTask {
     // without sharing an element.
     constexpr int64_t cap = 1 << 16;
     SmallVector<std::pair<int64_t, int64_t>> a, b;
-    if (!runs(a, cap, sameOffArg) || !o.runs(b, cap, sameOffArg))
+    if (!runs(a, cap, sameOffArg, sameDyn) ||
+        !o.runs(b, cap, sameOffArg, sameDyn))
       return true;
     return runsMeet(a, b);
   }
@@ -1056,6 +1081,14 @@ struct L2Op {
   int k = 0;
   /// Its place in the buffer's fills and drains of a run.
   int pos = 0;
+  /// In a segment loop of a run-time trip count (expanded to two trips):
+  /// that loop and the trip; and the host chain issue of its transfer.
+  Operation *dyn = nullptr;
+  int trip = -1;
+  int64_t hostChain = -1;
+  /// A host chain's first fill of a buffer that holds back what the run-time
+  /// loop's first trip takes beyond the trips after it (see L2End::hostChain).
+  bool eqAcquire = false;
 };
 
 struct L2End {
@@ -1073,6 +1106,11 @@ struct L2End {
   /// The channel runs them as finite tasks, once per load of the device; a
   /// full ELF reloads it after each run (see Lowering::reset).
   SmallVector<std::pair<unsigned, int64_t>> tasks;
+  /// A host chain (air.host_chain): the sequence starts its tasks every
+  /// dispatch; per task, the segment loop whose run-time trip count repeats
+  /// it (null: `tasks`' count).
+  bool hostChain = false;
+  SmallVector<Operation *> taskLoops;
 };
 
 /// A core and what its body does on each subchannel.
@@ -1194,6 +1232,9 @@ struct Model {
   };
   std::vector<Herd> herds;
   SmallVector<int64_t> launchSizes;
+  /// A loop of the launch body whose trip count is known only at run time:
+  /// the sequence keeps it, and the transfers in it go in every trip.
+  scf::ForOp hostLoop;
   SmallVector<L2Buf> l2bufs;
   /// By direction and subchannel ("r:" or "s:" and its key; stable).
   llvm::MapVector<StringRef, L2End> l2ends;
@@ -1265,6 +1306,8 @@ struct Model {
     Port ctl; // the shim channel streaming its control packets
   };
   llvm::MapVector<int64_t, HostIssue> hostIssues;
+  /// Issues of host chains (air.host_chain), by issue id.
+  llvm::MapVector<int64_t, air::ChannelIssueOp> hostChainIssues;
   /// L1 buffers cores share that a core's DMA moves: that core.
   llvm::DenseMap<Value, unsigned> sharedDma;
 };
@@ -1746,6 +1789,10 @@ private:
       Operation *o = a.getOwner()->getParentOp();
       if (o == m.func)
         return b ? FailureOr<Value>(failure()) : FailureOr<Value>(Value());
+      // (the host loop's trip index: the sequence loop's, mapped when it is
+      // made)
+      if (m.hostLoop && a == m.hostLoop.getInductionVar())
+        return b ? FailureOr<Value>(failure()) : FailureOr<Value>(Value());
       auto tied = [&](auto op) -> std::optional<Value> {
         for (auto [ka, ko] :
              llvm::zip(op.getKernelArguments(), op.getKernelOperands()))
@@ -1778,6 +1825,22 @@ private:
       return done(*r);
     }
     Operation *d = v.getDefiningOp();
+    // (an affine.apply: its map in arith ops, as the sequence holds no affine)
+    if (auto ap = dyn_cast_or_null<affine::AffineApplyOp>(d)) {
+      SmallVector<Value> ops;
+      for (Value o : ap.getMapOperands()) {
+        auto r = seqValue(o, env, b, map);
+        if (failed(r))
+          return failure();
+        ops.push_back(*r);
+      }
+      if (!b)
+        return Value();
+      auto r = affine::expandAffineMap(*b, v.getLoc(), ap.getAffineMap(), ops);
+      if (!r || r->size() != 1)
+        return failure();
+      return done((*r)[0]);
+    }
     if (!d || d->getNumResults() != 1 ||
         !isa<arith::ArithDialect>(d->getDialect()))
       return failure();
@@ -2084,8 +2147,17 @@ std::optional<std::string> Lowering::analyzeStructure() {
         l->getParentOfType<air::HerdOp>() || isa<air::HerdOp>(l))
       return WalkResult::skip();
     if (auto f = dyn_cast<scf::ForOp>(l.getOperation())) {
-      if (!constIndex(f.getLowerBound()) || !constIndex(f.getUpperBound()) ||
-          !constIndex(f.getStep()))
+      // One loop of the launch body may run a number of trips known at run
+      // time, which the sequence computes: the sequence keeps that loop.
+      IRMapping none;
+      if (!constIndex(f.getUpperBound()) && !m.hostLoop &&
+          f->getParentOp() == m.launch.getOperation() &&
+          constIndex(f.getLowerBound()) && constIndex(f.getStep()) &&
+          *constIndex(f.getStep()) > 0 &&
+          succeeded(seqValue(f.getUpperBound(), Env(), nullptr, none)))
+        m.hostLoop = f;
+      else if (!constIndex(f.getLowerBound()) ||
+               !constIndex(f.getUpperBound()) || !constIndex(f.getStep()))
         return WalkResult::interrupt();
     } else if (auto p = dyn_cast<scf::ParallelOp>(l.getOperation())) {
       for (Value v : llvm::concat<Value>(p.getLowerBound(), p.getUpperBound(),
@@ -2149,6 +2221,20 @@ std::optional<std::string> Lowering::analyzeStructure() {
       if (!issue.getLength() || issue.getOffset() || !bound ||
           (issue.getAsyncToken() && !issue.getAsyncToken().use_empty()))
         return std::string("host issue not a bounded length");
+      // A host chain's transfer (air.host_chain): the sequence starts its
+      // channel's chain every dispatch, each BD's length the issue's, and
+      // repeats it as many times as the issues' counts say.
+      if (issue->hasAttr("air.host_chain")) {
+        if (outputElf)
+          return std::string("host chain in ELF output");
+        IRMapping none;
+        if (failed(seqValue(issue.getLength(), Env(), nullptr, none)) ||
+            (issue.getCount() &&
+             failed(seqValue(issue.getCount(), Env(), nullptr, none))))
+          return std::string("host chain length or count not computable");
+        m.hostChainIssues[issue.getIssueId()] = issue;
+        continue;
+      }
       int64_t sc, ad;
       BlockArgument a = affineInFuncArg(issue.getLength(), sc, ad);
       if (!a || sc <= 0)
@@ -2317,8 +2403,14 @@ std::optional<std::string> Lowering::analyzeL2() {
     Env env;
     unsigned seg; // segment instance
     bool folded;  // in a segment loop folded to two trips
+    // (in a loop of a run-time trip count holding host chain transfers,
+    // expanded to two trips: the loop and the trip)
+    Operation *dyn = nullptr;
+    int trip = -1;
   };
   SmallVector<Inst> insts;
+  Operation *curDyn = nullptr;
+  int curTrip = -1;
   constexpr size_t maxInsts = 1 << 20;
   std::optional<std::string> err;
   Env env;
@@ -2383,7 +2475,7 @@ std::optional<std::string> Lowering::analyzeL2() {
           err = "cascade channel at a memtile";
           return;
         }
-        insts.push_back({ci, env, seg, foldDepth > 0});
+        insts.push_back({ci, env, seg, foldDepth > 0, curDyn, curTrip});
         if (insts.size() > maxInsts)
           err = "segment program too long to unroll";
         continue;
@@ -2392,6 +2484,34 @@ std::optional<std::string> Lowering::analyzeL2() {
         auto lb = evalIndex(f.getLowerBound(), env);
         auto ub = evalIndex(f.getUpperBound(), env);
         auto st = evalIndex(f.getStep(), env);
+        // A run-time count of trips holding host chain transfers: two trips,
+        // each op tagged with them; the sequence repeats the first's BDs.
+        bool holdsChain = false;
+        f.walk([&](air::ChannelInterface c) {
+          holdsChain |= c->hasAttr("air.host_chain");
+        });
+        if (lb && !ub && st && *st > 0 && holdsChain) {
+          if (curDyn) {
+            err = "nested run-time loops of host chain transfers";
+            return;
+          }
+          curDyn = f;
+          for (curTrip = 0; curTrip < 2; ++curTrip)
+            run(*f.getBody());
+          curDyn = nullptr;
+          curTrip = -1;
+          continue;
+        }
+        // Otherwise, a run-time count of trips alike, on ends no other segment
+        // op uses: a ring, as below for a loop of more than two, run as long as
+        // the host feeds and drains it.
+        if (lb && !ub && st && *st > 0 && alone(f)) {
+          ++foldDepth;
+          for (int64_t i = 0; i < 2; ++i)
+            run(*f.getBody());
+          --foldDepth;
+          continue;
+        }
         if (!lb || !ub || !st || *st <= 0) {
           err = "segment loop bounds not constant";
           return;
@@ -2503,7 +2623,13 @@ std::optional<std::string> Lowering::analyzeL2() {
       e.first = in.op;
     }
     seqs[ek].push_back(
-        {it->second, *p, kk, (int)useSeq[it->second].size() - 1});
+        {it->second, *p, kk, (int)useSeq[it->second].size() - 1, in.dyn,
+         in.trip,
+         in.op->hasAttr("air.host_chain")
+             ? in.op->getAttrOfType<IntegerAttr>("air.host_chain").getInt()
+             : -1});
+    if (in.op->hasAttr("air.host_chain"))
+      e.hostChain = true;
     if (in.folded)
       foldedEnds.insert(ek);
     {
@@ -2795,6 +2921,84 @@ std::optional<std::string> Lowering::analyzeL2() {
     return true;
   };
   for (auto &[k, seq] : seqs) {
+    // A host chain: its fills or sends of a dispatch as finite tasks, a run
+    // of ops outside run-time loops once, a run-time loop's first trip
+    // repeated as often as the loop runs (its second trip, expanded for the
+    // locks, is the same BDs again).
+    if (L2End &e = m.l2ends[k]; e.hostChain) {
+      // The trips after the first take what the trip before them sent; the
+      // first takes what came before the loop, which may be less: the
+      // buffer's first fill then takes nothing (an equal acquire of the
+      // lock's initial value, as air-to-aie's host chains), leaving the
+      // difference, if that is what it would have taken.
+      if (e.fill) {
+        SmallVector<const L2Op *> t0, t1;
+        for (const L2Op &o : seq)
+          if (o.trip >= 0)
+            (o.trip == 0 ? t0 : t1).push_back(&o);
+        for (auto [a, c] : llvm::zip(t0, t1)) {
+          L2Buf &lb = m.l2bufs[a->first];
+          if (a->trip != 0 || c->trip != 1 || lb.fillReads.empty() ||
+              a->k == c->k)
+            continue;
+          auto [p0, o0] = lb.fillReads[a->k];
+          auto [p1, o1] = lb.fillReads[c->k];
+          L2Op *first = nullptr;
+          for (L2Op &o : seq)
+            if (o.first == a->first) {
+              first = &o;
+              break;
+            }
+          if (o0 != o1 || !first || first->dyn || first->eqAcquire ||
+              lb.fillReads[first->k].first != p1 - p0)
+            return "@" + e.sub +
+                   " host chain fills of the first trip unlike "
+                   "the rest";
+          first->eqAcquire = true;
+        }
+        if (t0.size() != t1.size())
+          return "@" + e.sub + " host chain trips unlike";
+      }
+      SmallVector<L2Op> flat;
+      for (const L2Op &o : seq) {
+        if (o.trip == 0)
+          continue;
+        bool cont = !flat.empty() && e.taskLoops.back() == o.dyn &&
+                    (o.dyn || e.tasks.back().second == 1);
+        if (!cont) {
+          e.tasks.push_back({0, 1});
+          e.taskLoops.push_back(o.dyn);
+        }
+        ++e.tasks.back().first;
+        flat.push_back(o);
+      }
+      // A unit that is a shorter run of BDs over and over (a buffer refed
+      // several times a trip): that run, repeated.
+      SmallVector<L2Op> ops;
+      size_t at = 0;
+      for (auto &[len, reps] : e.tasks) {
+        size_t period = len;
+        for (size_t p = 1; p < len; ++p) {
+          if (len % p)
+            continue;
+          bool ok = true;
+          for (size_t i = p; i < len && ok; ++i)
+            ok = same(flat[at + i], flat[at + i % p]) &&
+                 flat[at + i].hostChain == flat[at + i % p].hostChain &&
+                 flat[at + i].eqAcquire == flat[at + i % p].eqAcquire;
+          if (ok) {
+            period = p;
+            break;
+          }
+        }
+        ops.append(flat.begin() + at, flat.begin() + at + period);
+        reps *= len / period;
+        at += len;
+        len = period;
+      }
+      e.ops = std::move(ops);
+      continue;
+    }
     size_t n = seq.size(), period = n;
     for (size_t p = 1; p < n; ++p) {
       if (n % p)
@@ -4171,8 +4375,14 @@ std::optional<std::string> Lowering::analyzeShim() {
         SmallVector<scf::ForOp> loops;
         for (Operation *p = op->getParentOp(); p != m.launch;
              p = p->getParentOp())
-          if (auto f = dyn_cast<scf::ForOp>(p))
-            loops.insert(loops.begin(), f);
+          if (auto f = dyn_cast<scf::ForOp>(p)) {
+            // (the host loop is the sequence's: a trip's task, its offsets
+            // in the trip index computed there)
+            if (f == m.hostLoop)
+              t.inHostLoop = true;
+            else
+              loops.insert(loops.begin(), f);
+          }
         // Launch ids `env` fixes are constants here.
         llvm::SmallPtrSet<Value, 8> allIvs;
         for (Value iv : ivs)
@@ -4341,8 +4551,44 @@ std::optional<std::string> Lowering::analyzeShim() {
               // (else computed by the sequence, as air-to-aie's is)
             }
             IRMapping none;
-            if (failed(seqValue(ov, env, nullptr, none)))
-              return fail("host transfer offset not affine");
+            if (failed(seqValue(ov, env, nullptr, none))) {
+              // Linear in the loops' indices over a base known at run time
+              // (arguments, the host loop's trip): the loops' terms are
+              // dims, each run-time leaf times its coefficient the sequence
+              // adds.
+              llvm::SmallPtrSet<Value, 8> leaves(allIvs.begin(), allIvs.end());
+              SmallVector<Value> rt;
+              std::function<void(Value)> collect = [&](Value x) {
+                if (leaves.contains(x) || env.count(x))
+                  return;
+                if (isa<BlockArgument>(x)) {
+                  IRMapping n2;
+                  if (succeeded(seqValue(x, env, nullptr, n2))) {
+                    leaves.insert(x);
+                    rt.push_back(x);
+                  }
+                  return;
+                }
+                if (Operation *dd = x.getDefiningOp())
+                  for (Value o : dd->getOperands())
+                    collect(o);
+              };
+              collect(ov);
+              std::optional<Lin> ml;
+              if (!outputElf && !rt.empty())
+                ml = linearize(ov, leaves, &env);
+              if (!ml)
+                return fail("host transfer offset not affine");
+              total.base += ml->base * strides[skip + d];
+              for (auto &[iv, c] : ml->coef) {
+                if (llvm::is_contained(rt, iv))
+                  t.dynOff.push_back({iv, c * strides[skip + d]});
+                else
+                  total.coef[iv] += c * strides[skip + d];
+              }
+              t.dynEnv = env;
+              continue;
+            }
             t.dynOff.push_back({ov, strides[skip + d]});
             t.dynEnv = env;
             continue;
@@ -4574,7 +4820,9 @@ std::optional<std::string> Lowering::analyzeShim() {
           for (auto f = a->getParentOfType<scf::ForOp>();
                f && m.launch->isProperAncestor(f);
                f = f->getParentOfType<scf::ForOp>())
-            if (f->isProperAncestor(b))
+            // (the host loop is the sequence's: each trip's tasks go in
+            // program order)
+            if (f != m.hostLoop && f->isProperAncestor(b))
               return "@" + k.str() + " host ops on one subchannel in a loop";
   }
   for (auto &[op, env] : sites) {
@@ -4656,6 +4904,47 @@ std::optional<std::string> Lowering::analyzeShim() {
           return std::string("host transfer exceeds BD limits");
     }
   }
+  // Whether two host transfers address slices of one memref, by its own
+  // strides, that differ in a dimension where both slices are constant: an
+  // index in bounds stays in its slice whatever the run-time terms in the
+  // other dimensions.
+  auto disjointSlices = [](Operation *a, Operation *b) {
+    auto ca = dyn_cast<air::ChannelInterface>(a);
+    auto cb = dyn_cast<air::ChannelInterface>(b);
+    if (!ca || !cb || ca.getMemref() != cb.getMemref())
+      return false;
+    auto ty = dyn_cast<MemRefType>(ca.getMemref().getType());
+    SmallVector<int64_t> layout;
+    int64_t base;
+    if (!ty || failed(ty.getStridesAndOffset(layout, base)))
+      return false;
+    auto slice = [&](air::ChannelInterface c,
+                     unsigned d) -> std::optional<std::pair<int64_t, int64_t>> {
+      auto off = getConstantIntValue(c.getMixedOffsets()[d]);
+      auto size = getConstantIntValue(c.getMixedSizes()[d]);
+      if (!off || !size)
+        return std::nullopt;
+      return std::make_pair(*off, *off + *size);
+    };
+    auto byLayout = [&](air::ChannelInterface c) {
+      if (c.getMixedOffsets().size() != layout.size() ||
+          c.getMixedSizes().size() != layout.size() ||
+          c.getMixedStrides().size() != layout.size())
+        return false;
+      for (auto [v, l] : llvm::zip(c.getMixedStrides(), layout))
+        if (getConstantIntValue(v) != l)
+          return false;
+      return true;
+    };
+    if (!byLayout(ca) || !byLayout(cb))
+      return false;
+    for (unsigned d = 0; d < layout.size(); ++d) {
+      auto sa = slice(ca, d), sb = slice(cb, d);
+      if (sa && sb && (sa->second <= sb->first || sb->second <= sa->first))
+        return true;
+    }
+    return false;
+  };
   std::stable_sort(m.tasks.begin(), m.tasks.end(),
                    [](const ShimTask &a, const ShimTask &b) {
                      return a.firstIteration < b.firstIteration;
@@ -4668,9 +4957,11 @@ std::optional<std::string> Lowering::analyzeShim() {
   int64_t launchIters = 1;
   for (int64_t n : m.launchSizes)
     launchIters *= n;
+  // (the host loop is the sequence's: a trip's tasks wait for each other
+  // within it, and each trip's are awaited before the next)
   auto inLoop = [&](Operation *o) {
     auto f = o->getParentOfType<scf::ForOp>();
-    return f && m.launch->isProperAncestor(f);
+    return f && m.launch->isProperAncestor(f) && f != m.hostLoop;
   };
   for (auto [pi, p] : llvm::enumerate(m.tasks)) {
     // The host transfers this one depends on, through its tokens.
@@ -4695,7 +4986,21 @@ std::optional<std::string> Lowering::analyzeShim() {
           continue;
         if (g.issueId >= 0 || p.issueId >= 0)
           return std::string("host transfer ordered with a core-issued one");
-        if (g.argIndex != p.argIndex || !g.mayOverlap(p))
+        if (g.argIndex != p.argIndex || !g.mayOverlap(p) ||
+            disjointSlices(g.op, p.op))
+          continue;
+        // (the host loop awaits every trip's tasks before its next trip and
+        // before what follows it; within a trip, its drains of one buffer
+        // are the trip's blocks of the result, as each trip's are)
+        bool hostG = m.hostLoop && m.hostLoop->isAncestor(d);
+        bool hostP = m.hostLoop && m.hostLoop->isAncestor(p.op);
+        if (hostG && !hostP)
+          continue;
+        if (hostG && hostP && !g.isPut && !p.isPut)
+          continue;
+        // Two receives on one subchannel run on its shim channel in order:
+        // the later one's writes land after the earlier one's.
+        if (!g.isPut && !p.isPut && g.sub == p.sub && gi < pi)
           continue;
         // Tasks spanning loop or launch iterations cannot wait per
         // iteration. A receive into memory an earlier send read (the
@@ -4734,9 +5039,10 @@ std::optional<std::string> Lowering::analyzeShim() {
     };
     auto plain = [&](unsigned i) {
       ShimTask &t = m.tasks[i];
-      return !t.phantom && t.issueId < 0 && !t.dynLen && t.dynOff.empty() &&
-             t.offArg < 0 && !t.iteration && t.repeat == 0 && runOf(t) &&
-             t.after.empty() && !ordered.contains(i);
+      return !t.phantom && !t.inHostLoop && t.issueId < 0 && !t.dynLen &&
+             t.dynOff.empty() && t.offArg < 0 && !t.iteration &&
+             t.repeat == 0 && runOf(t) && t.after.empty() &&
+             !ordered.contains(i);
     };
     llvm::StringMap<unsigned> last; // subchannel -> its last task
     SmallVector<bool> gone(m.tasks.size(), false);
@@ -5475,6 +5781,9 @@ struct DmaChain {
     Pattern pat;
     /// T14: the acquire is present but disabled.
     bool acqDisabled = false;
+    /// An equal acquire (takes nothing): a host chain's first fill, which
+    /// finds the lock at its initial value.
+    bool acqEqual = false;
     /// Its own packet id, on a channel several packet streams share.
     int pktId = -1;
   };
@@ -5487,8 +5796,11 @@ struct DmaChain {
 
 /// A BD with its locks: the acquire, the transfer, the release.
 void emitBd(OpBuilder &b, Location loc, const DmaChain::Bd &bd, int chPkt) {
-  auto acq = AIE::UseLockOp::create(
-      b, loc, bd.acq, AIE::LockAction::AcquireGreaterEqual, bd.acqVal);
+  auto acq =
+      AIE::UseLockOp::create(b, loc, bd.acq,
+                             bd.acqEqual ? AIE::LockAction::Acquire
+                                         : AIE::LockAction::AcquireGreaterEqual,
+                             bd.acqVal);
   if (bd.acqDisabled)
     acq->setAttr("acq_en", b.getBoolAttr(false));
   AIE::DMABDOp bdOp;
@@ -5695,6 +6007,19 @@ std::string Lowering::emit() {
   }
   // Memtile chains, per memtile.
   std::map<int, SmallVector<DmaChain>> memChains;
+  // Host chains' tasks: the sequence writes and starts them every dispatch
+  // (see L2End::hostChain), per task its memtile, the segment loop whose
+  // trip count repeats it, and per BD its transfer's issue.
+  struct HostChainTask {
+    int mem;
+    DmaChain chain;
+    SmallVector<int64_t> issues;
+    /// Its BDs' runs: these many, and per run-time segment loop, these many
+    /// a trip.
+    int64_t fixed = 0;
+    SmallVector<std::pair<Operation *, int64_t>> loops;
+  };
+  std::vector<HostChainTask> hostChainTasks;
   // Sends cores start: their descriptors.
   struct MemTemplate {
     StringRef end;
@@ -5731,6 +6056,7 @@ std::string Lowering::emit() {
           auto [prev, own] = lb.fillReads[o.k];
           c.bds.push_back(
               {bp.prod[0], prev, bp.buf, bp.cons[0], own, o.second});
+          c.bds.back().acqEqual = o.eqAcquire;
         } else {
           c.bds.push_back({bp.cons[0], 1, bp.buf, bp.prod[0], 1, o.second});
         }
@@ -5785,6 +6111,55 @@ std::string Lowering::emit() {
     if (!e.tasks.empty()) {
       opStart.push_back(c.bds.size());
       unsigned op = 0;
+      if (e.hostChain) {
+        for (auto [ui, unit] : llvm::enumerate(e.tasks)) {
+          DmaChain u{c.dir, c.channel, {}};
+          u.pktId = c.pktId;
+          u.repeat = unit.second - 1;
+          u.bds.assign(c.bds.begin() + opStart[op],
+                       c.bds.begin() + opStart[op + unit.first]);
+          SmallVector<int64_t> issues;
+          for (unsigned i = op; i < op + unit.first; ++i)
+            issues.push_back(e.ops[i].hostChain);
+          op += unit.first;
+          // (a unit of the same BDs as the one before it: one task, run as
+          // often as both, as air-to-aie's)
+          auto sameBd = [](const DmaChain::Bd &x, const DmaChain::Bd &y) {
+            return x.acq == y.acq && x.acqVal == y.acqVal && x.buf == y.buf &&
+                   x.rel == y.rel && x.relVal == y.relVal && x.pat == y.pat &&
+                   x.acqDisabled == y.acqDisabled && x.pktId == y.pktId &&
+                   x.acqEqual == y.acqEqual;
+          };
+          if (ui > 0) {
+            HostChainTask &prev = hostChainTasks.back();
+            // (issues alike: the same length, in the same units)
+            auto sameIssue = [&](int64_t x, int64_t y) {
+              air::ChannelIssueOp a = m.hostChainIssues.lookup(x),
+                                  c = m.hostChainIssues.lookup(y);
+              if (!a || !c)
+                return x == y;
+              return a.getLength() == c.getLength() &&
+                     a->getAttr("air.length_bound") ==
+                         c->getAttr("air.length_bound");
+            };
+            if (llvm::equal(prev.issues, issues, sameIssue) &&
+                llvm::equal(prev.chain.bds, u.bds, sameBd)) {
+              if (Operation *l = e.taskLoops[ui])
+                prev.loops.push_back({l, unit.second});
+              else
+                prev.fixed += unit.second;
+              continue;
+            }
+          }
+          HostChainTask hc{e.mem, std::move(u), std::move(issues)};
+          if (Operation *l = e.taskLoops[ui])
+            hc.loops.push_back({l, unit.second});
+          else
+            hc.fixed = unit.second;
+          hostChainTasks.push_back(std::move(hc));
+        }
+        continue;
+      }
       for (auto [len, reps] : e.tasks) {
         DmaChain u{c.dir, c.channel, {}};
         u.pktId = c.pktId;
@@ -6943,6 +7318,91 @@ std::string Lowering::emit() {
     IRMapping smap;
     for (auto [fa, sa] : llvm::zip(m.func.getArguments(), sb->getArguments()))
       smap.map(fa, sa);
+    // Host chains, written and started at the dispatch's start (the DDR
+    // tasks feeding and draining their memtile channels wait on them), each
+    // BD as long as its transfer's issue says, a run-time loop's unit
+    // repeated as often as the loop runs; awaited at the end.
+    SmallVector<AIEX::DMAConfigureTaskOp> chainTasks;
+    for (HostChainTask &hc : hostChainTasks) {
+      Value rep;
+      if (!hc.loops.empty()) {
+        auto ci = [&](int64_t v) {
+          return arith::ConstantIndexOp::create(b, loc, v);
+        };
+        Value runs = ci(hc.fixed);
+        for (auto [loop, per] : hc.loops) {
+          auto f = cast<scf::ForOp>(loop);
+          int64_t lb = *evalIndex(f.getLowerBound(), Env());
+          int64_t st = *evalIndex(f.getStep(), Env());
+          Value ub = *seqValue(f.getUpperBound(), Env(), &b, smap);
+          if (!ub.getType().isIndex())
+            ub = arith::IndexCastOp::create(b, loc, b.getIndexType(), ub);
+          Value trips = arith::DivUIOp::create(
+              b, loc,
+              arith::AddIOp::create(b, loc,
+                                    arith::SubIOp::create(b, loc, ub, ci(lb)),
+                                    ci(st - 1)),
+              ci(st));
+          runs = arith::AddIOp::create(
+              b, loc, runs, arith::MulIOp::create(b, loc, trips, ci(per)));
+        }
+        rep = arith::IndexCastOp::create(
+            b, loc, b.getI32Type(), arith::SubIOp::create(b, loc, runs, ci(1)));
+      }
+      // The BDs' lengths: the issue's, in its transfer's outer units.
+      SmallVector<Value> lens;
+      for (auto [bd, id] : llvm::zip(hc.chain.bds, hc.issues)) {
+        air::ChannelIssueOp issue = m.hostChainIssues.lookup(id);
+        if (!issue) {
+          lens.push_back(Value());
+          continue;
+        }
+        int64_t bound =
+            issue->getAttrOfType<IntegerAttr>("air.length_bound").getInt();
+        if (!bd.pat.dims.empty() || bd.pat.len % bound) {
+          emitFailure = "host chain BD not a whole number of its units";
+          return segName.str();
+        }
+        Value n = *seqValue(issue.getLength(), Env(), &b, smap);
+        if (n.getType().isIndex())
+          n = arith::IndexCastOp::create(b, loc, b.getI32Type(), n);
+        else if (n.getType() != b.getI32Type())
+          n = arith::TruncIOp::create(b, loc, b.getI32Type(), n);
+        lens.push_back(arith::MulIOp::create(
+            b, loc, n,
+            arith::ConstantIntOp::create(b, loc, b.getI32Type(),
+                                         bd.pat.len / bound)));
+      }
+      auto task = AIEX::DMAConfigureTaskOp::create(
+          b, loc, b.getIndexType(), tile(hc.mem, memRow).getResult(),
+          hc.chain.dir, hc.chain.channel, /*issue_token=*/true,
+          /*repeat_count=*/rep ? 0 : (uint32_t)(hc.fixed - 1),
+          /*repeat_count_val=*/rep, /*packet=*/nullptr,
+          /*out_of_order=*/false, /*alloc=*/nullptr);
+      {
+        OpBuilder::InsertionGuard g2(b);
+        SmallVector<Block *> blks;
+        for (size_t i = 0; i < hc.chain.bds.size(); ++i)
+          blks.push_back(b.createBlock(&task.getBody(), task.getBody().end()));
+        for (auto [i, bd] : llvm::enumerate(hc.chain.bds)) {
+          b.setInsertionPointToEnd(blks[i]);
+          emitBd(b, loc, bd, hc.chain.pktId);
+          if (lens[i]) {
+            AIE::DMABDOp bdOp;
+            for (auto x : blks[i]->getOps<AIE::DMABDOp>())
+              bdOp = x;
+            bdOp.getLenMutable().assign(lens[i]);
+            bdOp.removeStaticLenAttr();
+          }
+          if (i + 1 < blks.size())
+            AIE::NextBDOp::create(b, loc, blks[i + 1]);
+          else
+            AIE::EndOp::create(b, loc);
+        }
+      }
+      AIEX::DMAStartTaskOp::create(b, loc, task.getResult());
+      chainTasks.push_back(task);
+    }
     // The descriptors of core-started receives, written once; then their
     // cores may start them.
     {
@@ -7365,6 +7825,25 @@ std::string Lowering::emit() {
     SmallVector<SmallVector<unsigned>> chTasks(chName.size());
     for (unsigned ti = 0, e = m.tasks.size(); ti < e; ++ti)
       chTasks[chOf[ti]].push_back(ti);
+    // The tasks before the host loop (0), a trip's (1) and those after (2):
+    // each group goes in before the next.
+    SmallVector<int> grp(m.tasks.size(), 0);
+    {
+      bool seen = false, after = false;
+      for (unsigned ti = 0, e = m.tasks.size(); ti < e; ++ti) {
+        if (m.tasks[ti].inHostLoop) {
+          if (after) {
+            emitFailure = "host loop transfers apart";
+            return segName.str();
+          }
+          grp[ti] = 1;
+          seen = true;
+        } else if (seen) {
+          grp[ti] = 2;
+          after = true;
+        }
+      }
+    }
     auto nextOn = [&](unsigned c) -> int {
       for (unsigned j : chTasks[c])
         if (!issued[j])
@@ -7375,7 +7854,8 @@ std::string Lowering::emit() {
       // (once every channel is held, no later task can go)
       llvm::BitVector held(chName.size());
       held.set(chOf[ti]);
-      for (unsigned j = ti + 1, e = m.tasks.size(); j < e && !held.all(); ++j) {
+      for (unsigned j = ti + 1, e = m.tasks.size();
+           j < e && !held.all() && grp[j] == grp[ti]; ++j) {
         ShimTask &u = m.tasks[j];
         if (issued[j] || u.phantom)
           continue;
@@ -7409,8 +7889,9 @@ std::string Lowering::emit() {
       // flash-attention head's values ahead of its keys), the cores waiting
       // on transfers queued behind the one the sequence waits on.
       int64_t iter = 0;
+      int group = 0;
       auto ready = [&](unsigned t) {
-        if (m.tasks[t].firstIteration > iter)
+        if (grp[t] > group || m.tasks[t].firstIteration > iter)
           return false;
         // (a task that follows drains waits on them where it goes: after
         // every task before it, as in program order, those drains' inputs
@@ -7434,8 +7915,12 @@ std::string Lowering::emit() {
       unsigned lowest = 0;
       while (order.size() < n) {
         iter = std::numeric_limits<int64_t>::max();
+        group = 2;
         for (unsigned t = 0; t < n; ++t)
           if (!placed[t])
+            group = std::min(group, grp[t]);
+        for (unsigned t = 0; t < n; ++t)
+          if (!placed[t] && grp[t] == group)
             iter = std::min(iter, m.tasks[t].firstIteration);
         bool any = false;
         for (unsigned c = 0; c < chName.size(); ++c) {
@@ -7454,9 +7939,88 @@ std::string Lowering::emit() {
         }
       }
     }
+    // The host loop: the sequence's own scf.for around a trip's tasks. Room
+    // in each queue for a trip's tasks (up to a full queue) is made before
+    // it, a trip's tasks are
+    // all awaited at its end, and nothing in it waits on a task from outside
+    // it (which every trip would wait on again).
+    scf::ForOp seqLoop;
+    IRMapping outerMap;
+    auto enterLoop = [&]() -> bool {
+      llvm::StringMap<unsigned> perCh;
+      for (unsigned ti = 0, e = m.tasks.size(); ti < e; ++ti) {
+        if (grp[ti] != 1)
+          continue;
+        ShimTask &u = m.tasks[ti];
+        if (u.issueId >= 0 || u.hostIssued) {
+          emitFailure = "core- or host-issued transfer in the host loop";
+          return false;
+        }
+        for (unsigned g : u.after)
+          if (grp[g] != 1) {
+            emitFailure = "host loop transfer ordered with one outside it";
+            return false;
+          }
+        ++perCh[chName[chOf[ti]]];
+      }
+      // (a trip of more tasks on a channel than its queue holds awaits its
+      // own oldest ones as it goes, as outside the loop)
+      for (auto &[ch, n] : perCh) {
+        auto &q = inFlight[ch];
+        while (!q.empty() && q.size() + std::min(n, queueDepth) > queueDepth) {
+          auto oldest = q.front();
+          q.pop_front();
+          oldest.setIssueToken(true);
+          AIEX::DMAAwaitTaskOp::create(b, loc, oldest.getResult());
+          AIEX::DMAFreeTaskOp::create(b, loc, oldest.getResult());
+        }
+      }
+      auto bound = [&](Value v) -> Value {
+        if (auto c = constIndex(v))
+          return arith::ConstantIndexOp::create(b, loc, *c);
+        Value r = *seqValue(v, Env(), &b, smap);
+        if (!r.getType().isIndex())
+          r = arith::IndexCastOp::create(b, loc, b.getIndexType(), r);
+        return r;
+      };
+      Value lb = bound(m.hostLoop.getLowerBound());
+      Value ub = bound(m.hostLoop.getUpperBound());
+      Value st = bound(m.hostLoop.getStep());
+      seqLoop = scf::ForOp::create(b, loc, lb, ub, st);
+      outerMap = smap;
+      smap.map(m.hostLoop.getInductionVar(), seqLoop.getInductionVar());
+      b.setInsertionPoint(seqLoop.getBody()->getTerminator());
+      return true;
+    };
+    auto leaveLoop = [&]() {
+      // (every task of the trip, those started ahead among them)
+      for (unsigned ti = 0, e = m.tasks.size(); ti < e; ++ti) {
+        if (grp[ti] != 1 || !taskOps[ti])
+          continue;
+        auto &q = inFlight[chName[chOf[ti]]];
+        auto it = llvm::find(q, taskOps[ti]);
+        if (it == q.end())
+          continue;
+        q.erase(it);
+        taskOps[ti].setIssueToken(true);
+        AIEX::DMAAwaitTaskOp::create(b, loc, taskOps[ti].getResult());
+        AIEX::DMAFreeTaskOp::create(b, loc, taskOps[ti].getResult());
+      }
+      b.setInsertionPointAfter(seqLoop);
+      smap = outerMap;
+      seqLoop = scf::ForOp();
+    };
+    bool loopDone = false;
     for (unsigned ti : order) {
       if (issued[ti])
         continue;
+      if (grp[ti] == 1 && !seqLoop && !loopDone) {
+        if (!enterLoop())
+          return segName.str();
+        loopDone = true;
+      }
+      if (grp[ti] != 1 && seqLoop)
+        leaveLoop();
       ShimTask &t = m.tasks[ti];
       issued.set(ti);
       if (t.phantom)
@@ -7496,6 +8060,8 @@ std::string Lowering::emit() {
       }
       emitHost(ti);
     }
+    if (seqLoop)
+      leaveLoop();
     // Host issues: each shim task's channel sends its token under the
     // shim's controller id; a table entry per issue sets the length and
     // queues the descriptor.
@@ -7582,6 +8148,8 @@ std::string Lowering::emit() {
     }
     for (auto &[lock, ts] : outstanding)
       retire(ts);
+    for (AIEX::DMAConfigureTaskOp task : chainTasks)
+      AIEX::DMAAwaitTaskOp::create(b, loc, task.getResult());
     retire(hostTasks);
     // Finite memtile tasks: the device reloaded for the next run.
     if (reset)
