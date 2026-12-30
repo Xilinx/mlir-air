@@ -207,6 +207,12 @@ class Function:
             with InsertionPoint(entry):
                 self.body(*params)
                 ReturnOp([])
+            if self.rounding_mode is not None and not _carries_mode(func):
+                raise ValueError(
+                    f"{self.name}: rounding_mode= reaches the backend through "
+                    "the ops that carry it (casts and arithmetic to bf16; "
+                    "ops.fma carries none), and the body has none"
+                )
         except BaseException:
             # a half-traced body is no function at all
             func.operation.erase()
@@ -215,6 +221,23 @@ class Function:
             herd._in_function = outer
             herd.rounding_mode = herd_mode
         return func
+
+
+def _carries_mode(func):
+    """Whether an op of ``func`` carries a rounding mode, or calls a function
+    whose ops may."""
+    from air.ir import WalkResult
+
+    found = []
+
+    def visit(op):
+        if "roundingmode" in op.attributes or op.name == "func.call":
+            found.append(op)
+            return WalkResult.INTERRUPT
+        return WalkResult.ADVANCE
+
+    func.operation.walk(visit)
+    return bool(found)
 
 
 def function(body=None, *, name=None, minsize=False, rounding_mode=None):

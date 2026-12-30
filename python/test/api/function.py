@@ -171,6 +171,38 @@ def a_rounding_mode_of_its_own():
     print(launch.mlir(target="npu2"))
 
 
+@air.function(rounding_mode="to_nearest_even")
+def fma_only(a, b):
+    b[:] = ops.fma(a[:], a[:], b[:])
+
+
+# CHECK-LABEL: TEST: a_mode_no_op_carries
+# A body whose only rounding is ops.fma carries no mode for the backend.
+# CHECK: fma_only: rounding_mode= reaches the backend through the ops that carry it
+@run
+def a_mode_no_op_carries():
+    S = air.tensor([32], bf16)
+    with air.launch(name="fn9") as launch:
+
+        @launch.body
+        def _():
+            with air.herd(range(1), shape=(1,), rounding_mode="downward") as h:
+
+                @h.body
+                def _(tx):
+                    p = h.private()
+                    a = air.alloc([32], bf16, scope=p, vector=16)
+                    b = air.alloc([32], bf16, scope=p, vector=16)
+                    ops.load(a, S)
+                    try:
+                        fma_only(a, b)
+                    except ValueError as e:
+                        print(e)
+                    ops.store(b, S)
+
+    launch.mlir(target="npu2")
+
+
 @air.function
 def plain_cast(src, dst):
     dst[:] = ops.cast(src[0:32], bf16)
