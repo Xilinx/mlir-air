@@ -24,6 +24,7 @@ if(AIR_ENABLE_AIE)
     AIRCtrlPktShimSharing.cpp
     AIRL1BankPlacement.cpp
     AIRRtToNpuPass.cpp
+    AIRToAIEDirect.cpp
   )
 endif()
 list(APPEND CONVERSION_SOURCES
