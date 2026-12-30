@@ -30,24 +30,28 @@ KERNELS = (
 FA = "fa2_smax_asm,fa2_smp_asm,fa2_resc_asm,fa2_zero8k_asm,fa2_merge_asm,fa2_cput_asm,fa2_cget_asm,fa2_init_asm,fa2_mask_asm,fa2_pk_asm"
 
 
-SM_GEN = f"{sys.executable} -m air.generators.fa.sm_gen"
+SM_GEN = [sys.executable, "-m", "air.generators.fa.sm_gen"]
 
 
 def asm(O, B, layout, tag):
     json.dump(layout, open(f"{O}/layout.json", "w"))
     subprocess.run(
-        f"{SM_GEN} --layout {O}/layout.json --asm {O}/{tag}.s",
-        shell=True,
-        check=True,
+        [*SM_GEN, "--layout", f"{O}/layout.json", "--asm", f"{O}/{tag}.s"], check=True
     )
     subprocess.run(
-        f"{B}/clang --target=aie2p-none-unknown-elf -c {O}/{tag}.s -o {O}/{tag}.o",
-        shell=True,
+        [
+            f"{B}/clang",
+            "--target=aie2p-none-unknown-elf",
+            "-c",
+            f"{O}/{tag}.s",
+            "-o",
+            f"{O}/{tag}.o",
+        ],
         check=True,
     )
     sym = {}
     for l in subprocess.run(
-        f"{B}/llvm-nm {O}/{tag}.o", shell=True, capture_output=True, text=True
+        [f"{B}/llvm-nm", f"{O}/{tag}.o"], capture_output=True, text=True, check=True
     ).stdout.split("\n"):
         f = l.split()
         if len(f) == 3:
@@ -101,27 +105,15 @@ def layout(O):
             f"body end {last} (mod 16 = {last % 16}), last bundle {last - le} B"
         )
         assert ls % 16 == 0 and last % 16 == 0 and last - le == 16, n
-    subprocess.run(
-        f"{SM_GEN} --sim --layout {O}/layout.json --obj-asm {O}/sm.s --funcs {FA}",
-        shell=True,
-        check=True,
-    )
-    subprocess.run(
-        f"{SM_GEN} --layout {O}/layout.json --obj-asm {O}/swiglu.s --funcs swiglu_asm",
-        shell=True,
-        check=True,
-    )
-    subprocess.run(
-        f"{SM_GEN} --layout {O}/layout.json --obj-asm {O}/geglu.s --funcs geglu_asm",
-        shell=True,
-        check=True,
-    )
-    # the sliding window's mask, in an object of its own: causal-only kernels do not carry it
-    subprocess.run(
-        f"{SM_GEN} --obj-asm {O}/maskw.s --funcs fa2_maskw_asm",
-        shell=True,
-        check=True,
-    )
+    lay_json = f"{O}/layout.json"
+    for args in (
+        ["--sim", "--layout", lay_json, "--obj-asm", f"{O}/sm.s", "--funcs", FA],
+        ["--layout", lay_json, "--obj-asm", f"{O}/swiglu.s", "--funcs", "swiglu_asm"],
+        ["--layout", lay_json, "--obj-asm", f"{O}/geglu.s", "--funcs", "geglu_asm"],
+        # the sliding window's mask, in an object of its own: causal-only kernels do not carry it
+        ["--obj-asm", f"{O}/maskw.s", "--funcs", "fa2_maskw_asm"],
+    ):
+        subprocess.run([*SM_GEN, *args], check=True)
     print("wrote", f"{O}/sm.s", f"{O}/swiglu.s", f"{O}/geglu.s", f"{O}/maskw.s")
 
 

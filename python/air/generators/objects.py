@@ -57,7 +57,8 @@ def fa_objects(out_dir="."):
     then the padded kernel). Objects already there are kept."""
     d = Path(out_dir).resolve()
     if all(
-        (d / o).exists() for o in ("fa_bfp16.o", "fa_qk128.o", "fa_maskw.o", "geglu.o")
+        (d / o).exists()
+        for o in ("fa_bfp16.o", "fa_qk128.o", "fa_maskw.o", "swiglu.o", "geglu.o")
     ):
         return
     d.mkdir(parents=True, exist_ok=True)
