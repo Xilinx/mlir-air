@@ -7147,11 +7147,12 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       // fills of the DDR tasks it has started on the shim channel whose flow
       // ends at the chain's memtile channel, at a fill per the channel's
       // bytes over the chains' fills. None when that cannot be read off.
-      auto feedSymbol =
-          [&](AIEX::DMAConfigureTaskOp seg) -> std::optional<StringRef> {
+      // The symbols of the shim channel whose flow ends at a chain's memtile
+      // channel (one channel may carry several allocation symbols).
+      auto feedSymbols = [&](AIEX::DMAConfigureTaskOp seg) {
+        llvm::StringSet<> found;
         if (!device)
-          return std::nullopt;
-        std::optional<StringRef> found;
+          return found;
         for (auto flow : device.getOps<AIE::FlowOp>()) {
           if (flow.getDest() != seg.getTile() ||
               flow.getDestBundle() != AIE::WireBundle::DMA ||
@@ -7162,42 +7163,61 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             if (alloc.getTile() == flow.getSource() &&
                 alloc.getChannelDir() == AIE::DMAChannelDir::MM2S &&
                 alloc.getChannelIndex() == flow.getSourceChannel())
-              found = alloc.getSymName();
+              found.insert(alloc.getSymName());
           });
         }
         return found;
       };
-      auto taskBytes = [](AIEX::DMAConfigureTaskForOp t) {
+      // A task's bytes: its BDs, every repeat. None for a repeat count known
+      // only at run time.
+      auto taskBytes =
+          [](AIEX::DMAConfigureTaskForOp t) -> std::optional<int64_t> {
+        if (t.getRepeatCountVal())
+          return std::nullopt;
         int64_t n = 0;
         t.walk([&](AIE::DMABDOp bd) { n += bd.getLenInBytes(); });
-        return n;
+        return n * (int64_t(t.getRepeatCount()) + 1);
       };
+      // A fill per BD of the chain, all of one length (else the fills a
+      // feed's bytes reach cannot be counted).
+      std::optional<int64_t> chainBD;
+      bool evenFills = true;
+      for (AIEX::DMAConfigureTaskOp seg : c0.segs)
+        seg.walk([&](AIE::DMABDOp bd) {
+          int64_t len = bd.getLenInBytes();
+          if (chainBD && *chainBD != len)
+            evenFills = false;
+          chainBD = len;
+        });
       int64_t total = runs * F;
       // Per chain: the fills fed before each op. Per feed task: the last fill
       // it carries.
       SmallVector<SmallVector<int64_t>> fedAt;
       llvm::DenseMap<Operation *, int64_t> lastFill;
       for (auto &[id, c] : chains) {
-        std::optional<StringRef> sym =
-            c.segs.front().getDirection() == AIE::DMAChannelDir::S2MM
-                ? feedSymbol(c.segs.front())
-                : std::nullopt;
-        SmallVector<AIEX::DMAConfigureTaskForOp> feeds;
+        llvm::StringSet<> syms;
+        if (c.segs.front().getDirection() == AIE::DMAChannelDir::S2MM)
+          syms = feedSymbols(c.segs.front());
+        SmallVector<std::pair<AIEX::DMAConfigureTaskForOp, int64_t>> feeds;
         int64_t bytes = 0;
+        bool known = evenFills;
         for (Operation *op : ops)
           if (auto t = dyn_cast<AIEX::DMAConfigureTaskForOp>(op);
-              t && sym && t.getAlloc().getRootReference().getValue() == *sym) {
-            feeds.push_back(t);
-            bytes += taskBytes(t);
+              t && syms.contains(t.getAlloc().getRootReference().getValue())) {
+            std::optional<int64_t> n = taskBytes(t);
+            known &= n.has_value();
+            feeds.push_back({t, n.value_or(0)});
+            bytes += n.value_or(0);
           }
-        if (feeds.empty() || bytes % total != 0) {
+        if (!known || feeds.empty() || total <= 0 || bytes <= 0 ||
+            bytes % total != 0) {
           fedAt.clear();
           break;
         }
         int64_t fillBytes = bytes / total, cum = 0;
         SmallVector<int64_t> fed(ops.size() + 1, 0);
-        for (AIEX::DMAConfigureTaskForOp t : feeds) {
-          cum += taskBytes(t);
+        for (auto [t, n] : feeds) {
+          cum += n;
           lastFill[t] = llvm::divideCeil(cum, fillBytes) - 1;
           for (Operation *u : t->getUsers())
             if (isa<AIEX::DMAStartTaskOp>(u) && index.count(u))
