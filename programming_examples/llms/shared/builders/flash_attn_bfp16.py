@@ -228,6 +228,14 @@ def bodies(
             [H * NJ * nbl * BW, nbl * 2 * BW * (1 if gqa > 1 else H)] if NG > 1 else []
         )
     SPLIT = max(strides, default=0) > 7 * 2**19
+    # A SPLIT transfer still takes a step's q heads j (HB == 1) at a stride of
+    # nbl * BW: past the range, they would need a transfer each in the order
+    # the herd takes them (lx, j), which this does not issue
+    if HB == 1 and NJ > 1 and nbl * BW > 7 * 2**19:
+        raise ValueError(
+            f"flash_attn_bfp16: {rows} rows at head dim {hd} put a step's q heads "
+            "past a shim buffer descriptor's stride range"
+        )
 
     def nch(
         lx,
