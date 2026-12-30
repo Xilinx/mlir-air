@@ -78,9 +78,11 @@ class Function:
 
         from .ops import Lut
 
-        values, buffers = [], []
+        values, buffers, tables = [], [], []
         for pos, arg in enumerate(args):
             if isinstance(arg, Lut):
+                # the body bakes in how it indexes the table
+                tables.append((pos, arg.step_bits, arg.bias))
                 for table in arg._tables():
                     values.append(table.result if hasattr(table, "result") else table)
                     buffers.append(arg)
@@ -104,7 +106,7 @@ class Function:
 
         # the body's ops take the caller's rounding mode, so a caller in
         # another mode gets a body of its own
-        key = (*(str(v.type) for v in values), herd.rounding_mode)
+        key = (*(str(v.type) for v in values), *tables, herd.rounding_mode)
         decl = self._specs.get(key)
         if decl is None:
             decl = self._specs[key] = self._define(trace, values, buffers)

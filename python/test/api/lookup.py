@@ -133,6 +133,26 @@ def table_argument():
     print(build(body, dtype=i8, out_dtype=i32))
 
 
+WORDS_STEP = ops.Lut(list(range(256)), step_bits=4, dtype=i32, name="words_step")
+
+
+# CHECK-LABEL: TEST: table_arguments_apart
+# Tables of one shape that index apart get bodies of their own.
+# CHECK: func.func private @look_up(
+# CHECK: step_bits = 0 : i32
+# CHECK: func.func private @look_up_1(
+# CHECK: step_bits = 4 : i32
+@run
+def table_arguments_apart():
+    def body(b):
+        o = air.alloc([512], i32, scope=current_herd().private())
+        look_up(o, b, WORDS)
+        look_up(o, b, WORDS_STEP)
+        return o[:]
+
+    print(build(body, dtype=i8, out_dtype=i32))
+
+
 # CHECK-LABEL: TEST: gives_bf16
 # An index with no buffer to type it is a bf16 lookup: into i16, refused.
 # CHECK: TypeError: air.api.ops.lookup reads bf16, got i16
