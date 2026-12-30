@@ -6,13 +6,13 @@
 # Same driver contract as the other llms/ examples: run/profile/chat drive the
 # unified prefill+decode inference driver, and verify plugs into the shared
 # verify/ subsystem (top-k token-set inclusion, NPU q4nx vs HF bf16). Weights
-# come from FastFlowLM's 4-bit model.q4nx bundle (dequant->bf16 on the host).
+# come from FastFlowLM's 4-bit model.q4nx bundle.
 #
 # Quick start:
 #   make compile        — Build the fused prefill (one build for any prompt up to its max_len)
 #   make compile-prefill — Build the per-op prefill ELFs instead (no weights needed)
-#   make compile-decode — Build the fused decode templates (~15 min; no weights)
-#   make run            — Run inference: NPU prefill + fused NPU decode
+#   make compile-decode — Build the fused decode: full ELF + xclbin templates (no weights)
+#   make run            — Run inference: fused NPU prefill + fused NPU decode
 #   make verify         — Top-k token-set inclusion gate: NPU q4nx vs HF bf16
 #
 # Config: 16 layers, emb=2048, 32 heads / 8 KV heads, head_dim=64,
@@ -47,7 +47,8 @@ DRIVER := $(srcdir)/llama32_1b_q4nx_inference.py
 PREFILL := $(srcdir)/llama32_1b_q4nx_prefill.py
 # The fused per-token decode is a SEPARATE reusable example: one dispatch =
 # 16 layers + LM head. `make compile-decode` delegates to it; the inference
-# driver loads its templates + decode_insts_gen at run time.
+# driver loads its full ELF at run time (DECODE_ELF=0: its templates +
+# decode_insts_gen).
 FUSED_DECODE := $(srcdir)/../../fused_decode
 
 # Shared verify framework (programming_examples/llms/verify/).
@@ -65,8 +66,8 @@ help:
 	@echo "Quick start:"
 	@echo "  make compile          Build the fused prefill (one build, any prompt up to its max_len)"
 	@echo "  make compile-prefill  Build the per-op prefill ELFs instead (no weights)"
-	@echo "  make compile-decode   Build the fused decode templates (~15 min, no weights)"
-	@echo "  make run              Run inference ($(N_TOKENS) tokens): NPU prefill + decode"
+	@echo "  make compile-decode   Build the fused decode: full ELF + xclbin templates (no weights)"
+	@echo "  make run              Run inference ($(N_TOKENS) tokens): fused prefill + fused decode"
 	@echo "  make chat             Interactive chat REPL (streaming output)"
 	@echo "  make profile          Run with profiling breakdown"
 	@echo ""
@@ -78,13 +79,16 @@ help:
 	@echo "  make verify-paris     Fast weight-integrity smoke: prefill first-token argmax gate (12366 ' Paris')"
 	@echo ""
 	@echo "Prefill latency sweep:"
-	@echo "  make profile-prefill  Warm prefill TTFT benchmark at CTX (per-ELF breakdown)"
+	@echo "  make profile-prefill  Warm per-op prefill TTFT benchmark at CTX (per-ELF breakdown)"
+	@echo "  make profile-fused-prefill  Fused prefill time at FUSED_LENGTHS"
 	@echo ""
 	@echo "Options (override with make VAR=value):"
 	@echo "  N_TOKENS=1000         Max decode tokens for run/profile/chat"
 	@echo "  PROMPT=\"...\"          Input prompt text (run/profile/diagnosis)"
 	@echo "  MODEL=base|instruct   Model variant (default: instruct)"
-	@echo "  CTX=2048              Prefill context length for profile-prefill: 256 | 512 | 1024 | 2048"
+	@echo "  CTX=2048              Per-op prefill length for profile-prefill: 256 | 512 | 1024 | 2048"
+	@echo "  FUSED_PREFILL_DIR=    Prefill on the per-op prefill instead of the fused one"
+	@echo "  DECODE_ELF=0          Decode on the xclbin templates instead of the full ELF"
 	@echo "  MODEL_SOURCE=...       Q4NX weight source (default: $(MODEL_SOURCE))"
 	@echo ""
 	@echo "Data (external overrides; see README.md):"
@@ -101,15 +105,15 @@ compile-prefill:
 	cd $(BUILD_DIR) && $(PYTHON) $(DRIVER) --compile-only
 
 ## Build the fused decode (delegates to the standalone programming_examples/fused_decode
-## example): the Peano kernels + two templates (decode_L2048 + decode_L2047). ~15 min.
-## Weight-free build; needs a pre-change llvm-link (see that example's README
-## Reproducibility). The inference driver loads its templates at run time.
+## example): the Peano kernels, the full ELF (the default decode) and the two xclbin
+## templates DECODE_ELF=0 runs on (decode_L2048 + decode_L2047). Weight-free build;
+## needs a pre-change llvm-link (see that example's README Reproducibility).
 compile-decode:
 	$(MAKE) -C $(FUSED_DECODE) compile-decode
 
 
 
-## Run unified inference (NPU prefill + fused NPU decode).
+## Run unified inference (fused NPU prefill + fused NPU decode).
 run:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && $(PYTHON) $(DRIVER) \
@@ -173,15 +177,15 @@ gen:
 	cd $(BUILD_DIR) && $(PYTHON) $(DRIVER) --run-only --greedy --n-tokens 12
 
 ## Remove all build artifacts, kernel/weight caches, and verify reports. Also cleans
-## the fused_decode example, because this one's decode templates live THERE: leaving
-## them makes the next `compile-decode` a no-op (it skips when both are present), so
+## the fused_decode example, because this one's decode artifacts live THERE: leaving
+## them makes the next `compile-decode` a no-op (it skips when they are present), so
 ## `clean && compile-decode` would verify whatever binaries ran last -- including
 ## another model's, or ones built by a different compiler.
 clean:
 	rm -rf $(BUILD_DIR) $(srcdir)/_q4nx_* $(srcdir)/.wcache 2>/dev/null || true
 	rm -rf $(srcdir)/../verify/reports 2>/dev/null || true
 	@$(MAKE) --no-print-directory -C $(FUSED_DECODE) clean
-	@echo "Build dirs, caches, verify/reports/ and decode templates removed. Rebuild with 'make compile'."
+	@echo "Build dirs, caches, verify/reports/ and decode artifacts removed. Rebuild with 'make compile'."
 
 FUSED_MODEL := llama32_1b_q4nx
 include $(srcdir)/../shared/fused_prefill/fused_prefill.mk

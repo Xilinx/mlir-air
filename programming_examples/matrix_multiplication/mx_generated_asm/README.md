@@ -46,6 +46,36 @@ GEMM is limited by DDR bandwidth rather than by the cores, so a larger K brings 
 Sizes: M a multiple of 128, N a multiple of 64 COLS ROWS (twice that when ROWS + M / 64 is odd); K a multiple of
 128 up to 512, or of 512 up to 1024; M x K up to about 2.5 MB of A in a memtile.
 
+## K above 1024: K passes (`KConfig`, `build_kpass`)
+
+B's K x 64 panel has to fit a core's L1, which bounds a pass to K = 1024. A larger K (MXINT8, a multiple of 256)
+goes in an even number of K passes of 256 to 1024, all in one launch for up to 8 passes:
+
+- Panel passes are the outer loop, K passes the inner one. Between K passes each core's 64 x 64 blocks stay in the
+  column's memtile as MXINT8 partial sums (one exponent per 8 values, 4608 bytes a block). At the start of the
+  next pass they come back on the core's input stream port 1, after that pass's B panel on the same port, and
+  `gemm_mx_s0i` (or `gemm_mx_inj`) puts them back in the accumulators by multiplying them with an identity matrix
+  held in front of B's panel.
+- A is read from DDR once per panel pass and K pass, in the order the cores consume it: per K pass and half,
+  `[M / 64][K chunks / 2][64][72]` (a row's 64 values of a chunk as MX stores write them, an exponent per 8). The
+  memtile passes it on through a ring of buffers per half without reordering it.
+- The cores send 8 KB per tile in every pass (C's block, or a smaller block followed by whatever comes after it in
+  L1), so that their output DMA runs one chain for the whole launch. An AIE4 memtile channel runs one repeating
+  chain or at most 16 tasks, so each memtile channel's transfers also repeat alike from pass to pass; this is
+  what limits a launch to 8 K passes. Beyond that, K goes in a launch per group of passes, and the partial sums
+  pass from one launch to the next through DDR.
+- N is padded with zero columns to whole panel passes; the herd (`--cols 0 --rows 0`) is chosen by N.
+
+Outputs: C bf16 in blocks `[M / 64][N / 64 R][64][R x 64]` (R the herd's rows; one contiguous block per tile and
+column of cores), row-major (`ROWMAJOR=1`), or MXINT8 blocks `[M / 64][N / 64][64][72]` (`CMX=1`), which are K
+chunks of A for a GEMM that takes C as its A. With `GLU=1`, each 64-column panel of B is 32 gate columns followed by
+the 32 up columns of the same outputs, and the last pass writes h = silu(gate) up in bf16 blocks
+`[M / 64][N / 64 R][64][R x 32]`; the GLU epilogue of a tile runs inside the next tile's kernel calls
+(`gemm_mx_s<s>e`).
+
+The check compares against a model that rounds the partial sums to MXINT8 as the device does, allowing one step of
+that rounding where the model's rounding of a tie may differ.
+
 ## Run
 
 ```
@@ -53,6 +83,9 @@ make run PEANO_INSTALL_DIR=<llvm-aie>                                  # MXFP8, 
 make run FMT=mxi M=2048 N=2048 K=512 PEANO_INSTALL_DIR=<llvm-aie>
 make run COLS=3 ROWS=4 M=2048 N=3072 K=512 PEANO_INSTALL_DIR=<llvm-aie> # 12 cores
 make profile COLS=3 ROWS=4 M=2048 N=6144 K=1024 PEANO_INSTALL_DIR=<llvm-aie>
+make run-kpass M=2048 K=4096 N=4096 PEANO_INSTALL_DIR=<llvm-aie>           # K passes, the herd by N
+make run-kpass M=512 K=2048 N=12288 GLU=1 PEANO_INSTALL_DIR=<llvm-aie>     # GLU
+make run-kpass M=512 K=14336 N=4096 CMX=1 PEANO_INSTALL_DIR=<llvm-aie>     # two launches, C in MXINT8
 ```
 
 The test inputs are integers in [-4, 3]: exact in both formats, and every partial sum is exact in f32, so the

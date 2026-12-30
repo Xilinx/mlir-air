@@ -13,7 +13,7 @@ The checkpoint is [`apple/OpenELM-1_1B-Instruct`](https://huggingface.co/apple/O
 
 These are the native configurations: the fixed-input gate, the CI tests and the profiles use them. One fused prefill build serves all of them and takes any input of up to 2048 tokens; a configuration's KV capacity C bounds the input plus the outputs. Batch size is one.
 
-## Usage
+## Run
 
 See [build, run, verification and profiling commands](../shared/AFFINE_Q4_DEPLOYMENTS.md).
 `make help` lists the common interface. `make compile-all`, `make verify-all` and
@@ -27,21 +27,24 @@ The reference is the checkpoint's own Python implementation, which these tools
 run in the Transformers 4.39.3 environment `AIR_OPENELM_REFERENCE_PYTHON` names
 (`shared/setup_reference_envs.py`).
 
-## Prompts of up to 2048 tokens on the bfp16 layer kernel
+## Performance
+
+Decode and prefill are measured nightly on the LLMs on NPU page:
+[decode](https://xilinx.github.io/mlir-air/dev/llms/#decode-throughput-vs-context-toks),
+[prefill](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms).
+Locally, `make profile P=<P>` measures one native configuration's TTFT and decode,
+and `make profile-fused-prefill FUSED_LENGTHS=512,1024,2048` the prefill alone.
+
+## Design
+
+### Prompts of up to 2048 tokens on the bfp16 layer kernel
 
 A prompt of up to 2048 tokens runs each layer as one bfp16 kernel
 ([fused_prefill/layer.py](../shared/fused_prefill/layer.py)), compiled for 512, 1024 or 2048 rows,
 whichever is the smallest that holds it. It uses the fused prefill's embedding and LM head. Longer prompts take
-the fused prefill below. It runs every layer at the widest layer's shape, zero-padded as the fused prefill pads it. Prefill time from `make profile-fused-prefill FUSED_LENGTHS=512,1024,2048`
-(NPU2, Strix Halo, three alternating runs each, 2026-12-27):
+the fused prefill below. It runs every layer at the widest layer's shape, zero-padded as the fused prefill pads it.
 
-| Input length | fused prefill (ms) | bfp16 layer kernel (ms) |
-| --- | ---: | ---: |
-| 512 | 191–194 | 135–148 |
-| 1024 | 389–390 | 199–201 |
-| 2048 | 934–938 | 356–360 |
-
-## Prefill on the fused prefill
+### Prefill on the fused prefill
 
 The host runs the embedding lookup, the RMSNorms, the per-head q/k RMSNorms,
 RoPE, residual adds, SwiGLU and the operand layouts, and overlaps them with the
@@ -51,10 +54,10 @@ device is the shape of the widest layer (32 q heads, 8 KV heads, FFN 8192);
 `OpenELMPrefill` reads each layer's widths from the checkpoint's config.json
 and zero-pads its weights up to that shape, as the decode does.
 
-## Implementation and measured results
+### Implementation
 
 The decode's RMSNorms keep OpenELM's order: normalize in FP32, round to BF16,
 then multiply by the learned BF16 weight (`weight_last` in
 `fused_decode/rms_core.py`).
 
-See the [architecture and source guide](../shared/AFFINE_Q4_IMPLEMENTATION.md) for the model-specific mapping and common infrastructure. [Fresh upstream verification and profiling](../shared/AFFINE_Q4_RESULTS.md) lists all native configurations as measured with the earlier per-op prefill; the accompanying JSON retains gate hashes and individual request samples.
+See the [architecture and source guide](../shared/AFFINE_Q4_IMPLEMENTATION.md) for the model-specific mapping and common infrastructure.

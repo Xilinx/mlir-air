@@ -140,8 +140,7 @@ columns (M-parallel) and `--herd-n` to rows (N-parallel), so on NPU2
 `M != N`.
 
 **Small herds need `--runtime-loop-tiling 1`.** `runtime_loop_tiling_sizes`
-defaults to `[2, 2]` and is worth ~26% throughput (183us vs 232us at 512^3,
-4x4). It is not safe when the herd is small enough that AIR gives the C drain a
+defaults to `[2, 2]`, which is faster than `[1, 1]`. It is not safe when the herd is small enough that AIR gives the C drain a
 single shim channel: the shim-BD fold then collapses that drain across every
 launch iteration into one task with one await, so only the first launch
 iteration's output is written while all the input fills still run. Observed at

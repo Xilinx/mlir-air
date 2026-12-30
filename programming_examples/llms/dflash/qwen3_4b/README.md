@@ -5,10 +5,10 @@ The selected mapping uses cached normalized activations, parallel attention
 shards, native K layout, and reuse of the attention P/V operands.
 B8 is the default; set `BLOCK_SIZE=16` for the two-wave B16 mapping described
 in [B16](docs/b16-megakernel.md), or `BLOCK_SIZE=24` for the three-wave
-[B24](docs/b24-megakernel.md) mapping. Measured results and their scope are in
+[B24](docs/b24-megakernel.md) mapping. Checks, reports and their scope are in
 [validation](docs/validation.md).
 
-## Environment
+## Run
 
 Use the same MLIR-AIR build environment as the other `llms` examples. Source
 `utils/env_setup.sh` with your AIR, MLIR-AIE, Peano, and LLVM installations and
@@ -34,8 +34,6 @@ prefill/decode share the identical embedding. Verification loads its CPU
 reference in a separate process. Disk space is also needed for the Hugging Face
 checkpoints, packed caches, and compiler intermediates.
 
-## Commands
-
 ```sh
 make download          # Seed pinned models/reference and Full80 dataset once
 make weights           # Pack persistent target/drafter caches
@@ -43,13 +41,6 @@ make compile           # Target + drafter + NPU prepass + NPU prefill
 make run               # Stream one response
 make run PROMPT="Explain speculative decoding." N_TOKENS=128
 make chat              # Prepare once, then accept and stream prompts
-make verify-host       # Acceptance, EOS and streaming checks without the NPU
-make verify            # DFlash state checks and HF BF16 top-5 comparison
-make benchmark         # Fixed 80-prompt DFlash decode benchmark
-make compile-baseline  # Current upstream B1, for the paired study
-make full20            # Nightly paired B1 + DFlash, 4 inputs per dataset
-make full80            # Optional paired B1 + DFlash, 16 inputs per dataset
-make profile           # Short fixed-prompt NPU prefill + decode profile
 
 make compile BLOCK_SIZE=16
 make run BLOCK_SIZE=16
@@ -64,15 +55,39 @@ make verify BLOCK_SIZE=24
 NPU execution is serialized with `/tmp/mlir-air-npu.lock`. `chat` treats each prompt as an
 independent request. Output appears as each verified token block is committed.
 
+## Verification
+
+```sh
+make verify-host       # Acceptance, EOS and streaming checks without the NPU
+make verify            # DFlash state checks and HF BF16 top-5 comparison
+```
+
+The same-arithmetic sequential oracle checks speculative logic independently
+of B1's GEMV arithmetic. The upstream model comparator additionally checks
+output tokens against a BF16 reference. These checks have different scopes;
+passing a token comparator alone does not establish repeatability or correct
+KV commit behavior.
+
+## Performance
+
+Acceptance and speedup over B1 decode are on the nightly page:
+[speculative decoding](https://xilinx.github.io/mlir-air/dev/llms/#speculative-decoding).
+
+```sh
+make profile           # Short fixed-prompt NPU prefill + decode profile
+make benchmark         # Fixed 80-prompt DFlash decode benchmark
+make compile-baseline  # Current upstream B1, for the paired study
+make full20            # Nightly paired B1 + DFlash, 4 inputs per dataset
+make full80            # Optional paired B1 + DFlash, 16 inputs per dataset
+```
+
 Nightly runs Full20: the first four cases from each dataset in the frozen
 Full80 manifest, one pass per engine. Full80 remains an explicit optional study.
 Both use the same saved-prefill inputs, cap2048/EOS setting and complete-loop
-decode timer. Their results are separate; the Full80 result above is not a
-Full20 measurement. Both reuse the same model and dataset downloads.
-The local Full20 LIT completes in **13.8 minutes** with cached builds; see
+decode timer, and reuse the same model and dataset downloads. See
 [CI setup and budgets](docs/ci.md).
 
-## Models and arithmetic
+## Model config
 
 | Component | Source and computation |
 |---|---|
@@ -93,13 +108,12 @@ are shared across all configurations.
 
 `model_paths.py` records exact checkpoint revisions. Packed caches default to
 `~/.cache/mlir-air/dflash/qwen3_4b/` and can be overridden with
-`DFLASH_TARGET_CACHE` and `DFLASH_DRAFT_CACHE`. The target packing intentionally
-reproduces the historical DFlash study's BF16-dequantize/requantize arithmetic;
-current upstream B1 can instead pack the bundle's raw Q4 values. These caches
+`DFLASH_TARGET_CACHE` and `DFLASH_DRAFT_CACHE`. The target packing uses
+BF16-dequantize/requantize arithmetic; current upstream B1 can instead pack the bundle's raw Q4 values. These caches
 are kept separate. The drafter decoder is quantized; BF16 describes its source
 checkpoint and context-preparation weights, not all decoder projections.
 
-## What to read
+## Design
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): model flow, state and tile responsibilities.
 - [Code map](docs/code-map.md): file responsibilities, build/request call graph,
@@ -115,9 +129,3 @@ checkpoint and context-preparation weights, not all decoder projections.
 - [Compatibility](docs/compatibility.md): current upstream integration evidence.
 - [Validation](docs/validation.md): checks, reports and timing boundaries.
 - [Nightly CI](docs/ci.md): suite entrypoints, pinned resources, caching and budgets.
-
-The same-arithmetic sequential oracle checks speculative logic independently
-of B1's GEMV arithmetic. The upstream model comparator additionally checks
-output tokens against a BF16 reference. These checks have different scopes;
-passing a token comparator alone does not establish repeatability or correct
-KV commit behavior.

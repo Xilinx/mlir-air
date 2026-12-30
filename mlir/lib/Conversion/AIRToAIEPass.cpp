@@ -4418,6 +4418,11 @@ struct AllocL1BuffersPattern : public OpRewritePattern<memref::AllocOp> {
         alloc->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName()),
         herd_local_x, herd_local_y);
 
+    // Pass a requested bank on to the buffer; aie-assign-buffer-addresses
+    // places it there.
+    if (auto bank = alloc->getAttrOfType<IntegerAttr>("aie.mem_bank"))
+      buffer.setMemBankAttr(rewriter.getI32IntegerAttr(bank.getInt()));
+
     rewriter.replaceOp(alloc, buffer->getResults());
     return success();
   }
@@ -6775,6 +6780,51 @@ static Value memtileSideMemref(Operation *op) {
         if (air::isL2(t))
           return v;
   return nullptr;
+}
+
+// Bank requests (aie.mem_bank on an alloc) are checked before anything is
+// lowered: the bank is a non-negative i32 on a core's L1 alloc. A buffer that
+// a core-started DMA moves is placed at a fixed address, and with
+// use-objectfifo the objectfifo allocates the channel's buffers itself, so
+// neither can take a bank.
+static LogicalResult diagnoseMemBankRequests(ModuleOp module, bool useObjFifo) {
+  WalkResult result = module.walk([&](memref::AllocOp alloc) {
+    Attribute attr = alloc->getAttr("aie.mem_bank");
+    if (!attr)
+      return WalkResult::advance();
+    auto bank = dyn_cast<IntegerAttr>(attr);
+    if (!bank || !bank.getType().isSignlessInteger(32) ||
+        bank.getValue().isNegative()) {
+      alloc.emitOpError("aie.mem_bank must be a non-negative i32 bank index");
+      return WalkResult::interrupt();
+    }
+    if (!air::isL1(alloc.getType())) {
+      alloc.emitOpError("aie.mem_bank applies only to L1 allocations");
+      return WalkResult::interrupt();
+    }
+    Value memref = alloc.getMemref();
+    if (auto exec = dyn_cast_if_present<air::ExecuteOp>(alloc->getParentOp()))
+      memref = exec->getResult(1);
+    for (Operation *user : memref.getUsers()) {
+      if (!isa<air::ChannelInterface>(user))
+        continue;
+      if (user->hasAttr("air.device_issue")) {
+        user->emitOpError(
+            "is started by a core at run time, which places its buffer at a "
+            "fixed address; the buffer cannot also request a bank "
+            "(aie.mem_bank)");
+        return WalkResult::interrupt();
+      }
+      if (useObjFifo) {
+        alloc.emitOpError("requests a bank (aie.mem_bank), which "
+                          "use-objectfifo cannot honour: the objectfifo "
+                          "allocates its own buffers");
+        return WalkResult::interrupt();
+      }
+    }
+    return WalkResult::advance();
+  });
+  return failure(result.wasInterrupted());
 }
 
 class AIRToAIEPass : public air::impl::AIRToAIEBase<AIRToAIEPass> {
@@ -13932,6 +13982,10 @@ public:
     // Before anything is emitted: an op no AIE core can run would otherwise
     // be lowered into IR that looks fine and cannot execute.
     if (failed(diagnoseComputeOutsideHerd(module))) {
+      signalPassFailure();
+      return;
+    }
+    if (failed(diagnoseMemBankRequests(module, clUseObjFifo))) {
       signalPassFailure();
       return;
     }

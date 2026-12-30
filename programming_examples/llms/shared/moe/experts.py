@@ -1,9 +1,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""A MoE model's routed experts on a fused prefill device of their own: the row-split GEMM (Config(rs=True),
-device._gemm_rs) on all 32 cores, each Q4_K weight block dequantized once per core pair and shared through
-neighbour memory, an expert block's rows in 16-row groups (mg). The gate | up GEMM's GLU drain writes the down GEMM's
-A (device.RS_GLU), so a layer's experts are one gate | up run and one down run (engine.RSEngine.experts).
+"""A MoE model's routed experts in prefill, on a device of their own built and run with the fused prefill
+machinery (shared/fused_prefill): the row-split GEMM (Config(rs=True), device._gemm_rs) on all 32 cores, each Q4_K
+weight block dequantized once per core pair and shared through neighbour memory, an expert block's rows in 16-row
+groups (mg). The gate | up GEMM's GLU drain writes the down GEMM's A (device.RS_GLU), so a layer's experts are one
+gate | up run and one down run (engine.RSEngine.experts).
 
 The device depends only on the model's width and expert width: build it with build.main("experts:<d_model>:<inter>",
 [BUILD_DIR, ...]) (build.load_spec), run it with Experts(BUILD_DIR, d_model, inter). A model next to it keeps its own
@@ -18,10 +19,10 @@ drain (packing.rs_glu_units) on the way in.
 import types
 from pathlib import Path
 
-from . import device as D
-from . import hostops as H
-from . import packing as PK
-from .engine import RSEngine, built_max_len
+from ..fused_prefill import device as D
+from ..fused_prefill import hostops as H
+from ..fused_prefill import packing as PK
+from ..fused_prefill.engine import RSEngine, built_max_len
 
 GU, DN = "gu", "down"
 GROUP = 4 * D.Q4K_PF_BYTES  # one column block of a 128-row group, laid out
@@ -34,7 +35,7 @@ def groups(d_model, inter):
 
 def spec(d_model, inter, max_len=4096):
     """The device's spec (build.py): its GEMMs, every mg of each."""
-    from .build import attn_points
+    from ..fused_prefill.build import attn_points
 
     shapes = {GU: (d_model, 2 * inter), DN: (inter, d_model)}
     form = {GU: D.RS_GLU, DN: D.RS_GLU_A}
@@ -63,7 +64,7 @@ def spec(d_model, inter, max_len=4096):
 def build(spec_name, d_model, inter, argv=None):
     """python3 fused_build.py BUILD_DIR [-j N] [--max-len N] of a MoE model: its fused prefill device (spec_name,
     build.load_spec) into BUILD_DIR, its experts device into BUILD_DIR/experts."""
-    from .build import main
+    from ..fused_prefill.build import main
 
     a = main(spec_name, argv)
     main(

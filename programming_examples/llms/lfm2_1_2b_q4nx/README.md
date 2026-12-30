@@ -14,18 +14,104 @@ layers are attention; the other 10 are `Lfm2ShortConv`, a gated causal depthwise
 convolution — and the schedule is irregular (attention at 2, 5, 8, 10, 12, 14),
 so nothing here may be driven off a modulo.
 
-- **Batched prefill** (`lfm2_1_2b_q4nx_prefill.py`) — dequant Q4_0→bf16 on the
-  host, then op-by-op bf16 GEMM / RMSNorm / QK-norm / RoPE / SwiGLU /
-  causal-GQA flash attention **and** the ShortConv leaves (gate, depthwise
-  conv, gate) all on the NPU with resident weight BOs.
+- **Fused prefill** (the shared [fused prefill device](../shared/fused_prefill),
+  `make compile`) — every op of a 128-token chunk on one configured device: the
+  Q4_0 GEMMs (dequantized on the cores), the attention layers' GQA attention and
+  the LM head. The host runs a layer at a time over the prompt's chunks and does
+  the norms, QK-norm, RoPE, SwiGLU products, residuals and the ShortConv gating
+  and depthwise convolution itself, overlapped with the device's next chunk
+  (`shared/fused_prefill/lfm2.py`). `FUSED_PREFILL_DIR=` selects the per-op
+  prefill (`lfm2_1_2b_q4nx_prefill.py`, built by `make compile-prefill`) instead.
 - **Fused per-token decode** (the standalone [`fused_decode`](../../fused_decode)
   example) — one dispatch = **all 16 layers, both types** + LM head. The layer
   type is chosen per wave by a runtime arm, and the kernels branch on it
-  internally, so the whole hybrid is ONE xclbin.
+  internally, so the whole hybrid is one artifact. By default that artifact is a
+  full ELF serving every context length; `DECODE_ELF=0` selects the xclbin
+  templates instead.
 - **Host orchestration** (`lfm2_1_2b_q4nx_inference.py`) — embedding, final
   RMSNorm, sampler, chat template, EOS and streaming between tokens.
 
-## Architecture
+## Run
+
+### Prerequisites
+
+```bash
+source utils/env_setup.sh
+pip install -r requirements.txt        # huggingface_hub, safetensors, transformers
+export HF_TOKEN=...                    # checkpoint + tokenizer download
+```
+
+### Commands
+
+```bash
+# The fused prefill (no weights or NPU needed). `make compile-prefill` builds
+#   the 7 per-op prefill ELFs instead.
+make compile
+
+# The fused hybrid decode: the full ELF, plus the xclbin templates DECODE_ELF=0
+#   and `make decode-gate` run on (no weights needed)
+make compile-decode
+
+# Run inference (NPU prefill + fused NPU decode)
+make run
+
+# With the decode-throughput / TTFT profiling summary
+make profile
+
+# Interactive multi-turn chatbot (streams tokens)
+make chat
+
+# Correctness gate: top-k token-set inclusion, NPU q4_0 vs HF bf16
+make verify
+
+# Fast weight-integrity smoke: prefill first token -> *** PARIS ***
+make verify-paris
+```
+
+## Verification
+
+| gate | what it covers | pass condition |
+|---|---|---|
+| `python3 lfm2_1_2b_q4nx_weights.py --gate` | Q4_0 round-trip on a real tensor | cosine > 0.99 (Q4_0 reaches 0.9953) |
+| `make fused-prefill` / `fused-prefill-long` | fused prefill only, one and three chunks, vs the fp32 reference | logit cosine and first token |
+| `make verify-paris` | per-op prefill only: weights, schedule, every GEMM's operand order | first token ' Paris' |
+| `make decode-gate` | decode only, both layer types interleaved, no prefill | see below |
+| `make verify` | **end to end**, top-k token-set inclusion vs HF bf16 | 2 prompts × 32 tokens, k=5 |
+
+`make verify` is the gate that matters, and the one CI runs. The others
+exist to localise a failure: they split "the weights are wrong" from "the decode
+is wrong" from "the prefill is wrong", which the end-to-end gate cannot.
+
+### Reading the decode gate
+
+`lfm2_1_2b_q4nx_decode_gate.py` scores logits **and** the read-back ShortConv
+state per layer. Two things about it are worth knowing before reading a number:
+
+- It uploads **zero q-norm weights** on purpose, which makes every attention
+  score 0 and the softmax uniform, so the attention output is exactly
+  `V / ATTN_L`. That removes the unrecoverable score scale from the comparison —
+  at the cost of not covering RoPE, QK-norm or the score path. `make verify`
+  covers those.
+- bf16-on-device against an f32 reference **compounds down the residual
+  stream**, so cosine falls with depth for reasons that are not defects. Judge
+  exactness at one layer (`make _compile_decode_build LAYERS=1`, expect ≥ 0.996) and
+  the whole model on cosine plus top-1 agreement. The carried-state check is
+  depth-independent by construction: it bounds what one *model layer* adds, not
+  the total.
+
+## Performance
+
+Decode and prefill are measured nightly on the
+[LLMs on NPU page](https://xilinx.github.io/mlir-air/dev/llms/#decode-throughput-vs-context-toks)
+([prefill](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms)).
+Locally: `make profile` (TTFT and decode tok/s end to end),
+`make profile-fused-prefill` (fused prefill time at each of `FUSED_LENGTHS`) and
+`make profile-prefill CTX=2048` (warm per-op prefill TTFT).
+
+## Model config
+
+16 layers (6 attention + 10 ShortConv), emb 2048, 32 heads / 8 KV heads,
+head_dim 64, hidden 8192, conv_dim 2048, 3 conv taps, vocab 65536, QK-norm.
 
 ```
                         ATTENTION (6)              SHORTCONV (10)
@@ -39,8 +125,12 @@ so nothing here may be driven off a modulo.
         out_proj -> +residual -> RMSNorm(ffn_norm) -> SwiGLU FFN -> +residual
 ```
 
-`out_proj` is 2048×2048 for **both** block types, which is why one `o_ffn` ELF
-serves both: the ShortConv result lands where attention output would.
+`out_proj` is 2048×2048 for **both** block types, so the ShortConv result lands
+where attention output would, and the layer's tail (`out_proj`, residual, FFN)
+is the same op for both (one `o_ffn` ELF in the per-op prefill). The decode
+streams 0.755 GB of Q4_0 weights per token.
+
+## Design
 
 ### The prefill hands the decode TWO regions
 
@@ -61,22 +151,13 @@ deliberate: it keeps the decode's per-layer address a plain `iv * SLAB` and
 costs a few hundred KB, where the alternative is an irregular per-layer offset
 table threaded through every DMA in the launch.
 
-## Performance (NPU2, AMD Strix, 16 layers, warm)
+The prefill runs in a worker subprocess that releases the NPU before the decode
+sets up. It hands back the attention layers' roped-K / raw-V, the ShortConv
+layers' carried state and the first token, and `FusedDecoder.seed_state` lays
+them into the two regions. The fused prefill carries the same state across its
+128-token chunks, so the state it hands over is the one the last chunk leaves.
 
-- **Prefill TTFT** @ 2048 ≈ **1.42 s** warm (`make profile`; the cold number
-  includes the one-time host weight load and Q4_0 quantization and is not the
-  steady-state figure).
-- **Decode**: **53.2 tok/s** end to end (`make profile`, 200 tokens) — the whole
-  model in ONE dispatch, streaming 0.755 GB of weights per token.
-- Decode-only, synthetic weights, 64 iters: 18.1 ms/token at ATTN_MAXL 2048
-  (55.2 tok/s) and 15.6 ms at 16. Context is nearly free here: 2032 extra tokens
-  of KV cost 2.5 ms, i.e. **0.12 ms per 1k**.
-
-Measure them yourself with `make profile` (end to end) and
-`make decode-gate` (decode only). Check `uptime` first — a busy box has produced
-phantom regressions here before.
-
-## Why Q4_0 from the fp checkpoint
+### Why Q4_0 from the fp checkpoint
 
 The device kernels are built `-DQ4_0`: symmetric signed int4, `w = q * scale`,
 per 32-element group along the reduction dim, with no offset term. There is no
@@ -84,96 +165,43 @@ pre-quantized LFM2 bundle, and re-quantizing an *affine* 4-bit bundle into a
 symmetric grid would quantize twice and lose more than starting from full
 precision. So the weights are quantized once, from the bf16 checkpoint —
 simpler and strictly more accurate. Round-trip cosine is **0.9953**
-(`make gate`); that is the correct bar for Q4_0, not the ~0.997 an affine Q4_1
+(`python3 lfm2_1_2b_q4nx_weights.py --gate`); that is the correct bar for Q4_0, not the ~0.997 an affine Q4_1
 codec reaches.
 
-## Prerequisites
+### Context length
 
-```bash
-source utils/env_setup.sh
-pip install -r requirements.txt        # huggingface_hub, safetensors, transformers
-export HF_TOKEN=...                    # checkpoint + tokenizer download
-```
+The fused prefill takes a prompt of any length up to its build's `max_len`
+(2048 in `shared/fused_prefill/models.py`, or `FUSED_MAX_LEN` at
+`make compile-fused-prefill`) in `ceil(P/128)` chunks with no padding; a longer
+prompt is an error. The per-op prefill pads to `--seq-len` (2048).
 
-## Quick Start
+The decode is built at `ATTN_MAXL = LBUILD` (2048); prompt plus generated tokens
+must fit in it. The attention kernel skips fully-masked blocks, so one artifact
+is correct at every context length in `[1, ATTN_MAXL]`. In the default full ELF
+(`decode_scratchpad.*`) the context-dependent values are mlir-aie scratchpad
+parameters the host writes each dispatch, which needs a pyxrt with
+`run.get_ctrl_scratchpad_bo()`. With `DECODE_ELF=0` the driver runs the xclbin
+templates (`decode_L2048` + `decode_L2047`), patching the L-dependent
+instruction words per token (`decode_insts_gen.py`). See
+[fused_decode/README.md](../../fused_decode/README.md#design).
 
-```bash
-# Build 1 — The fused prefill (no weights/NPU needed). `make compile-prefill`
-#   builds the 7 per-op prefill ELFs instead.
-make compile
+> **Trap (xclbin templates).** `compile-decode-elf` refuses `LAYERS`, so a
+> bisect build goes to the templates: `make _compile_decode_build LAYERS=N`
+> writes a short build under the *same* `decode_L<ATTN_MAXL>.*` name, and the
+> template is selected by context reach, not layer count — so with
+> `DECODE_ELF=0` a leftover 1-layer build gets picked for a short prompt and
+> silently runs one layer of a sixteen-layer model. The driver checks the
+> template's own compiled signature and refuses, but `make clean` after a bisect
+> is the habit to keep.
 
-# Build 2 — Fused hybrid decode templates (decode_L2048 + decode_L2047 slope ref)
-make compile-decode
-
-# Run inference (NPU prefill + fused NPU decode)
-make run
-
-# With the decode-throughput / TTFT profiling summary
-make profile
-
-# Interactive multi-turn chatbot (streams tokens)
-make chat
-
-# Correctness gate: top-k token-set inclusion, NPU q4_0 vs HF bf16
-make verify
-
-# Fast weight-integrity smoke: prefill first token -> *** PARIS ***
-make verify-paris
-```
-
-## Correctness
-
-| gate | what it covers | result |
-|---|---|---|
-| `make gate` | Q4_0 round-trip on a real tensor | cosine **0.9953** |
-| `make verify-paris` | prefill only: weights, schedule, every GEMM's operand order | first token **' Paris'** |
-| `make decode-gate` | decode only, both layer types interleaved, no prefill | see below |
-| `make verify` | **end to end**, top-k token-set inclusion vs HF bf16 | **PASS**, 2 prompts × 32 tokens, k=5 |
-
-`make verify` is the gate that matters, and the one CI runs. The other three
-exist to localise a failure: they split "the weights are wrong" from "the decode
-is wrong" from "the prefill is wrong", which the end-to-end gate cannot.
-
-### Reading the decode gate
-
-`lfm2_1_2b_q4nx_decode_gate.py` scores logits **and** the read-back ShortConv
-state per layer. Two things about it are worth knowing before reading a number:
-
-- It uploads **zero q-norm weights** on purpose, which makes every attention
-  score 0 and the softmax uniform, so the attention output is exactly
-  `V / ATTN_L`. That removes the unrecoverable score scale from the comparison —
-  at the cost of not covering RoPE, QK-norm or the score path. `make verify`
-  covers those.
-- bf16-on-device against an f32 reference **compounds down the residual
-  stream**, so cosine falls with depth for reasons that are not defects. Judge
-  exactness at one layer (`make compile-decode LAYERS=1`, expect ≥ 0.996) and
-  the whole model on cosine plus top-1 agreement. The carried-state check is
-  depth-independent by construction: it bounds what one *model layer* adds, not
-  the total.
-
-## How it works
-
-The decode is ONE xclbin whose per-token context length `L` is set by patching a
-few instruction words on the host (`decode_insts_gen.py`). Two same-`ATTN_MAXL`
-builds (`decode_L2048` + `decode_L2047`) calibrate the L-slope, so the generator
-can synthesize the instruction stream for any `L` in `[1, 2048]` — byte-identical
-to a native per-L build. The attention kernel skips fully-masked blocks, so the
-single template is correct at every context length.
-
-> **Trap.** `make compile-decode LAYERS=N` writes a short bisect build under the
-> *same* `decode_L<ATTN_MAXL>.*` name, and the template is selected by context
-> reach, not layer count — so a leftover 1-layer build gets picked for a short
-> prompt and silently runs one layer of a sixteen-layer model. The driver checks
-> the template's own compiled signature and refuses, but `make clean` after a
-> bisect is the habit to keep.
-
-## Key Files
+### Key files
 
 | file | role |
 |---|---|
 | `lfm2_1_2b_q4nx_weights.py` | Q4_0 loader: HF bf16 → Q4_0 → bf16, plus the config |
-| `lfm2_1_2b_q4nx_prefill.py` | batched NPU prefill; fills the KV cache **and** the conv state |
+| `../shared/fused_prefill/lfm2.py` | the fused prefill of LFM2 (default); fills the KV cache **and** the conv state |
+| `lfm2_1_2b_q4nx_prefill.py` | the per-op prefill (`FUSED_PREFILL_DIR=`); same hand-off |
 | `lfm2_1_2b_q4nx_inference.py` | driver: prefill + fused decode + host sampling/chat |
 | `lfm2_1_2b_q4nx_decode_gate.py` | decode-only numerics, per layer |
 | `verify_adapter.py` | plugs into `llms/verify/` for `make verify` |
-| `../../fused_decode/` | the fused hybrid decode builder and its kernels |
+| `../../fused_decode/` | the fused hybrid decode builder, its kernels, `decode_elf.py` |
