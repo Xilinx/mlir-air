@@ -1,6 +1,6 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""Symbolic cycle simulator for the AIE2P bundles gemm_gen.py emits (timing from llvm-aie's AIE2PGenSchedule.td).
+"""Symbolic cycle simulator for the AIE2P bundles gemm_gen emits (timing from llvm-aie's AIE2PGenSchedule.td).
 
 An op issued at T reads an operand of cycle u at T+u-1; a def of cycle d is visible from T+d. Values are symbolic:
 accumulator halves carry (tile, half, count), vector registers carry the tile they were popped from, so a VMAC that

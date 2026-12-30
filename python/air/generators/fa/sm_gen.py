@@ -1,6 +1,6 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""sm_gen.py: generator of the bfp16 layer's vector sweeps as AIE2P assembler functions.
+"""sm_gen: generator of the bfp16 layer's vector sweeps as AIE2P assembler functions.
 
 Flash attention:
   fa2_smax_asm    per row block the elementwise max over its S tiles, the row max, the new running max and the
@@ -19,7 +19,7 @@ The gate|up GEMM's epilogue:
   geglu_asm       GELU(gate) * up (tanh form), likewise
 
 Ops are listed in program order with fixed registers; a list scheduler places each at the earliest cycle that
-satisfies the timing of itin.py (an op issued at T reads an operand of cycle u at T+u-1; a def of cycle d is visible
+satisfies the timing of itin (an op issued at T reads an operand of cycle u at T+u-1; a def of cycle d is visible
 from T+d):
   RAW  read cycle T+u-1 >= visible cycle of the value;
   WAW  new value visible strictly after the previous one;
@@ -29,7 +29,7 @@ from T+d):
 Each sweep is a zero-overhead loop over its periodic part. --sim runs the emitted bundles in a numeric simulator
 and compares them with a numpy model.
 
-usage: python3 sm_gen.py [--sim] [--layout L.json] [--asm OUT.s] [--obj-asm OUT.s]   (sm_mk.py runs it)
+usage: python3 -m air.generators.fa.sm_gen [--sim] [--layout L.json] [--asm OUT.s] [--obj-asm OUT.s]   (sm_mk runs it)
 """
 
 import argparse
@@ -37,7 +37,7 @@ import sys
 
 import numpy as np
 
-from itin import itin
+from .itin import itin
 
 # ---------------------------------------------------------------- registers
 
@@ -1291,7 +1291,7 @@ class Sim:
             self.mem[p : p + 64] = v["src"][:64]
             out.append((op.sem[2], p + op.sem[3], d("ptr_out")))
         elif k == "shf":
-            from shuffle import shuffle_bytes
+            from .shuffle import shuffle_bytes
 
             out.append((op.sem[1], shuffle_bytes(v["s1"], v["s2"], v["mod"]), d("dst")))
         elif k == "stconv":
@@ -2001,7 +2001,7 @@ def main():
         help="with --obj-asm: comma-separated functions to write (default: all)",
     )
     ap.add_argument(
-        "--layout", default=None, help="json {name: {pad, grow}} from sm_mk.py"
+        "--layout", default=None, help="json {name: {pad, grow}} from sm_mk"
     )
     ap.add_argument(
         "--obj-asm",

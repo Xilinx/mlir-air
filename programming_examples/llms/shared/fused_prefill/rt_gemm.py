@@ -18,19 +18,18 @@ import importlib.util
 import json
 import os
 import shutil
-import subprocess
-import sys
 import time
 from pathlib import Path
 
 import numpy as np
 import pyxrt as xrt
 
+from air.generators.objects import g2_object
+
 from .engine import Ctx
 
 HERE = Path(__file__).resolve().parent
 RT_DIR = HERE.parents[2] / "matrix_multiplication" / "bfp16_runtime_shape"
-GEMM_DIR = RT_DIR.parent / "bfp16_generated_asm"
 # the largest K piece: the K steps of B a memtile holds beside a bf16 C
 RT_KP = 3584
 TM, TN, TK = 64, 112, 64
@@ -58,20 +57,11 @@ def rt_example():
 
 
 def _microkernel(work, tm, tn):
-    """gen/g2.py's microkernel (and its cast) for a tm x tn C tile, work/kernel.o."""
-    subprocess.run(
-        [sys.executable, str(GEMM_DIR / "gen" / "g2.py"), "--m", str(tm), "--k",
-         str(TK), "--n", str(tn), "--half", str(tm * tn // 2), "--max-bundles",
-         "3000", "--sim", "--obj-asm", "gemm_stripe.s"],
-        cwd=work, check=True,
+    """air.generators.g2's microkernel (and its cast) for a tm x tn C tile, work/kernel.o."""
+    return g2_object(
+        work / "kernel.o", "--m", tm, "--k", TK, "--n", tn, "--half", tm * tn // 2,
+        "--max-bundles", 3000, "--sim",
     )  # fmt: skip
-    peano = Path(os.environ["PEANO_INSTALL_DIR"]) / "bin" / "clang"
-    subprocess.run(
-        [str(peano), "--target=aie2p-none-unknown-elf", "-c", "gemm_stripe.s", "-o",
-         "kernel.o"],
-        cwd=work, check=True,
-    )  # fmt: skip
-    return work / "kernel.o"
 
 
 def build(out_dir, M, kinds):

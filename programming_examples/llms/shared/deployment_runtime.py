@@ -89,7 +89,6 @@ def _fused_prefill_key(model):
     # and kernel generators
     deps = [
         ex / "llms/shared/builders",
-        ex / "llms/shared/kernels_bfp16",
         ex / "matrix_multiplication/bfp16_generated_asm",
         ex / "matrix_multiplication/bfp16_runtime_shape",
     ]
@@ -99,6 +98,11 @@ def _fused_prefill_key(model):
     for p in files:
         if p.is_file() and p.suffix in (".py", ".cc", ".c", ".h"):
             h.update(str(p.relative_to(here.parents[2])).encode() + p.read_bytes())
+    import air.generators
+
+    gen = Path(air.generators.__file__).resolve().parent
+    for p in sorted(gen.rglob("*.py")):
+        h.update(str(p.relative_to(gen)).encode() + p.read_bytes())
     # The toolchain by identity, not location: an in-place rebuild or upgrade
     # changes the key.
     import importlib.metadata

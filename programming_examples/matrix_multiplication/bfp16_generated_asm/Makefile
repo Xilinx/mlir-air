@@ -18,11 +18,11 @@ COMPILE_MODE ?= compile-and-run
 
 all: run
 
-# gen/g2.py writes gemm_stripe as an assembler function (simulated before it is written); Peano assembles it.
+# air.generators.g2 writes gemm_stripe as an assembler function (simulated before it is written); Peano assembles it.
 kernel:
 	@if [ ! -x "$(PEANO_INSTALL_DIR)/bin/clang" ]; then echo "Error: set PEANO_INSTALL_DIR (llvm-aie)."; exit 1; fi
 	mkdir -p $(BUILD_DIR)
-	cd $(BUILD_DIR) && $(PYTHON) $(srcdir)/gen/g2.py --m $(TM) --k 64 --n $(TN) --half $$(( $(TM) * $(TN) / 2 )) \
+	cd $(BUILD_DIR) && $(PYTHON) -m air.generators.g2 --m $(TM) --k 64 --n $(TN) --half $$(( $(TM) * $(TN) / 2 )) \
 		--max-bundles 3000 --sim --obj-asm gemm_stripe.s
 	$(PEANO_INSTALL_DIR)/bin/clang --target=aie2p-none-unknown-elf -c $(BUILD_DIR)/gemm_stripe.s -o $(BUILD_DIR)/kernel.o
 

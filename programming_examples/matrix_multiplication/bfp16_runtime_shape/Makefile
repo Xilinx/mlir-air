@@ -1,7 +1,6 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 srcdir := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
-gendir := $(srcdir)/../bfp16_generated_asm/gen
 
 PYTHON ?= python3
 BUILD_DIR ?= build_peano
@@ -27,7 +26,7 @@ all: run
 kernel:
 	@if [ ! -x "$(PEANO_INSTALL_DIR)/bin/clang" ]; then echo "Error: set PEANO_INSTALL_DIR (llvm-aie)."; exit 1; fi
 	mkdir -p $(BUILD_DIR)
-	cd $(BUILD_DIR) && $(PYTHON) $(gendir)/g2.py --m $(TM) --k 64 --n $(TN) --half $$(( $(TM) * $(TN) / 2 )) \
+	cd $(BUILD_DIR) && $(PYTHON) -m air.generators.g2 --m $(TM) --k 64 --n $(TN) --half $$(( $(TM) * $(TN) / 2 )) \
 		--max-bundles 3000 --obj-asm gemm_stripe.s
 	$(PEANO_INSTALL_DIR)/bin/clang --target=aie2p-none-unknown-elf -c $(BUILD_DIR)/gemm_stripe.s -o $(BUILD_DIR)/kernel.o
 

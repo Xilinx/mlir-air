@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import paths  # noqa: F401  (puts the dflash directory on sys.path)
 from common import pv_gen
-from sm_gen import loopify
+from air.generators.fa.sm_gen import loopify
 
 
 class PvSeedTests(unittest.TestCase):
