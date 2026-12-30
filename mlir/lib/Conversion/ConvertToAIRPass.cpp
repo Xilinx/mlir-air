@@ -28,6 +28,7 @@
 #include "mlir/Dialect/Transform/Interfaces/TransformInterfaces.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/IntegerSet.h"
@@ -353,17 +354,152 @@ class MemrefCopyToAIRDmaConversion : public OpRewritePattern<memref::CopyOp> {
   }
 };
 
+// Whether a linalg.copy converts element types (its `cast` attribute), which
+// neither a DMA nor memref.copy can do.
+static bool convertsElementType(linalg::CopyOp copyOp) {
+  auto srcTy = dyn_cast<ShapedType>(copyOp.getInputs().front().getType());
+  auto dstTy = dyn_cast<ShapedType>(copyOp.getDpsInits().front().getType());
+  return srcTy && dstTy && srcTy.getElementType() != dstTy.getElementType();
+}
+
 // Pattern to rewrite `linalg.copy` to `memref.copy`.
 class LinalgCopyToMemRefCopy : public OpRewritePattern<linalg::CopyOp> {
   using OpRewritePattern<linalg::CopyOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(linalg::CopyOp copyOp,
                                 PatternRewriter &rewriter) const override {
-    if (copyOp.hasIndexSemantics()) {
+    if (copyOp.hasIndexSemantics() || convertsElementType(copyOp)) {
       return failure();
     }
     rewriter.replaceOpWithNewOp<memref::CopyOp>(
         copyOp, copyOp.getInputs().front(), copyOp.getDpsInits().front());
+    return success();
+  }
+};
+
+// The vector form of mlir::convertScalarToDtype: `v` converted elementwise to
+// the element type of `toType`.
+static Value convertVectorToDtype(OpBuilder &b, Location loc, Value v,
+                                  VectorType toType, bool isUnsigned) {
+  Type from = cast<VectorType>(v.getType()).getElementType();
+  Type to = toType.getElementType();
+  if (isa<FloatType>(from) && isa<IntegerType>(to))
+    return isUnsigned ? arith::FPToUIOp::create(b, loc, toType, v).getResult()
+                      : arith::FPToSIOp::create(b, loc, toType, v).getResult();
+  if (isa<IntegerType>(from) && isa<FloatType>(to))
+    return isUnsigned ? arith::UIToFPOp::create(b, loc, toType, v).getResult()
+                      : arith::SIToFPOp::create(b, loc, toType, v).getResult();
+  unsigned fromBits = from.getIntOrFloatBitWidth();
+  unsigned toBits = to.getIntOrFloatBitWidth();
+  bool widens = toBits > fromBits;
+  if (isa<IntegerType>(from) && widens && isUnsigned && toBits >= 32) {
+    // Zero extension to 32 bits, as a sign extension masked to the source
+    // width.
+    Value ext = arith::ExtSIOp::create(b, loc, toType, v);
+    APInt mask = APInt::getLowBitsSet(toBits, fromBits);
+    Value m = arith::ConstantOp::create(b, loc, toType,
+                                        DenseElementsAttr::get(toType, mask));
+    return arith::AndIOp::create(b, loc, ext, m);
+  }
+  if (isa<IntegerType>(from))
+    return widens
+               ? (isUnsigned
+                      ? arith::ExtUIOp::create(b, loc, toType, v).getResult()
+                      : arith::ExtSIOp::create(b, loc, toType, v).getResult())
+               : arith::TruncIOp::create(b, loc, toType, v).getResult();
+  return widens ? arith::ExtFOp::create(b, loc, toType, v).getResult()
+                : arith::TruncFOp::create(b, loc, toType, v).getResult();
+}
+
+// Converts `from` into `to`, both in L1, as `copyOp`'s cast does: in vectors
+// along the innermost dim, 32 lanes for integer to integer and 16 otherwise,
+// or one element at a time when that dim is not contiguous or not a multiple
+// of the lanes.
+static void convertInL1(PatternRewriter &rewriter, linalg::CopyOp copyOp,
+                        Value from, Value to) {
+  Location loc = copyOp.getLoc();
+  auto fromTy = cast<MemRefType>(from.getType());
+  auto toTy = cast<MemRefType>(to.getType());
+  Type fromElt = fromTy.getElementType(), toElt = toTy.getElementType();
+  bool isUnsigned = copyOp.getCast() == linalg::TypeFn::cast_unsigned;
+  ArrayRef<int64_t> shape = fromTy.getShape();
+  int64_t lanes =
+      isa<IntegerType>(fromElt) && isa<IntegerType>(toElt) ? 32 : 16;
+  bool vectorize = !shape.empty() && shape.back() % lanes == 0 &&
+                   fromTy.areTrailingDimsContiguous(1) &&
+                   toTy.areTrailingDimsContiguous(1);
+  if (!vectorize)
+    lanes = 1;
+  auto zero = arith::ConstantIndexOp::create(rewriter, loc, 0).getResult();
+  SmallVector<Value> lbs(shape.size(), zero), ubs, steps;
+  for (auto [i, size] : llvm::enumerate(shape)) {
+    ubs.push_back(arith::ConstantIndexOp::create(rewriter, loc, size));
+    steps.push_back(arith::ConstantIndexOp::create(
+        rewriter, loc, i + 1 == shape.size() ? lanes : 1));
+  }
+  Value pad;
+  if (vectorize)
+    pad = arith::ConstantOp::create(rewriter, loc, fromElt,
+                                    rewriter.getZeroAttr(fromElt));
+  scf::buildLoopNest(
+      rewriter, loc, lbs, ubs, steps,
+      [&](OpBuilder &b, Location l, ValueRange ivs) {
+        if (!vectorize) {
+          Value v = memref::LoadOp::create(b, l, from, ivs);
+          Value c = convertScalarToDtype(b, l, v, toElt, isUnsigned);
+          memref::StoreOp::create(b, l, c, to, ivs);
+          return;
+        }
+        SmallVector<bool> inBounds{true};
+        Value v = vector::TransferReadOp::create(
+            b, l, VectorType::get({lanes}, fromElt), from, ivs, pad, inBounds);
+        Value c = convertVectorToDtype(b, l, v, VectorType::get({lanes}, toElt),
+                                       isUnsigned);
+        vector::TransferWriteOp::create(b, l, c, to, ivs, inBounds);
+      });
+}
+
+// A linalg.copy in a herd that converts element types between L1 and another
+// memory space: a DMA of the unconverted elements through an L1 staging
+// buffer, and the conversion on the core. Other converting copies are left
+// alone: outside a herd no core can convert, and an L1-to-L1 copy is already
+// core code.
+class LinalgCastCopyToDmaAndL1Conversion
+    : public OpRewritePattern<linalg::CopyOp> {
+  using OpRewritePattern<linalg::CopyOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(linalg::CopyOp copyOp,
+                                PatternRewriter &rewriter) const override {
+    if (copyOp.hasIndexSemantics() || !convertsElementType(copyOp))
+      return failure();
+    Value src = copyOp.getInputs().front();
+    Value dst = copyOp.getDpsInits().front();
+    auto srcTy = dyn_cast<MemRefType>(src.getType());
+    auto dstTy = dyn_cast<MemRefType>(dst.getType());
+    if (!srcTy || !dstTy || !srcTy.hasStaticShape() ||
+        !copyOp->getParentOfType<air::HerdOp>())
+      return failure();
+    bool srcL1 = air::isL1(srcTy), dstL1 = air::isL1(dstTy);
+    if (srcL1 == dstL1)
+      return failure();
+    // Contiguous, in L1, with the other side's element type.
+    MemRefType l1Ty = srcL1 ? srcTy : dstTy;
+    MemRefType otherTy = srcL1 ? dstTy : srcTy;
+    auto stageTy =
+        MemRefType::get(srcTy.getShape(), otherTy.getElementType(),
+                        MemRefLayoutAttrInterface(), l1Ty.getMemorySpace());
+    Location loc = copyOp.getLoc();
+    rewriter.setInsertionPoint(copyOp);
+    Value stage = memref::AllocOp::create(rewriter, loc, stageTy);
+    if (dstL1) {
+      memref::CopyOp::create(rewriter, loc, src, stage);
+      convertInL1(rewriter, copyOp, stage, dst);
+    } else {
+      convertInL1(rewriter, copyOp, src, stage);
+      memref::CopyOp::create(rewriter, loc, stage, dst);
+    }
+    memref::DeallocOp::create(rewriter, loc, stage);
+    rewriter.eraseOp(copyOp);
     return success();
   }
 };
@@ -1529,6 +1665,7 @@ struct CopyToDmaPass : public air::impl::CopyToDmaBase<CopyToDmaPass> {
   void getDependentDialects(::mlir::DialectRegistry &registry) const override {
     registry.insert<air::airDialect>();
     registry.insert<linalg::LinalgDialect>();
+    registry.insert<vector::VectorDialect>();
   }
 
   void runOnOperation() override {
@@ -1540,9 +1677,10 @@ struct CopyToDmaPass : public air::impl::CopyToDmaBase<CopyToDmaPass> {
 
     ConversionTarget target(*context);
 
-    target.addLegalDialect<LLVM::LLVMDialect, func::FuncDialect,
-                           scf::SCFDialect, air::airDialect,
-                           arith::ArithDialect, memref::MemRefDialect>();
+    // vector: converting copies are lowered to vector ops in L1.
+    target.addLegalDialect<
+        LLVM::LLVMDialect, func::FuncDialect, scf::SCFDialect, air::airDialect,
+        arith::ArithDialect, memref::MemRefDialect, vector::VectorDialect>();
 
     target.addLegalOp<affine::AffineApplyOp, affine::AffineForOp,
                       affine::AffineLoadOp, affine::AffineStoreOp,
@@ -1567,7 +1705,8 @@ struct CopyToDmaPass : public air::impl::CopyToDmaBase<CopyToDmaPass> {
     (void)applyPatternsGreedily(module, std::move(stage1Patterns));
 
     RewritePatternSet stage2Patterns(context);
-    stage2Patterns.insert<LinalgCopyToMemRefCopy, MemrefCopyToAIRDmaConversion,
+    stage2Patterns.insert<LinalgCastCopyToDmaAndL1Conversion,
+                          LinalgCopyToMemRefCopy, MemrefCopyToAIRDmaConversion,
                           LinalgPackToAIRDma, LinalgUnPackToAIRDma>(context);
     if (failed(applyPartialConversion(module, target,
                                       std::move(stage2Patterns)))) {
