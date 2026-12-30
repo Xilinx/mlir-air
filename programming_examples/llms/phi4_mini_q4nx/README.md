@@ -9,14 +9,20 @@ A full **prefill + decode** MLIR-AIR inference for `microsoft/Phi-4-mini-instruc
 NPU2 (AIE2P). The decoder layer runs **entirely on the AIE array** — attention
 included, over a device-resident KV cache — the same mapping FastFlowLM uses.
 
-- **Prefill** (`phi4_mini_q4nx_prefill.py`) — each layer one bfp16 kernel on the NPU
-  (RMSNorm + QKV + partial RoPE, causal-GQA flash attention, O + FFN) with resident
-  weight BOs; on-device 13-partition LM-head GEMV. Its per-layer roped-K / raw-V
-  seed the decode's device KV cache, so a long prompt is not replayed token-wise.
+- **Prefill** — the shared [fused prefill device](../shared/fused_prefill)
+  (`make compile`): every op of a 128-token chunk (the Q4NX GEMMs, dequantized on
+  the cores, GQA attention and the LM head) on one configured device. The host runs
+  a layer at a time over the prompt's chunks and does RMSNorm, partial RoPE and the
+  residuals itself, overlapped with the device's next chunk. Its per-layer roped-K /
+  raw-V seed the decode's device KV cache, so the prompt is not replayed token-wise.
+  `FUSED_PREFILL_DIR=` selects the per-op prefill (`phi4_mini_q4nx_prefill.py`,
+  built by `make compile-prefill`) instead.
 - **Autoregressive decode** (`q4nx_decode_phi4.py`) — one dispatch per token
   through the [`fused_decode`](../../fused_decode) superkernel at
   `MODEL_TYPE=PHI4_4B`: proj → RoPE → flash attention over the on-device KV → O →
-  FFN, ×32 layers, then the LM head. No CPU attention, no host KV.
+  FFN, ×32 layers, then the LM head. No CPU attention, no host KV. The default
+  artifact is one full ELF for every context length; `DECODE_ELF=0` selects the
+  xclbin templates the host patches per token instead.
 - **Host orchestration** — embedding, argmax, chat template, EOS, streaming.
 
 NPU weights are FastFlowLM's `model.q4nx` packing
@@ -28,7 +34,7 @@ FastFlowLM's own reference generator uses (`models_simple/verify_phi4.py`).
 
 ```bash
 make compile          # fused prefill (one-time; no weights; per-op: compile-prefill)
-make compile-decode   # fused decode templates into this dir (no weights)
+make compile-decode   # full-ELF decode + xclbin templates into this dir (no weights)
 make run              # prefill + 32 layers/LM head on-device, one dispatch per token
 make chat             # interactive chat REPL (streaming)
 make verify           # top-k token-set gate: NPU q4nx vs HF bf16
@@ -45,8 +51,9 @@ reference; `make verify-full` runs all 8 prompts.
 The prefill and the decode do **not** use the same LM head, and for Phi-4 it is
 visible in the gate:
 
-- **Prefill** builds its LM head from `w.lm_head`, which for a tied model is the
-  **bf16 embedding**, and runs it as an on-device 13-partition GEMV.
+- **Prefill** runs its LM head on the device from the **bf16 embedding** (the
+  model is tied): the fused prefill as bf16 GEMMs over vocab slices, the per-op
+  prefill as a 13-partition GEMV.
 - **Decode** streams the LM head from the **4-bit q4k cascade** (FLM's design;
   their `decoding_layer.cpp` allocates it at 5 bits/element).
 
@@ -102,8 +109,9 @@ qwen2.5-3b to one built without `PARTIAL_ROPE_DIM`.
 (48 = 96/2 frequencies). `short_factor` is all 1.0, so within
 `original_max_position_embeddings=4096` the frequencies reduce to plain
 `inv_freq(1e4, 96)` — exactly FastFlowLM's `phi4_rope` short half, which this
-matches numerically. The long table (up to 47.75) only engages past 4096; the
-shipped 2048 template therefore never leaves the short regime.
+matches numerically. The long table (up to 47.75) only engages past 4096. The
+driver picks the table for both prefill and decode from the decode's `ATTN_MAXL`
+(2048 by default), so the default build never leaves the short regime.
 
 **Fused source tensors, split bundle.** HF's `Phi3ForCausalLM` stores fused
 `self_attn.qkv_proj` [5120,3072] and `mlp.gate_up_proj` [16384,3072], and the
@@ -113,6 +121,36 @@ weight-fidelity cosine check splits the HF side to compare like with like; that 
 0.997 confirms the converter's `[q,k,v]` / `[gate,up]` row order.
 
 ## Design
+
+### Prefill
+
+The [fused prefill device](../shared/fused_prefill) (see `device.py` and
+`engine.py` there) built for `phi4_mini_q4nx` in `models.py`: one PDI whose herds
+loop forever and take their work from RTPs, so the ops of a 128-token chunk differ
+only in their insts. Partial rotary and LongRoPE come from the bundle's
+`config.json`. Every prompt is prefilled, in `ceil(P/128)` chunks with no padding,
+up to the build's `max_len` (2048 in `models.py`, or `FUSED_MAX_LEN`). The prefill
+runs in the driver's process; `FusedDecodePhi4.seed_kv` lays its per-layer roped-K
+/ raw-V into the device KV cache, and the prefill releases its hw_context for the
+decode.
+
+With `FUSED_PREFILL_DIR=`, or when `_fused_prefill/` holds no build, the per-op
+prefill (`phi4_mini_q4nx_prefill.py`) runs instead: per layer, bfp16 kernels for
+RMSNorm + QKV + partial RoPE, causal-GQA flash attention and O + FFN with resident
+weight BOs, padded to `--seq-len` (2048); a prompt shorter than
+`Q4NX_PREFILL_MIN` is replayed through the decode instead.
+
+### Decode
+
+`q4nx_decode_phi4.FusedDecodePhi4` drives the [`fused_decode`](../../fused_decode)
+superkernel built at `MODEL_TYPE=PHI4_4B` and `ATTN_MAXL=LBUILD` (2048); prompt
+plus generated tokens must fit in it. By default the artifact is one full ELF for
+every context length: the KV-append slot, the attention mask threshold and the
+readback block counts are scratchpad parameters the host writes each dispatch,
+which needs a pyxrt with `run.get_ctrl_scratchpad_bo()`. `DECODE_ELF=0` runs the
+xclbin templates instead, with the per-token instruction stream patched on the
+host; see [fused_decode/README.md](../../fused_decode/README.md#design). Both are
+built into this directory by `make compile-decode`.
 
 ### Build notes
 

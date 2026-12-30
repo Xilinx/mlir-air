@@ -20,7 +20,7 @@
 # Quick start:
 #   make compile        — Build the fused prefill (one build for any prompt up to its max_len)
 #   make compile-prefill — Build the per-op prefill ELFs instead (no weights needed)
-#   make compile-decode — Build the fused decode templates (~15 min; no weights)
+#   make compile-decode — Build the fused decode: full ELF + xclbin templates (no weights)
 #   make run            — Run inference: NPU prefill + fused NPU decode
 #   make verify         — Top-k token-set inclusion gate: NPU q4_0 vs the Q4_0 HF reference
 #
@@ -48,7 +48,7 @@ MODEL    ?= instruct
 MODEL_SOURCE ?= LiquidAI/LFM2-1.2B
 export LFM2_MODEL_SOURCE := $(MODEL_SOURCE)
 
-# Prefill context length (see `make profile-prefill`).
+# Per-op prefill context length (see `make profile-prefill`).
 CTX ?= 2048
 export LFM2_SEQ_LEN   := $(CTX)
 export LFM2_CACHE_DIR := $(srcdir)/$(BUILD_DIR)/kernel_cache_$(CTX)
@@ -58,7 +58,7 @@ DECODE_DRIVER := $(DEC)/fused_decode.py
 
 # Unified prefill+decode inference driver (run/profile/chat/gen/ask/compile).
 DRIVER  := $(srcdir)/lfm2_1_2b_q4nx_inference.py
-# Prefill engine (weight-integrity Paris gate + the CTX prefill latency sweep).
+# Per-op prefill engine (weight-integrity Paris gate + the CTX prefill latency sweep).
 PREFILL := $(srcdir)/lfm2_1_2b_q4nx_prefill.py
 # Decode-only numerics gate: no prefill, localises a failure to a layer.
 DECODE_GATE := $(srcdir)/lfm2_1_2b_q4nx_decode_gate.py
@@ -116,7 +116,7 @@ help:
 	@echo "Quick start:"
 	@echo "  make compile          Build the fused prefill (one build, any prompt up to its max_len)"
 	@echo "  make compile-prefill  Build the per-op prefill ELFs instead (no weights)"
-	@echo "  make compile-decode   Build the fused decode templates (~15 min, no weights)"
+	@echo "  make compile-decode   Build the fused decode: full ELF + xclbin templates (no weights)"
 	@echo "  make run              Run inference ($(N_TOKENS) tokens): NPU prefill + decode"
 	@echo "  make chat             Interactive chat REPL (streaming output)"
 	@echo "  make profile          Run with profiling breakdown"
@@ -125,19 +125,19 @@ help:
 	@echo "  make verify           Top-k token-set inclusion gate: NPU q4_0 vs the Q4_0 HF reference (2 prompts x 32 tokens, k=5)"
 	@echo "  make verify-full      Same gate over the full prompt set"
 	@echo "  make diagnosis        Per-layer cosine vs the Q4_0 HF reference (single prompt, informational)"
-	@echo "  make verify-paris     Fast weight-integrity smoke: prefill first-token argmax gate"
+	@echo "  make verify-paris     Fast weight-integrity smoke: per-op prefill first-token argmax gate"
 	@echo "  make decode-gate      Decode-ONLY numerics (no prefill); localises a failure to a layer"
 	@echo "  make accuracy         Teacher-forced PPL + KL divergence vs the HF reference on wikitext-2 (ACC_REF=bf16|dequant)"
 	@echo ""
 	@echo "Prefill latency sweep:"
-	@echo "  make profile-prefill  Warm prefill TTFT benchmark at CTX (per-ELF breakdown)"
+	@echo "  make profile-prefill  Warm per-op prefill TTFT benchmark at CTX (per-ELF breakdown)"
 	@echo ""
 	@echo "Options (override with make VAR=value):"
 	@echo "  N_TOKENS=1000         Max decode tokens for run/profile/chat"
 	@echo "  PROMPT=\"...\"          Input prompt text (run/profile/diagnosis)"
-	@echo "  CTX=2048              Prefill context length for profile-prefill"
-	@echo "  LBUILD=2048           ATTN_MAXL of the decode templates (128 for a fast CI build)"
-	@echo "  LAYERS=               Build only the first N layers (bisect; unset = all 16)"
+	@echo "  CTX=2048              Per-op prefill context length for profile-prefill"
+	@echo "  LBUILD=2048           ATTN_MAXL of the decode ELF and templates (128 for a fast CI build)"
+	@echo "  LAYERS=               Build only the first N layers (bisect, xclbin templates only; unset = all 16)"
 	@echo "  MODEL_SOURCE=...      Weight source (default: $(MODEL_SOURCE))"
 
 ## Build the fused prefill (../shared/fused_prefill). run, verify and profile
@@ -162,8 +162,10 @@ exec('try:\n spec.loader.exec_module(fd)\nexcept SystemExit:\n pass'); \
 import lfm2_requant as L; \
 L.build_requant_cache(fd, '$(srcdir)/$(BUILD_DIR)/lfm2_all_full.npz', layer_kind='all')"
 
-## Build the fused decode templates. Two same-ATTN_MAXL builds (L and L-1)
-## calibrate the L-slope so one template serves every context length.
+## Build the fused decode's xclbin templates (DECODE_ELF=0, decode-gate); the
+## full ELF comes from the compile-decode-elf prerequisite added below. Two
+## same-ATTN_MAXL builds (L and L-1) calibrate the L-slope so one template
+## serves every context length.
 compile-decode:
 	@if [ -f $(srcdir)/decode_L$(LBUILD).xclbin ] && [ -f $(srcdir)/decode_L$(LBUILD).insts.bin ] \
 	    && [ -f $(srcdir)/decode_L$(LREF).xclbin ] && [ -f $(srcdir)/decode_L$(LREF).insts.bin ] \
@@ -230,7 +232,7 @@ diagnosis:
 	cd $(BUILD_DIR) && $(PYTHON) $(VERIFY_RUNNER) --runner=$(RUNNER_ADAPTER) \
 		--prompts single --prompt "$(PROMPT)" --model $(MODEL)
 
-## Fast weight-integrity smoke: prefill "The capital of France is"; PASS iff the
+## Fast weight-integrity smoke: per-op prefill "The capital of France is"; PASS iff the
 ## first-token argmax is " Paris". Cheap (prefill only, no decode build).
 verify-paris:
 	@mkdir -p $(BUILD_DIR)
@@ -242,7 +244,7 @@ verify-paris:
 decode-gate: weights
 	cd $(srcdir) && $(PYTHON) $(DECODE_GATE) --lbuild $(LBUILD) --seq
 
-## Warm prefill TTFT benchmark at CTX (per-ELF BO-write / NPU-run / BO-read breakdown).
+## Warm per-op prefill TTFT benchmark at CTX (per-ELF BO-write / NPU-run / BO-read breakdown).
 profile-prefill:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && LFM2_BENCH_L=$(CTX) $(PYTHON) $(PREFILL)

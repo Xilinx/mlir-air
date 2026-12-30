@@ -1,16 +1,16 @@
-# Fused superkernel decode (Llama-3.2-1B) on AMD NPU2
+# Fused superkernel decode on AMD NPU2
 
-A **fused per-token decode** for Llama-3.2-1B in MLIR-AIR: **one dispatch = 16 decoder
-layers + LM head**, reading and appending a shared per-layer KV cache. This is the decode
-path consumed by the [`llama32_1b_q4nx`](../llms/llama32_1b_q4nx) LLM end-to-end example
-(its prefill fills the KV cache; this decode generates autoregressively).
+A **fused per-token decode** in MLIR-AIR: **one dispatch = every decoder layer + the LM
+head**, reading and appending a shared per-layer KV cache. `DECODE_MODEL` selects the
+model (`_MODELS` in `fused_decode.py`; default `llama-3.2-1b`). An `llms/` example that
+uses it prefills into the KV cache, and this decode generates autoregressively.
 
 ## Design
 
 The whole transformer decode step for one token is built as a single AIR module
-(`build_module()` in `fused_decode.py`): 16 layers of Q4NX projections (`proj_core.py`),
+(`build_module()` in `fused_decode.py`): every layer's Q4NX or Q4_0 projections (`proj_core.py`),
 RMSNorm + residual, RoPE, SwiGLU, and GQA attention (`decode_attn_ops.py`),
-followed by the LM-head vocab projection — all in one xclbin dispatch.
+followed by the LM-head vocab projection — all in one dispatch.
 
 **One artifact serves every context length.** The attention block loop runs a
 compile-time 128-block schedule and **skips fully-masked far blocks**, so a single build
@@ -65,10 +65,11 @@ shipped bundles: FastFlowLM's Qwen2.5-3B `model.q4nx` has an all-zero `mins`
 field in every tensor and signed nibbles, and its own design sets `#define Q4_0`
 to match, while its Llama and Gemma designs leave it undefined.
 
-The weight *bundles* are uniform: every FastFlowLM `model.q4nx` is the same
-per-block affine encoding regardless of model. That is why `llms/qwen25_3b_q4`
-quantizes the fp checkpoint directly rather than reading a bundle -- an affine
-bundle re-quantized into the symmetric device form would quantize twice.
+Because the Qwen2.5-3B bundle is already symmetric, `llms/qwen25_3b_q4` passes its
+codes to the device unchanged. A Q4_0 model that starts from an fp checkpoint
+(`lfm2_1_2b_q4nx`, or `qwen25_3b_q4` pointed at HF weights) is quantized once, by
+`q4_0_codec.py`; re-quantizing an affine bundle into the symmetric form would
+quantize twice.
 
 ## Dual-MM2S weight feed (`W_DUAL_CHAN`, on by default)
 

@@ -1,11 +1,12 @@
 # Fused Superkernel Decode + Per-Layer Embeddings (PLE)
 
-A fork of [`fused_decode`](../fused_decode) that adds the branch Gemma4-E2B needs
+A fork of [`fused_decode`](../fused_decode) that adds the branch Gemma4 needs
 and the base engine has no room for. One dispatch is still the whole model —
 every decoder layer plus the LM head, reading and appending a shared per-layer KV
 cache — with three extra herds on top.
 
-Consumed by [`llms/gemma4_e2b_q4nx`](../llms/gemma4_e2b_q4nx).
+Consumed by [`llms/gemma4_e2b_q4nx`](../llms/gemma4_e2b_q4nx) and, at
+`DECODE_MODEL=gemma4-e4b`, [`llms/gemma4_e4b_q4nx`](../llms/gemma4_e4b_q4nx).
 
 ## What PLE adds
 
@@ -28,15 +29,29 @@ handing the residual to the RMS core over shared L1.
 
 ```bash
 export PEANO_INSTALL_DIR=/path/to/llvm-aie   # must be >= 22.0.0, see below
-make compile-decode                          # one template, ATTN_MAXL=16
-make compile-decode LBUILD=2048              # production-sized
+make compile-decode       # one xclbin template (decode.xclbin + decode.insts.bin), ATTN_MAXL=16
+make compile-decode-elf   # one full ELF for every L up to LBUILD (decode_scratchpad.*)
 ```
 
 Weight-free: weights are runtime BOs, so no bundle is read at build time.
 
-Unlike `fused_decode`'s `compile-decode`, this one is **not** idempotent. The
-template is keyed on three things a consumer varies per run (`LBUILD`,
-`UNI_DEC`, `KV_SRC`), and the layer gate does not build — it dispatches whatever
+The two consumers build here through their own Makefiles:
+
+- The **token driver** runs the full ELF of the whole model by default: the
+  model's `make compile-decode-elf` calls `compile-decode-elf` here with
+  `LBUILD=RUN_LBUILD`, one wave per model layer and the model's `KV_SRC` map,
+  and moves `decode_scratchpad.*` into the model directory. As in
+  `fused_decode`, the context length reaches the device as mlir-aie scratchpad
+  parameters written each dispatch (see
+  [fused_decode/README.md](../fused_decode/README.md#design)). `DECODE_ELF=0`
+  runs the xclbin templates of the model's `make compile-decode-full` instead.
+- The **layer gate** (`make layer-gate` / `layer-gate-shared` in the model
+  directory) builds `compile-decode` here at `UNI_DEC=1` or `2` and dispatches
+  `decode.xclbin` from this directory.
+
+Unlike `fused_decode`'s `compile-decode`, neither target is idempotent. The
+artifact is keyed on things a consumer varies per run (`LBUILD`, `UNI_DEC`,
+`KV_SRC`, `LAYERS`), and the layer gate does not build — it dispatches whatever
 `decode.xclbin` is on disk. A skipped rebuild therefore scores a different design
 and reads as a numerics regression.
 
@@ -83,9 +98,11 @@ per-model one.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `LBUILD` | 16 | `ATTN_MAXL` the template is built for |
+| `DECODE_MODEL` | `gemma4-e2b` | engine model entry (`gemma4-e4b` for E4B) |
+| `LBUILD` | 16 | `ATTN_MAXL` the template or ELF is built for |
 | `UNI_DEC` | 1 | decode waves in the unified sequence |
 | `KV_SRC` | *(unset)* | per-wave KV **source** slab, e.g. `0,0` |
+| `LAYERS` | *(unset)* | model layer each wave computes, e.g. `14,19` |
 
 `KV_SRC` exists for Gemma4's KV sharing: its last 20 layers carry no k/v
 projection and attend the cache of the last layer of their own type below the
