@@ -4075,14 +4075,16 @@ static bool isInterleavedHostTransferLoop(scf::ForOp for_op) {
       auto st = getConstantIntValue(stride);
       auto coef =
           air::getInductionVarCoefficient(offset, for_op.getInductionVar());
-      if (!s || !st || !coef)
+      // (a repeat inside the transfer would not be the chain's)
+      if (!s || !st || !coef || (*s > 1 && *st == 0))
         return false;
       dims += *s != 1;
       advance += *coef * *st * *step;
     }
     // The iteration step is counted in 32-bit words.
-    if (dims > limits.dims || advance < 0 ||
-        (advance * ty.getElementTypeBitWidth()) % 32)
+    int64_t bits = ty.getElementTypeBitWidth();
+    if (dims > limits.dims || advance < 0 || (advance * bits) % 32 ||
+        !limits.strideFits(limits.bytesToGranules(advance * bits / 8)))
       return false;
     moves |= advance != 0;
   }

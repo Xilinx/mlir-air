@@ -8548,6 +8548,20 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         else if (!isa<airrt::WaitAllOp>(o) && !isMemoryEffectFree(&o))
           onlyTransfers = false;
       }
+      // The body's waits go with the loop, so they may only join the trip's
+      // transfers and what the trip started from, for the next trip.
+      auto inBody = [&](Value v) {
+        Operation *def = v.getDefiningOp();
+        return def ? def->getBlock() == loop.getBody()
+                   : cast<BlockArgument>(v).getOwner() == loop.getBody();
+      };
+      for (auto wait : loop.getBody()->getOps<airrt::WaitAllOp>())
+        if (wait->getNumResults() == 0 ||
+            !llvm::all_of(wait->getOperands(), inBody) ||
+            llvm::any_of(wait->getUsers(), [&](Operation *u) {
+              return u->getBlock() != loop.getBody();
+            }))
+          onlyTransfers = false;
       if (!onlyTransfers || dmas.size() < 2 ||
           (int64_t)dmas.size() > air::kMaxInterleavedHostTransfers ||
           !llvm::all_of(loop.getResultTypes(), llvm::IsaPred<airrt::EventType>))
@@ -8557,16 +8571,14 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       auto symbol = dmas.front()->getAttrOfType<FlatSymbolRefAttr>("metadata");
       if (!trips || *trips < 2 || !step || !symbol)
         continue;
-      AIE::ShimDMAAllocationOp alloc;
-      for (auto device : module.getOps<AIE::DeviceOp>())
-        if (!alloc)
-          alloc =
-              AIE::ShimDMAAllocationOp::getForSymbol(device, symbol.getValue());
+      auto device = loop->getParentOfType<AIE::DeviceOp>();
+      auto alloc = device ? AIE::ShimDMAAllocationOp::getForSymbol(
+                                device, symbol.getValue())
+                          : AIE::ShimDMAAllocationOp();
       if (!alloc || alloc.getChannelDir() != AIE::DMAChannelDir::MM2S)
         continue;
-      air::DmaBdLimits limits = air::getDmaBdLimits(
-          alloc->getParentOfType<AIE::DeviceOp>().getTargetModel(),
-          air::MemorySpace::L3);
+      air::DmaBdLimits limits =
+          air::getDmaBdLimits(device.getTargetModel(), air::MemorySpace::L3);
       if (*trips > limits.maxIterWrap)
         continue;
       // Each transfer's address advance per trip, in elements.
@@ -8575,6 +8587,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       for (airrt::DmaMemcpyNdOp dma : dmas) {
         if (dma->getAttr("metadata") != symbol ||
             !memrefs.insert(dma.getMemref()).second ||
+            inBody(dma.getMemref()) ||
             llvm::any_of(dma->getAttrs(), [](NamedAttribute a) {
               StringRef n = a.getName().getValue();
               return n == air::attrs::PreserveShimDmaOrder ||
@@ -8604,12 +8617,18 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           }
           advance += *coef * *st * *step;
         }
+        // A repeat inside a transfer (a stride-0 dimension) would count
+        // towards its own task's repeats, which a chain shares.
+        bool innerRepeat = llvm::any_of(
+            llvm::drop_begin(llvm::zip_equal(lengths, strides)), [](auto ls) {
+              auto l = getConstantIntValue(std::get<0>(ls));
+              auto st = getConstantIntValue(std::get<1>(ls));
+              return !l || (*l > 1 && st == 0);
+            });
         auto ty = cast<BaseMemRefType>(dma.getMemref().getType());
-        if (!linear || advance < 0 ||
-            (advance * ty.getElementTypeBitWidth()) % 32 ||
-            llvm::any_of(lengths, [](OpFoldResult l) {
-              return !getConstantIntValue(l);
-            }))
+        int64_t bits = ty.getElementTypeBitWidth();
+        if (!linear || innerRepeat || advance < 0 || (advance * bits) % 32 ||
+            !limits.strideFits(limits.bytesToGranules(advance * bits / 8)))
           break;
         advances.push_back(advance);
       }
@@ -8724,6 +8743,11 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             "a host loop's transfers taking turns on a channel were not all "
             "lowered together");
       AIEX::DMAConfigureTaskForOp head = tasks.front();
+      if (llvm::any_of(tasks, [&](AIEX::DMAConfigureTaskForOp t) {
+            return t.getRepeatCount() != head.getRepeatCount();
+          }))
+        return head->emitOpError("a host loop's transfers taking turns on a "
+                                 "channel do not repeat alike");
       Operation *lastStart = startOf(tasks.back());
       Operation *headStart = startOf(head);
       if (!lastStart || !headStart)

@@ -243,3 +243,260 @@ module {
     return
   }
 }
+
+// -----
+
+// A wait in the body on a transfer from before the loop (a drain the trip
+// reads back, say) stays where it is: the loop is not folded.
+
+// CHECK-LABEL: aie.runtime_sequence @outer_wait_sequence
+// CHECK: scf.for
+// CHECK: aiex.dma_await_task
+// CHECK-NOT: aie.next_bd
+module {
+  aie.device(npu2) @outer_wait {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @in0(%tile_0_0, MM2S, 0)
+    aie.shim_dma_allocation @out0(%tile_0_0, S2MM, 0)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "outer_wait"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "outer_wait"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @outer_wait_host(%arg0: memref<4096xi32>, %arg1: memref<4096xi32>, %arg2: memref<4096xi32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c4 = arith.constant 4 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c2_i64 = arith.constant 2 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %id = arith.constant 4 : i32
+    %p = airrt.segment_load "outer_wait" : i64
+    %h = airrt.herd_load "herd_0" () {segment_name = "outer_wait"} : () -> i64
+    %d = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg2[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @out0} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+    %e0 = airrt.wait_all : !airrt.event
+    %r = scf.for %k = %c0 to %c4 step %c1 iter_args(%prev = %e0) -> (!airrt.event) {
+      %ki = arith.index_cast %k : index to i64
+      %o = arith.muli %ki, %c64_i64 : i64
+      airrt.wait_all %d
+      %a = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+      %b = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %o], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+      %w = airrt.wait_all %prev, %a, %b : !airrt.event
+      scf.yield %w : !airrt.event
+    }
+    airrt.wait_all %r {"air.launch_end"}
+    return
+  }
+}
+
+// -----
+
+// A transfer from a view made in the body: the loop is not folded.
+
+// CHECK-LABEL: aie.runtime_sequence @local_view_sequence
+// CHECK: scf.for
+// CHECK-NOT: aie.next_bd
+module {
+  aie.device(npu2) @local_view {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @in0(%tile_0_0, MM2S, 0)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "local_view"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "local_view"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @local_view_host(%arg0: memref<4096xi32>, %arg1: memref<4096xi32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c4 = arith.constant 4 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c2_i64 = arith.constant 2 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %id = arith.constant 4 : i32
+    %p = airrt.segment_load "local_view" : i64
+    %h = airrt.herd_load "herd_0" () {segment_name = "local_view"} : () -> i64
+    %e0 = airrt.wait_all : !airrt.event
+    %r = scf.for %k = %c0 to %c4 step %c1 iter_args(%prev = %e0) -> (!airrt.event) {
+      %ki = arith.index_cast %k : index to i64
+      %o = arith.muli %ki, %c64_i64 : i64
+      %v = memref.cast %arg1 : memref<4096xi32> to memref<?xi32>
+      %a = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+      %b = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %v[%c0_i64, %c0_i64, %c0_i64, %o], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<?xi32>) : !airrt.event
+      %w = airrt.wait_all %prev, %a, %b : !airrt.event
+      scf.yield %w : !airrt.event
+    }
+    airrt.wait_all %r {"air.launch_end"}
+    return
+  }
+}
+
+// -----
+
+// A transfer that repeats its block (a stride-0 dimension of 2) each trip:
+// its task would repeat twice as often as the other's, which a chain cannot
+// do. The loop is not folded.
+
+// CHECK-LABEL: aie.runtime_sequence @inner_repeat_sequence
+// CHECK: scf.for
+// CHECK-NOT: aie.next_bd
+module {
+  aie.device(npu2) @inner_repeat {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @in0(%tile_0_0, MM2S, 0)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "inner_repeat"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "inner_repeat"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @inner_repeat_host(%arg0: memref<4096xi32>, %arg1: memref<4096xi32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c4 = arith.constant 4 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c2_i64 = arith.constant 2 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %id = arith.constant 4 : i32
+    %p = airrt.segment_load "inner_repeat" : i64
+    %h = airrt.herd_load "herd_0" () {segment_name = "inner_repeat"} : () -> i64
+    %e0 = airrt.wait_all : !airrt.event
+    %r = scf.for %k = %c0 to %c4 step %c1 iter_args(%prev = %e0) -> (!airrt.event) {
+      %ki = arith.index_cast %k : index to i64
+      %o = arith.muli %ki, %c64_i64 : i64
+      %a = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c2_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+      %b = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %o], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+      %w = airrt.wait_all %prev, %a, %b : !airrt.event
+      scf.yield %w : !airrt.event
+    }
+    airrt.wait_all %r {"air.launch_end"}
+    return
+  }
+}
+
+// -----
+
+// Each trip moves further than a descriptor's stride reaches: the loop is
+// not folded.
+
+// CHECK-LABEL: aie.runtime_sequence @far_step_sequence
+// CHECK: scf.for
+// CHECK-NOT: aie.next_bd
+module {
+  aie.device(npu2) @far_step {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @in0(%tile_0_0, MM2S, 0)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "far_step"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "far_step"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @far_step_host(%arg0: memref<16777216xi32>, %arg1: memref<16777216xi32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c4 = arith.constant 4 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c2_i64 = arith.constant 2 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %id = arith.constant 4 : i32
+    %p = airrt.segment_load "far_step" : i64
+    %h = airrt.herd_load "herd_0" () {segment_name = "far_step"} : () -> i64
+    %far = arith.constant 4194304 : i64
+    %e0 = airrt.wait_all : !airrt.event
+    %r = scf.for %k = %c0 to %c2 step %c1 iter_args(%prev = %e0) -> (!airrt.event) {
+      %ki = arith.index_cast %k : index to i64
+      %o = arith.muli %ki, %far : i64
+      %a = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<16777216xi32>) : !airrt.event
+      %b = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %o], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<16777216xi32>) : !airrt.event
+      %w = airrt.wait_all %prev, %a, %b : !airrt.event
+      scf.yield %w : !airrt.event
+    }
+    airrt.wait_all %r {"air.launch_end"}
+    return
+  }
+}
+
+// -----
+
+// Two devices name a shim allocation alike, one for a drain, one for a
+// feed. The loop of the second device is resolved in its own device.
+
+// CHECK-LABEL: aie.runtime_sequence @second_host
+// CHECK: aiex.dma_configure_task_for @in0 {
+// CHECK: aie.next_bd
+module {
+  aie.device(npu2) @first {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @in0(%tile_0_0, S2MM, 0)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "first"}
+  aie.device(npu2) @second {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @in0(%tile_0_0, MM2S, 0)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "second"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "first"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+    airrt.segment_metadata attributes {sym_name = "second"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @second_host(%arg0: memref<4096xi32>, %arg1: memref<4096xi32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c4 = arith.constant 4 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c2_i64 = arith.constant 2 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %id = arith.constant 4 : i32
+    %p = airrt.segment_load "second" : i64
+    %h = airrt.herd_load "herd_0" () {segment_name = "second"} : () -> i64
+    %e0 = airrt.wait_all : !airrt.event
+    %r = scf.for %k = %c0 to %c4 step %c1 iter_args(%prev = %e0) -> (!airrt.event) {
+      %ki = arith.index_cast %k : index to i64
+      %o = arith.muli %ki, %c64_i64 : i64
+      %a = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+      %b = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %o], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+      %w = airrt.wait_all %prev, %a, %b : !airrt.event
+      scf.yield %w : !airrt.event
+    }
+    airrt.wait_all %r {"air.launch_end"}
+    return
+  }
+}

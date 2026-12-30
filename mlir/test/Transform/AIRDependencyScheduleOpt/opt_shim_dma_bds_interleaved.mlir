@@ -211,3 +211,45 @@ func.func @two_gets(%arg0: memref<4096xi8>, %arg1: memref<4096xi8>) {
   }
   return
 }
+
+// A transfer repeating its block inside a trip (a stride-0 dimension).
+
+// CHECK-LABEL: func.func @inner_repeat
+// CHECK-NOT: scf.for
+// CHECK: return
+func.func @inner_repeat(%arg0: memref<4096xi8>, %arg1: memref<4096xi8>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c8 = arith.constant 8 : index
+  %c64 = arith.constant 64 : index
+  %0 = air.wait_all async
+  %1 = scf.for %iv = %c0 to %c8 step %c1 iter_args(%t = %0) -> (!air.async.token) {
+    %o = arith.muli %iv, %c64 : index
+    %a = air.channel.put async [%t] @channel_0[] (%arg0[%c0, %o] [%c2, %c64] [%c0, %c1]) {metadata = @airMemcpyId1} : (memref<4096xi8>)
+    %b = air.channel.put async [%a] @channel_0[] (%arg1[%o] [%c64] [%c1]) {metadata = @airMemcpyId1} : (memref<4096xi8>)
+    scf.yield %b : !air.async.token
+  }
+  return
+}
+
+// Each trip moves further than a descriptor's stride reaches.
+
+// CHECK-LABEL: func.func @far_step
+// CHECK-NOT: scf.for
+// CHECK: return
+func.func @far_step(%arg0: memref<16777216xi32>, %arg1: memref<16777216xi32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c64 = arith.constant 64 : index
+  %far = arith.constant 4194304 : index
+  %0 = air.wait_all async
+  %1 = scf.for %iv = %c0 to %c2 step %c1 iter_args(%t = %0) -> (!air.async.token) {
+    %o = arith.muli %iv, %far : index
+    %a = air.channel.put async [%t] @channel_0[] (%arg0[%o] [%c64] [%c1]) {metadata = @airMemcpyId1} : (memref<16777216xi32>)
+    %b = air.channel.put async [%a] @channel_0[] (%arg1[%o] [%c64] [%c1]) {metadata = @airMemcpyId1} : (memref<16777216xi32>)
+    scf.yield %b : !air.async.token
+  }
+  return
+}
