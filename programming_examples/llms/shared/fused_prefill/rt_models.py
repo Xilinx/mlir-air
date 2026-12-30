@@ -22,40 +22,51 @@ class RtDesc(NamedTuple):
     q_gate: bool = False
     window: int = 0  # sliding window of the layers that are not full
     max_len: int = 4096  # the longest prompt
-    # a half's rows: a prompt runs in two halves of the smallest that holds it
+    # a half's rows, the sizes a prompt's halves take (rt_attn.half_rows)
     gms: tuple = (1024, 2048)
     # the most column groups an up | gate dispatch takes (its instruction
     # stream's buffer descriptors)
     max_groups: int = 18
+    # a gated MLP (SiLU(gate) * up); else an up GEMM alone, gelu(up + bias)
+    glu: bool = True
+    # the attention and the MLP both read the layer's input norm and add to
+    # the residual together (Phi-2)
+    parallel: bool = False
 
 
 class RtSpec(NamedTuple):
     kinds: tuple  # (kind, K piece, N, K) of each GEMM, rt_gemm.build's
     rt: dict  # op -> (kind, K, N): the ops' GEMMs
-    gu_units: int  # up | gate column units of G.GU_UNIT gate | up columns
+    # up | gate column units of G.GU_UNIT gate | up columns (an ungated MLP:
+    # of 2 * G.GU_UNIT up columns)
+    gu_units: int
     gu_split: int  # up | gate dispatches a K piece, its columns in chunks
     glu_kt: int  # down's K tiles (its A, the GLU buffer)
     attn: tuple  # rt_attn.build's (seq, window, q0, q1, rows) of each kernel
 
 
-def _gu_split(units, groups, max_groups):
-    """The fewest chunks of the up | gate GEMM's columns: each an even number
-    of units (whole K tiles of down's A) and at most max_groups column
-    groups."""
-    for c in range(1, units + 1):
-        if units % c or groups % c or (units // c) % 2:
-            continue
-        if groups // c <= max_groups:
-            return c
-    raise ValueError(f"no chunking of {units} units in {groups} column groups")
+def _gu_split(units, max_groups):
+    """(units, chunks): the fewest chunks of the up | gate GEMM's columns, of
+    at most max_groups column groups (two units) each, and its units padded
+    with zero columns to the same number of groups a chunk."""
+    groups = units // 2
+    chunks = -(-groups // max_groups)
+    return -(-groups // chunks) * chunks * 2, chunks
+
+
+def unit_cols(desc):
+    """The intermediate's columns a unit of the up | gate GEMM gives."""
+    return G.GU_UNIT if desc.glu else 2 * G.GU_UNIT
 
 
 def spec(desc):
     dq, dk = desc.heads * desc.dh, desc.kv_heads * desc.dh
     nqkv = dq * (2 if desc.q_gate else 1) + 2 * dk
-    # units of G.GU_UNIT gate then up columns, an even number of them (whole
-    # column groups)
-    units = -(-desc.inter // (2 * G.GU_UNIT)) * 2
+    # units of G.GU_UNIT gate then up columns (2 * G.GU_UNIT up columns), an
+    # even number of them (whole column groups), split into chunks of whole
+    # groups
+    icu = unit_cols(desc)
+    units, gu_split = _gu_split(-(-desc.inter // (2 * icu)) * 2, desc.max_groups)
     rt = {
         "qgkv": ("rt_qkv", desc.d, nqkv),
         "o": ("rt_o", dq, desc.d),
@@ -63,12 +74,11 @@ def spec(desc):
         "dn": ("rt_dn", desc.inter, desc.d),
     }
     kinds = tuple((k, G.RT_KP, G.padded_n(n), kk) for k, kk, n in rt.values())
-    groups = G.padded_n(rt["gu"][2]) // G.GROUP
     return RtSpec(
         kinds,
         rt,
         units,
-        _gu_split(units, groups, desc.max_groups),
+        gu_split,
         desc.inter // 64,
         tuple(rt_attn.variants(desc)),
     )

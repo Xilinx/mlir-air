@@ -7065,6 +7065,11 @@ public:
     return pktFlow;
   }
 
+  // BDs a memtile's tasks hold active at once (aiecc's check).
+  static constexpr int64_t kMemtileActiveBDs = 24;
+  // Host chains cut into segments so far: each gets its own group id.
+  int64_t hostChainGroups = 0;
+
   static bool hostChainOf(ArrayRef<Operation *> ops) {
     return llvm::any_of(
         ops, [](Operation *op) { return op->hasAttr("air.host_chain"); });
@@ -7075,6 +7080,115 @@ public:
   // become a task in @__air_issue_templates the host writes and starts in every
   // dispatch, finite -- its last BD ends it, and it repeats as many times as
   // the chain runs per dispatch. The other starts of the memtile stay linked.
+  // How each host chain of a memtile becomes tasks: whole, or in segments of
+  // segSize BDs; a send chain with copies of its BDs (see below). The
+  // memtile's chains start together and share its active BDs
+  // (kMemtileActiveBDs): chains that fit an equal share of what the others
+  // leave stay whole, the others are cut into segments of that share.
+  struct HostChainPlan {
+    int64_t segSize;
+    int64_t copies;
+  };
+  using HostChainKey = std::tuple<Operation *, int, int64_t>;
+  static HostChainKey hostChainKey(AIE::DMAStartOp s) {
+    return {s->getParentOp(), static_cast<int>(s.getChannelDir()),
+            static_cast<int64_t>(s.getChannelIndex())};
+  }
+  static SmallVector<Block *> hostChainBlocks(AIE::DMAStartOp start) {
+    SmallVector<Block *> chain;
+    for (Block *b = start->getSuccessor(0);
+         b && !llvm::is_contained(chain, b) &&
+         !b->getOps<AIE::DMABDOp>().empty();) {
+      chain.push_back(b);
+      auto next = dyn_cast<AIE::NextBDOp>(b->getTerminator());
+      b = next ? next.getDest() : nullptr;
+    }
+    return chain;
+  }
+  FailureOr<llvm::DenseMap<HostChainKey, HostChainPlan>>
+  planHostChains(AIE::DeviceOp device) {
+    int64_t perPush =
+        int64_t(AIE::getTargetModel(device).getMaxRepeatCount()) + 1;
+    struct Chain {
+      AIE::DMAStartOp start;
+      int64_t size, copies, need;
+      bool fixedRuns;
+    };
+    llvm::MapVector<Operation *, SmallVector<Chain>> byTile;
+    WalkResult walked = device.walk([&](AIE::DMAStartOp s) {
+      if (!s->hasAttr("air.host_chain_runs") &&
+          !s->hasAttr("air.host_chain_runs_from"))
+        return WalkResult::advance();
+      auto runsAttr = s->getAttrOfType<IntegerAttr>("air.host_chain_runs");
+      bool fixedRuns = runsAttr && !s->hasAttr("air.host_chain_runs_from");
+      int64_t runs = runsAttr ? runsAttr.getInt() : 1;
+      int64_t size = hostChainBlocks(s).size();
+      // A send chain that runs more times than one push repeats a task (the
+      // target's repeat count, plus one) holds several copies of its BDs and
+      // runs that many times fewer: one push, which the host makes at the head
+      // of the dispatch. (Several pushes would take the channel's task queue
+      // there, and the host would wait for room before the pushes and
+      // transfers the chain waits for.)
+      int64_t copies = 1;
+      if (fixedRuns && s.getChannelDir() == AIE::DMAChannelDir::MM2S &&
+          runs > perPush) {
+        copies = 0;
+        for (int64_t c = 2; c * size <= kMemtileActiveBDs && !copies; c++)
+          if (runs % c == 0 && runs / c <= perPush)
+            copies = c;
+        if (!copies) {
+          s->emitOpError("is a host chain of ")
+              << size << " BDs run " << runs
+              << " times a dispatch: more than one push repeats a task ("
+              << perPush << "), and no number of copies of its BDs within "
+              << kMemtileActiveBDs << " BDs divides the runs into one push";
+          return WalkResult::interrupt();
+        }
+      }
+      byTile[s->getParentOp()].push_back(
+          {s, size, copies, size * copies, fixedRuns});
+      return WalkResult::advance();
+    });
+    if (walked.wasInterrupted())
+      return failure();
+    llvm::DenseMap<HostChainKey, HostChainPlan> plans;
+    for (auto &[tile, chains] : byTile) {
+      int64_t left = kMemtileActiveBDs;
+      SmallVector<Chain *> pending;
+      for (Chain &c : chains)
+        pending.push_back(&c);
+      int64_t share = left;
+      while (!pending.empty()) {
+        share = left / static_cast<int64_t>(pending.size());
+        SmallVector<Chain *> rest;
+        for (Chain *c : pending) {
+          if (c->need <= share) {
+            plans[hostChainKey(c->start)] = {c->size, c->copies};
+            left -= c->need;
+          } else {
+            rest.push_back(c);
+          }
+        }
+        if (rest.size() == pending.size())
+          break;
+        pending = rest;
+      }
+      for (Chain *c : pending) {
+        if (!c->fixedRuns || c->copies > 1 || share < 1)
+          return c->start->emitOpError("is a host chain of ")
+                 << c->need << " BDs; with the memtile's other host chains it "
+                 << "takes more than the " << kMemtileActiveBDs
+                 << " BDs a memtile holds active at once, and it "
+                 << (c->fixedRuns ? "cannot be cut into segments"
+                                  : "runs a run-time number of times; only "
+                                    "a fixed number of runs is cut into "
+                                    "segments");
+        plans[hostChainKey(c->start)] = {share, 1};
+      }
+    }
+    return plans;
+  }
+
   LogicalResult moveHostChainsToTemplates(AIE::DeviceOp device) {
     // One start at a time: unlinking one can move the next start of its
     // memtile into the region's entry block (a new op).
@@ -7101,6 +7215,10 @@ public:
                                            nullptr, nullptr, nullptr);
       cb.createBlock(&seq.getBody());
     }
+    FailureOr<llvm::DenseMap<HostChainKey, HostChainPlan>> plans =
+        planHostChains(device);
+    if (failed(plans))
+      return failure();
     while (AIE::DMAStartOp start = nextStart()) {
       auto mem = dyn_cast<AIE::MemTileDMAOp>(start->getParentOp());
       if (!mem)
@@ -7111,67 +7229,88 @@ public:
       int64_t runs = runsAttr ? runsAttr.getInt() : 1;
       // The chain's blocks, from its first BD around to the one that closes
       // the circle, or to the last BD of a finite chain.
-      SmallVector<Block *> chain;
-      for (Block *b = start->getSuccessor(0);
-           b && !llvm::is_contained(chain, b) &&
-           !b->getOps<AIE::DMABDOp>().empty();) {
-        chain.push_back(b);
-        auto next = dyn_cast<AIE::NextBDOp>(b->getTerminator());
-        b = next ? next.getDest() : nullptr;
-      }
-      cb.setInsertionPointToEnd(&seq.getBody().front());
-      auto task = AIEX::DMAConfigureTaskOp::create(
-          cb, loc, cb.getIndexType(), mem.getTile(), start.getChannelDir(),
-          start.getChannelIndex(), /*issue_token=*/true,
-          /*repeat_count=*/runs - 1, /*repeat_count_val=*/Value(),
-          /*packet=*/nullptr, /*out_of_order=*/false, /*alloc=*/nullptr);
-      task->setAttr("air.host_chain", cb.getUnitAttr());
-      for (StringRef name :
-           {"air.host_chain_aliases", "air.host_chain_runs_from",
-            "air.host_chain_runs_static", "air.host_chain_runs_div"})
-        if (auto a = start->getAttr(name))
-          task->setAttr(name, a);
-      IRMapping map;
-      for (Block *b : chain)
-        map.map(b, cb.createBlock(&task.getBody(), task.getBody().end()));
-      Block *entry = &task.getBody().front();
-      for (Block *b : chain) {
-        OpBuilder tb = OpBuilder::atBlockEnd(map.lookup(b));
-        for (Operation &op : *b) {
-          // constants of the memtile_dma (lock counts): into the task
-          for (Value v : op.getOperands())
-            if (!map.contains(v))
-              if (auto c = v.getDefiningOp<arith::ConstantOp>())
-                if (c->getParentRegion() == start->getParentRegion()) {
-                  OpBuilder eb = OpBuilder::atBlockBegin(entry);
-                  map.map(v, eb.clone(*c)->getResult(0));
-                }
-          // (a fill that waits for no reads -- the first of a dispatch, see
-          // getFillLockCounts -- waits for the lock to be back at its initial
-          // value, which the previous dispatch leaves it at. A BD takes an
-          // acquire with its release, and an acquire >= 0 is encoded as
-          // "acquire when the lock is 0"; an equal acquire takes nothing.)
-          if (auto use = dyn_cast<AIE::UseLockOp>(op))
-            if (use.acquireGE())
-              if (auto v = use.getConstantValue(); succeeded(v) && *v == 0)
-                if (auto lock = use.getLock().getDefiningOp<AIE::LockOp>()) {
-                  auto init = lock.getInit() ? *lock.getInit() : 0;
-                  OpBuilder eb = OpBuilder::atBlockBegin(entry);
-                  Value c = arith::ConstantOp::create(
-                      eb, loc, eb.getI32IntegerAttr(init));
-                  AIE::UseLockOp::create(tb, loc,
-                                         map.lookupOrDefault(use.getLock()),
-                                         AIE::LockAction::Acquire, c,
-                                         /*blocking=*/nullptr);
-                  continue;
-                }
-          auto next = dyn_cast<AIE::NextBDOp>(op);
-          if (next && (next.getDest() == chain.front() ||
-                       !llvm::is_contained(chain, next.getDest()))) {
-            AIE::EndOp::create(tb, loc);
-            continue;
+      SmallVector<Block *> chain = hostChainBlocks(start);
+      // Cut into segments (air.host_chain_segment: index, count, the chain's
+      // runs per dispatch, the chain) the host runs one after another, each
+      // its own task, finite, run once per run of the chain; or a send chain
+      // in copies. See planHostChains.
+      HostChainPlan plan{static_cast<int64_t>(chain.size()), 1};
+      if (auto it = plans->find(hostChainKey(start)); it != plans->end())
+        plan = it->second;
+      int64_t segSize = std::min<int64_t>(plan.segSize, chain.size());
+      int64_t nseg = llvm::divideCeil(chain.size(), segSize);
+      int64_t group = hostChainGroups++;
+      int64_t copies = plan.copies;
+      runs /= copies;
+      for (int64_t k = 0; k < nseg; k++) {
+        SmallVector<Block *> blocks;
+        for (int64_t c = 0; c < copies; c++)
+          llvm::append_range(
+              blocks,
+              ArrayRef<Block *>(chain).slice(
+                  k * segSize,
+                  std::min<int64_t>(segSize, chain.size() - k * segSize)));
+        cb.setInsertionPointToEnd(&seq.getBody().front());
+        auto task = AIEX::DMAConfigureTaskOp::create(
+            cb, loc, cb.getIndexType(), mem.getTile(), start.getChannelDir(),
+            start.getChannelIndex(), /*issue_token=*/true,
+            /*repeat_count=*/nseg > 1 ? 0 : runs - 1,
+            /*repeat_count_val=*/Value(),
+            /*packet=*/nullptr, /*out_of_order=*/false, /*alloc=*/nullptr);
+        task->setAttr("air.host_chain", cb.getUnitAttr());
+        if (nseg > 1)
+          task->setAttr("air.host_chain_segment",
+                        cb.getDenseI64ArrayAttr({k, nseg, runs, group}));
+        for (StringRef name :
+             {"air.host_chain_aliases", "air.host_chain_runs_from",
+              "air.host_chain_runs_static", "air.host_chain_runs_div"})
+          if (auto a = start->getAttr(name))
+            task->setAttr(name, a);
+        IRMapping map;
+        SmallVector<Block *> made;
+        for (size_t i = 0; i < blocks.size(); i++)
+          made.push_back(cb.createBlock(&task.getBody(), task.getBody().end()));
+        Block *entry = &task.getBody().front();
+        for (auto [i, b] : llvm::enumerate(blocks)) {
+          OpBuilder tb = OpBuilder::atBlockEnd(made[i]);
+          for (Operation &op : *b) {
+            // constants of the memtile_dma (lock counts): into the task
+            for (Value v : op.getOperands())
+              if (!map.contains(v))
+                if (auto c = v.getDefiningOp<arith::ConstantOp>())
+                  if (c->getParentRegion() == start->getParentRegion()) {
+                    OpBuilder eb = OpBuilder::atBlockBegin(entry);
+                    map.map(v, eb.clone(*c)->getResult(0));
+                  }
+            // (a fill that waits for no reads -- the first of a dispatch, see
+            // getFillLockCounts -- waits for the lock to be back at its initial
+            // value, which the previous dispatch leaves it at. A BD takes an
+            // acquire with its release, and an acquire >= 0 is encoded as
+            // "acquire when the lock is 0"; an equal acquire takes nothing.)
+            if (auto use = dyn_cast<AIE::UseLockOp>(op))
+              if (use.acquireGE())
+                if (auto v = use.getConstantValue(); succeeded(v) && *v == 0)
+                  if (auto lock = use.getLock().getDefiningOp<AIE::LockOp>()) {
+                    auto init = lock.getInit() ? *lock.getInit() : 0;
+                    OpBuilder eb = OpBuilder::atBlockBegin(entry);
+                    Value c = arith::ConstantOp::create(
+                        eb, loc, eb.getI32IntegerAttr(init));
+                    AIE::UseLockOp::create(tb, loc,
+                                           map.lookupOrDefault(use.getLock()),
+                                           AIE::LockAction::Acquire, c,
+                                           /*blocking=*/nullptr);
+                    continue;
+                  }
+            // the chain's next BD: the next of the task, or its end
+            if (isa<AIE::NextBDOp>(op)) {
+              if (i + 1 < made.size())
+                AIE::NextBDOp::create(tb, loc, made[i + 1]);
+              else
+                AIE::EndOp::create(tb, loc);
+              continue;
+            }
+            tb.clone(op, map);
           }
-          tb.clone(op, map);
         }
       }
       // Unlink the start: what led to its block leads to the next start.

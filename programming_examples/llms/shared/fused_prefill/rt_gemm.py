@@ -10,8 +10,8 @@ A weight of K x N is one B buffer. K runs in pieces the memtiles can hold
 its K steps rounded to bf16; the host adds the pieces in f32. N runs whole or
 in equal chunks of column groups (GROUP columns), zero-padded past N.
 
-The weights are Q4_K blocks, dequantized on the host into the GEMM's bfp16 B
-layout (kernels/rt_hostops.c q4k_pack_b)."""
+The weights are Q4_K blocks or Q4NX matrices, dequantized on the host into
+the GEMM's bfp16 B layout (kernels/rt_hostops.c q4k_pack_b, q4nx_pack_b)."""
 
 import ctypes
 import importlib.util
@@ -38,39 +38,13 @@ GROUP = 8 * TN  # a column group: one N tile per herd column
 # an up | gate column unit: whole Q4_K block rows (32) and whole N tiles
 GU_UNIT = 224
 Q4K_BYTES = 4736  # one Q4_K block: 32 rows x 256 columns
-HOST_DEPS = (HERE / "kernels" / "rt_hostops.c", HERE / "kernels" / "hostops.c")
 TO = xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE
 FROM = xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE
-_p, _i, _l = ctypes.c_void_p, ctypes.c_int, ctypes.c_long
 
 
 def padded_n(n):
     """N padded to whole column groups."""
     return -(-n // GROUP) * GROUP
-
-
-def host_lib(out_dir, src):
-    """A model's host file `src` (which includes kernels/rt_hostops.c) built
-    into out_dir (rebuilt when a source is newer), the shared functions'
-    argument types set."""
-    src = Path(src)
-    so = Path(out_dir) / f"lib{src.stem}.so"
-    deps = (src, *HOST_DEPS)
-    if not so.exists() or so.stat().st_mtime < max(p.stat().st_mtime for p in deps):
-        subprocess.run(
-            ["gcc", "-O3", "-march=native", "-ffp-contract=off", "-fno-trapping-math",
-             "-fopenmp", "-shared", "-fPIC", str(src), "-o", str(so), "-lm"],
-            check=True,
-        )  # fmt: skip
-    lib = ctypes.CDLL(str(so))
-    _f = ctypes.c_float
-    lib.q4k_pack_b.argtypes = [_p] + [_i] * 7 + [_p]
-    lib.rms_pack_a.argtypes = [_p, _l, _i, _i, _i, _p, _f, _i, _i, _p]
-    lib.post_add.argtypes = [_p, _p, _i, _l, _i, _i, _p, _f, _p, _l, _p, _f]
-    lib.post_add.argtypes += [_i, _i, _i, _p]
-    lib.psum_fold.argtypes = [_p, _p, _i, _l, _i, _i, _i]
-    lib.glu_pack.argtypes = [_p, _i, _l, _i, _i, _i, _i, _i, _i, _p]
-    return lib
 
 
 def rt_example():
@@ -180,10 +154,16 @@ def gemm_ctx(xclbin):
 
 
 def gu_blocks(gate, up, units):
-    """The up | gate GEMM's weight: gate's and up's Q4_K block rows ([rows /
-    32, ncb, Q4K_BYTES] each) in units of GU_UNIT gate rows, then the same up
-    rows, zero blocks past their rows; [units * 2 * GU_UNIT / 32, ncb,
-    Q4K_BYTES]."""
+    """The up | gate GEMM's weight: gate's and up's rows in units of GU_UNIT
+    gate rows, then the same up rows, zero rows past theirs. Q4_K block rows
+    ([rows / 32, ncb, Q4K_BYTES] each) give [units * 2 * GU_UNIT / 32, ncb,
+    Q4K_BYTES]; Q4NX (q, scale, min) triples a triple of units * 2 * GU_UNIT
+    rows. gate None (an ungated MLP): up's rows, zero rows past them, as
+    many."""
+    if gate is None:
+        return tuple(_pad_rows(u, units * 2 * GU_UNIT) for u in up)
+    if isinstance(gate, tuple):
+        return tuple(_gu_rows(g, u, units, GU_UNIT) for g, u in zip(gate, up))
     ub = GU_UNIT // 32
     ncb = gate.shape[1]
     out = np.zeros((units, 2, ub, ncb, Q4K_BYTES), np.uint8)
@@ -192,6 +172,21 @@ def gu_blocks(gate, up, units):
         pad[: len(rows)] = rows
         out[:, i] = pad.reshape(units, ub, ncb, Q4K_BYTES)
     return out.reshape(-1, ncb, Q4K_BYTES)
+
+
+def _pad_rows(a, rows):
+    out = np.zeros((rows,) + a.shape[1:], a.dtype)
+    out[: len(a)] = a
+    return out
+
+
+def _gu_rows(gate, up, units, unit):
+    out = np.zeros((units, 2, unit) + gate.shape[1:], gate.dtype)
+    for i, rows in enumerate((gate, up)):
+        pad = np.zeros((units * unit,) + rows.shape[1:], rows.dtype)
+        pad[: len(rows)] = rows
+        out[:, i] = pad.reshape((units, unit) + rows.shape[1:])
+    return out.reshape((-1,) + gate.shape[1:])
 
 
 class RtGemm:
@@ -208,7 +203,8 @@ class RtGemm:
 
         self.M, self.K, self.N, self.lib, self.ctx = M, K, N, lib, ctx
         kmap = json.loads(Path(ctx.path).with_suffix(".kernels.json").read_text())
-        self.kern = xrt.kernel(ctx.ctx, kmap[kind])
+        self.kname = kmap[kind]
+        self.kern = xrt.kernel(ctx.ctx, self.kname)
         self.dev_t, self.n_runs = 0.0, 0
         self.NP = padded_n(N)
         self.gn = self.NP // GROUP
@@ -227,13 +223,29 @@ class RtGemm:
                 words = np.asarray(txn(fn, ks, self.cg, 0, ch * self.cg, kb), np.uint32)
                 self.insts[ch, i] = (ctx.insts(words)[0], words.size)
 
+    def rebind(self):
+        """The kernel again, on its context reopened (Ctx.open)."""
+        self.kern = xrt.kernel(self.ctx.ctx, self.kname)
+
     def bo(self, nbytes, arg):
         """A buffer of nbytes for argument arg (0 A, 1 B, 2 C) and its bytes."""
         b = self.ctx.bo(nbytes, arg)
         return b, np.frombuffer(b.map(), np.uint8, count=nbytes)
 
     def weight(self, blocks):
-        """Q4_K blocks [N / 32, K / 256, Q4K_BYTES] -> the B buffer."""
+        """Q4_K blocks [N / 32, K / 256, Q4K_BYTES], or a Q4NX (q [N, K],
+        scale, min [N, K / 32]) triple -> the B buffer."""
+        if isinstance(blocks, tuple):
+            q, sc, mn = (np.ascontiguousarray(a, t) for a, t in
+                         zip(blocks, (np.uint8, np.float32, np.float32)))  # fmt: skip
+            assert q.shape[1] == self.K and q.shape[0] <= self.NP, q.shape
+            b, m = self.bo(self.NP * self.K * 9 // 8, 1)
+            self.lib.q4nx_pack_b(
+                q.ctypes.data, sc.ctypes.data, mn.ctypes.data, q.shape[0], self.K,
+                self.NP, TN, m.ctypes.data,
+            )  # fmt: skip
+            b.sync(TO)
+            return b
         blocks = np.ascontiguousarray(blocks, np.uint8)
         nrb, ncb = blocks.shape[:2]
         b, m = self.bo(self.NP * self.K * 9 // 8, 1)
