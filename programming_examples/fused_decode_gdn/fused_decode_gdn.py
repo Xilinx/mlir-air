@@ -3593,6 +3593,10 @@ def build_module():
                     )
                     # _core_arm, not _seg_arm: this herd's arm IS the
                     # per-layer IS_ATTN and has to survive to runtime.
+                    # The stage tile fills a_mix between "empty" and "full";
+                    # the conv tile reads it between "full" and "empty".
+                    _mix_empty = air_api.counting_token(a_mix, init=1)
+                    _mix_full = air_api.counting_token(a_mix)
                     _arm_conv = _core_arm
 
                     # Two vertically adjacent tiles: ty=0 stages the ph0
@@ -3688,10 +3692,14 @@ def build_module():
                             # releases its cross-tile lock once, after both
                             # copies.
                             if GDN:
+                                _mix_empty.acquire()
                                 gdn_mix.stage(_lands, _lut_keep[0], mix)
+                                _mix_full.release()
                                 air_api.dealloc(_lut_keep[0])
                             else:
+                                _mix_empty.acquire()
                                 shortconv_stage(_lands, mix, CONV_LAND)
+                                _mix_full.release()
 
                         def _mix_gdn():
                             # The take reads the shared mix in one run (see gdn_mix.py);
@@ -3711,6 +3719,7 @@ def build_module():
                                 a_g,
                                 _cidx(arith.index_cast(idx_t, _arm)),
                                 gdn_mix.TakeScratch(_mc),
+                                tok=(_mix_full, _mix_empty),
                             )
                             _CH["gdnX"].put(a_xo[0:GDN_IN], indices=[0])
                             _CH["gdnG"].put(a_g[0:CONV_DIM], indices=[0])
@@ -3741,7 +3750,9 @@ def build_module():
                                 scope=_mc,
                                 vector=16 if CONV_MIXER else None,
                             )
+                            _mix_full.acquire()
                             shortconv_compute(mix, a_st, a_y, a_bx, CONV_DIM)
+                            _mix_empty.release()
 
                             # y -> o-proj X (the attnO slot); the shifted state ->
                             # arg4 as the next token's [BX(t-2)|BX(t-1)].
@@ -4059,13 +4070,21 @@ def build_module():
                     else:
                         _qmtb_dec()
 
+                    # CU -> its score buffer's (empty, full) counting tokens.
+                    _attn_tok = {}
+
                     def _make_cu(c):
                         col, qk_row, kv_row = ATTN_CU_LOC[c]
-                        # Shared across this CU's qk and kv cores: air-to-aie
-                        # infers the pair from the cross-core RAW, so there is
-                        # no per-core slab to declare -- see <segment>.shared().
+                        # Shared across this CU's qk and kv cores -- one
+                        # buffer, no per-core slab, see <segment>.shared().
+                        # The qk core takes "empty" and gives "full" around
+                        # each block's scores; the kv core the other way round.
                         a_sh = air_api.alloc(
                             [SSZ_BLK], api_types.bf16, scope=_seg.shared()
+                        )
+                        _attn_tok[c] = (
+                            air_api.counting_token(a_sh, init=1),
+                            air_api.counting_token(a_sh),
                         )
 
                         # ===== reproducer model A: online-softmax block loop
@@ -4259,7 +4278,9 @@ def build_module():
                                     [16 * KVPC_DH], api_types.bf16, scope=_ac
                                 )
                                 _CH["toK"].get(a_k, indices=[_c])
-                                decode_attn_ops.qk_blk(a_q, a_k, a_m, sh, _blk, rtp, sc)
+                                decode_attn_ops.qk_blk(
+                                    a_q, a_k, a_m, sh, _blk, rtp, sc, tok=_attn_tok[_c]
+                                )
                                 air_api.dealloc(a_k)
                             air_api.dealloc(a_q)
                             air_api.dealloc(a_m)
@@ -4298,7 +4319,16 @@ def build_module():
                                     [16 * KVPC_DH], api_types.bf16, scope=_ac
                                 )
                                 _CH["toV"].get(a_v, indices=[_c])
-                                decode_attn_ops.kv_blk(sh, a_v, a_y, a_l, _blk, rtp, sc)
+                                decode_attn_ops.kv_blk(
+                                    sh,
+                                    a_v,
+                                    a_y,
+                                    a_l,
+                                    _blk,
+                                    rtp,
+                                    sc,
+                                    tok=_attn_tok[_c][::-1],
+                                )
                                 air_api.dealloc(a_v)
                             decode_attn_ops.kv_fin(a_y, a_l, a_o, sc)
                             if MIX_TO_CU:
@@ -4981,16 +5011,23 @@ def build_module():
                                     arith.CmpIPredicate.eq, ty, idx(lead_row)
                                 )
                                 _if = IfOp(_is_lead, [], has_else=True)
+                                empty, mid, full = _blk_tok[id(bufs[yb])]
                                 with InsertionPoint(_if.thenRegion.blocks[0]):
+                                    empty.acquire()
                                     _flush_row(a_acc, bufs[yb], 0)
+                                    mid.release()
+                                    full.acquire()
                                     _CH["outA"].put(
                                         bufs[yb][PAY_AT - HDR : PAY_AT + PAIR_PAY],
                                         indices=[gcx, pp_c],
                                         dest=pktv,
                                     )
+                                    empty.release()
                                     yield_([])
                                 with InsertionPoint(_if.elseRegion.blocks[0]):
+                                    mid.acquire()
                                     _flush_row(a_acc, bufs[yb], 1)
+                                    full.release()
                                     yield_([])
 
                             def _pairs(pA, pB):
@@ -5080,15 +5117,15 @@ def build_module():
                 # is a contiguous 2-col x 4-row rectangle. The two blocks cannot merge
                 # into one herd -- cols 2-5 (rms/rope/attn/glu) split them. Per block:
                 # 8 shared L1 buffers (2 cols x 2 pairs x y0/y1); each pair's buffers
-                # are shared only across its 2 vertically-adjacent cores; air-to-aie
-                # infers each from the per-pair cross-core RAW and owns it on the lead
+                # are shared only across its 2 vertically-adjacent cores, which hand
+                # it over with counting tokens; air-to-aie owns it on the lead
                 # tile (outA-put DMA owner). Column (tx), pair (ty<2), and role (ty==0/2)
                 # all fold per-tile from the tile IVs at clone.
                 for blk in range(NCX // 2):
                     base_cx = blk * 2  # logical col of tx=0
-                    # <segment>.shared() is L1 with the segment's lifetime, which
-                    # is what lets air-to-aie see the per-pair cross-core RAW and
-                    # own the buffer on the lead tile. air.herd threads every
+                    # <segment>.shared() is L1 with the segment's lifetime: one
+                    # buffer the pair shares, owned by air-to-aie on the lead
+                    # tile. air.herd threads every
                     # segment-scope buffer still in scope, in allocation order,
                     # and prunes the ones the body never touched.
                     _blk_bufs = (
@@ -5104,6 +5141,18 @@ def build_module():
                             for _ in range(8)
                         ]
                     )
+                    # Per buffer (empty, mid, full): the lead writes its row
+                    # between empty and mid, the partner its row between mid
+                    # and full, and the lead's DMA sends both between full
+                    # and empty.
+                    _blk_tok = {
+                        id(b): (
+                            air_api.counting_token(b, init=1),
+                            air_api.counting_token(b),
+                            air_api.counting_token(b),
+                        )
+                        for b in _blk_bufs
+                    }
                     _blk_arm = air_api.rtp(_arm_proj)
                     _blk_h = air_api.herd(
                         [range(2), range(4)],

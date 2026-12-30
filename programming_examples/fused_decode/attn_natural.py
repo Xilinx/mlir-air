@@ -10,7 +10,7 @@ from air import api as air
 from air.api import ops
 from air.api.types import bf16, f32, i8, i16, i32
 
-from decode_attn_ops import exp_lut
+from decode_attn_ops import exp_lut, handoff
 
 KEYS = 16
 # keys whose scores are formed at once, each in its own accumulator
@@ -73,11 +73,11 @@ def _clamp(x):
     return ops.minimum(ops.maximum(x, -87.0), 88.0)
 
 
-def qk_blk(q, k, m, s, blk, length, sc):
+def qk_blk(q, k, m, s, blk, length, sc, tok=None):
     """Block blk's exponents exp(q k * scale - max) of each head, 0 past
     length, into s[head][16]; the running max m; the corrections
     exp(old max - new max) behind (0 at the first block). s, shared with
-    the kv core, is written in one copy."""
+    the kv core, is written in one copy, holding tok = (empty, full)."""
     stride = sc.heads * DH
     c, sw = sc.c, sc.sw
     with ops.switch(length - blk * KEYS > 0):
@@ -119,12 +119,14 @@ def qk_blk(q, k, m, s, blk, length, sc):
             m[h : h + 1] = sc.mx[0:1]
         at = KEYS * sc.heads
         sw[at : at + 32] = ops.bitcast(ops.bitcast(c[:], i16), bf16)
-        s[0 : sc.ssz] = sw[0 : sc.ssz]
+        with handoff(tok):
+            s[0 : sc.ssz] = sw[0 : sc.ssz]
 
 
-def kv_blk(s, v, y, l, blk, length, sc):
+def kv_blk(s, v, y, l, blk, length, sc, tok=None):
     """y = c y + the exponents times V, l = l c + their sums, per head; both
-    zeroed at the first block. s is read in one copy."""
+    zeroed at the first block. s is read in one copy, holding tok =
+    (full, empty)."""
     stride = sc.heads * DH
     c, sr = sc.c, sc.sr
     with ops.switch(blk < 1):
@@ -133,7 +135,8 @@ def kv_blk(s, v, y, l, blk, length, sc):
     with ops.switch(length - blk * KEYS > 0):
         _rem(sc, blk, length)
         n = sc.vi[0].as_index()
-        sr[0 : sc.ssz] = s[0 : sc.ssz]
+        with handoff(tok):
+            sr[0 : sc.ssz] = s[0 : sc.ssz]
         for h in air.sequential(0, sc.heads):
             sc.sum[0:1] = ops.reduce_add(_f(sr[h * KEYS : h * KEYS + KEYS]))
             l[h : h + 1] = l[h : h + 1] * c[h : h + 1] + sc.sum[0:1]
