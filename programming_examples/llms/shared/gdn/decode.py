@@ -42,20 +42,16 @@ def state_memtile(seg, ngw, g, chans):
                 air.dealloc(ob)
 
 
-# ab_sh's (empty, full) counting tokens, by buffer: made at segment scope by
-# whichever of ab_core and conv_core comes first.
-_TOKENS = {}
-
-
 def _ab_tokens(ab_sh):
-    """ab_sh's (empty, full) tokens: ab_core holds empty -> full around its
-    write, conv_core full -> empty around its read."""
-    if id(ab_sh) not in _TOKENS:
-        _TOKENS[id(ab_sh)] = (
+    """ab_sh's (empty, full) tokens, kept on the buffer: made at segment
+    scope by whichever of ab_core and conv_core comes first. ab_core holds
+    empty -> full around its write, conv_core full -> empty around its read."""
+    if not hasattr(ab_sh, "handoff"):
+        ab_sh.handoff = (
             air.counting_token(ab_sh, init=1),
             air.counting_token(ab_sh),
         )
-    return _TOKENS[id(ab_sh)]
+    return ab_sh.handoff
 
 
 def ab_core(pw, ngw, g, ab_sh, chans, router=None, f32_act=False):

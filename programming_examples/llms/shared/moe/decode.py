@@ -20,9 +20,6 @@ from ..decode.layer import copy_round, herd, l2, wave_loop
 from . import glu as G
 from . import router as R
 
-# Each moe_l1 buffer's (empty, full) counting tokens, by buffer.
-_TOKENS = {}
-
 
 def moe_l1(seg, n_experts):
     """The router GEMV's logits, the top-k scores, and the GLU core's go for
@@ -31,8 +28,9 @@ def moe_l1(seg, n_experts):
     logits = air.alloc([n_experts], f32, scope=seg.shared())
     scores = air.alloc([16], f32, scope=seg.shared())
     turn_go = air.alloc([16], f32, scope=seg.shared())
+    # each buffer keeps its own (empty, full) counting tokens
     for b in (logits, scores, turn_go):
-        _TOKENS[id(b)] = (air.counting_token(b, init=1), air.counting_token(b))
+        b.handoff = (air.counting_token(b, init=1), air.counting_token(b))
     return logits, scores, turn_go
 
 
@@ -40,7 +38,7 @@ def moe_l1(seg, n_experts):
 def held(buf, write):
     """A moe_l1 buffer handed over around the access in the body: the writer
     holds empty -> full, the reader full -> empty."""
-    empty, full = _TOKENS[id(buf)]
+    empty, full = buf.handoff
     (empty if write else full).acquire()
     yield
     (full if write else empty).release()
