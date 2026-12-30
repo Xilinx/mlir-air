@@ -29,11 +29,6 @@ import pyxrt as xrt
 from .rt_gemm import poll
 
 STEP = 512  # the kernel's sequence step
-# the most keys flash_attn_bfp16 takes: a stage of K | V (a quarter of the keys)
-# sits whole in a memtile
-MAX_KEYS = 6144
-# a shim buffer descriptor's largest stride, in bytes (2^20 words)
-BD_STRIDE = 4 << 20
 TO = xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE
 FROM = xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE
 PA_QMAP = 0  # pa's rows are mapped as the O GEMM's A (m2 * 16 + m1 * 8), not as Q's
@@ -61,20 +56,6 @@ def half_rows(desc, n):
     if n <= ONE_HALF:
         return next(m for m in desc.gms if m >= n)
     return next(m for m in desc.gms if 2 * m >= n)
-
-
-def max_len(desc, want):
-    """The longest prompt, at most want, whose attention tensors
-    flash_attn_bfp16 can address: MAX_KEYS keys, and at head dim 128 with
-    more than one group of kv heads per segment instance (q_order's G), a
-    group of q heads (gqa of them) and a pair of kv heads at most a buffer
-    descriptor's stride apart; both strides grow with the tensors' rows."""
-    n = min(padded(want), MAX_KEYS)
-    gqa, op = desc.heads // desc.kv_heads, 64 * desc.dh * 9 // 8
-    if desc.dh == 128 and desc.kv_heads // 2 > 1:
-        while n > STEP and max(gqa * op, 2 * 2 * op) * (n // 64) > BD_STRIDE:
-            n -= STEP
-    return n
 
 
 def padded(n):
