@@ -2367,29 +2367,59 @@ static LogicalResult lowerCountingTokens(AIE::DeviceOp aie_device,
              << n;
     // The core no longer waits for the DMA, nor the DMA for the core: only
     // the locks order them. What the core does to the transfer's positions
-    // before it must be released into the token the transfer acquires, and
-    // what it does to them after it must acquire the token it releases.
+    // before it must be released into the token the transfer acquires, or
+    // into a token that feeds it, and what it does to them after it must
+    // acquire the token it releases.
+    //
+    // A token with no initial count feeds another when each release of the
+    // other comes after an acquire of it in the same block: a relay through
+    // another core, which takes what this core released and only then
+    // releases what the transfer acquires.
+    llvm::SmallDenseSet<Value> fed{tokenOf(acq)};
+    auto feeds = [&](Value from, Value to) {
+      if (lockOf[from].getInit().value_or(0) != 0)
+        return false;
+      bool any = false;
+      for (Operation *r : coreTokenOps) {
+        if (tokenOf(r) != to || !isa<air::TokenReleaseOp>(r))
+          continue;
+        any = true;
+        if (!llvm::any_of(coreTokenOps, [&](Operation *a) {
+              return tokenOf(a) == from && isa<air::TokenAcquireOp>(a) &&
+                     a->getBlock() == r->getBlock() && a->isBeforeInBlock(r);
+            }))
+          return false;
+      }
+      return any;
+    };
+    for (bool grew = true; grew;) {
+      grew = false;
+      for (auto &[token, lock] : lockOf)
+        if (!fed.contains(token) &&
+            llvm::any_of(fed, [&](Value to) { return feeds(token, to); }))
+          grew = fed.insert(token).second;
+    }
     auto t =
         bufferAccessOf(chan.getOperation(), aliases, sharedBuffer.getResult());
+    // A transfer or an access in a per-core branch its core does not take
+    // (another core's role, not yet folded) never runs there.
+    bool live = accessReachableInCore(chan.getOperation());
     for (const BufferAccess &other : accesses) {
-      if (other.op == chan.getOperation() || !(other.writes || t->writes) ||
-          !spansMeet(other.span, t->span))
+      if (!live || other.op == chan.getOperation() ||
+          !(other.writes || t->writes) || !spansMeet(other.span, t->span) ||
+          !accessReachableInCore(other.op))
         continue;
-      auto viaToken = [&](Operation *from, Operation *to, Value token,
-                          bool acquire, Operation *except) {
-        return llvm::any_of(coreTokenOps, [&](Operation *op) {
-          return op != except && tokenOf(op) == token &&
-                 isa<air::TokenAcquireOp>(op) == acquire &&
-                 tokenBetween(from, op, to);
-        });
-      };
       if (tokenReaches(other.op, chan.getOperation()) &&
-          !viaToken(other.op, chan.getOperation(), tokenOf(acq),
-                    /*acquire=*/false, rel)) {
+          !llvm::any_of(coreTokenOps, [&](Operation *op) {
+            return op != rel && fed.contains(tokenOf(op)) &&
+                   isa<air::TokenReleaseOp>(op) &&
+                   tokenBetween(other.op, op, chan.getOperation());
+          })) {
         InFlightDiagnostic d = chan->emitOpError(
             "becomes a DMA transfer of a buffer with counting tokens, which "
             "waits for the token it acquires only: an access of the same "
-            "positions before it must be released into that token");
+            "positions before it must be released into that token, or into "
+            "one that feeds it");
         d.attachNote(other.op->getLoc()) << "this access";
         return d;
       }
