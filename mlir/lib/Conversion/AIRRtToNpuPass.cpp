@@ -823,6 +823,20 @@ static void versionLoopSelectedBDs(ModuleOp module) {
   }
 }
 
+// Whether a shim allocation's channel sources a packet flow. Each task there
+// is one packet, its end the end of a BD on the receiving side.
+static bool sourcesPacketFlow(xilinx::AIE::DeviceOp device,
+                              xilinx::AIE::ShimDMAAllocationOp alloc) {
+  bool found = false;
+  device.walk([&](xilinx::AIE::PacketSourceOp src) {
+    if (src.port().bundle == xilinx::AIE::WireBundle::DMA &&
+        src.getTile().getDefiningOp() == alloc.getTile().getDefiningOp() &&
+        src.port().channel == (int)alloc.getChannelIndex())
+      found = true;
+  });
+  return found;
+}
+
 // Helper function to check if a value is a memref on host memory (space 0)
 static bool isHostMemory(Value val) {
   if (auto memrefType = dyn_cast_if_present<BaseMemRefType>(val.getType()))
@@ -1860,55 +1874,68 @@ struct DmaToNpuPattern : public OpConversionPattern<airrt::DmaMemcpyNdOp> {
     int64_t stepUnit = 0, stepBase = 0;
     Value stepOffResidual;
     SmallVector<AIE::BDDimLayoutAttr> stepDims;
-    if (outputElf && repeatCountVal && !issueBd && !dynLen &&
-        staticStrides[0] != 0 && staticSizes[1] == 1) {
+    auto packetChannel = [&]() {
       ModuleOp module = op->getParentOfType<ModuleOp>();
-      bool ok = true;
-      if (dynOffset && reachesSequenceArg(dynOffset)) {
-        stepOffParam = declareBlockArgOffsetParameter(
-            module, dynOffset, rewriter, stepOffResidual);
-        ok = bool(stepOffParam);
+      bool found = false;
+      module.walk([&](AIE::ShimDMAAllocationOp alloc) {
+        if (alloc.getSymName() == metadata.getLeafReference().getValue())
+          found |=
+              sourcesPacketFlow(alloc->getParentOfType<AIE::DeviceOp>(), alloc);
+      });
+      return found;
+    };
+    // On a packet flow each run is a packet of its own, so the runs stay
+    // repeats there.
+    if (outputElf && repeatCountVal && !issueBd && !dynLen &&
+        staticStrides[0] != 0 && staticSizes[1] == 1 &&
+        !op->hasAttr("packet") && !packetChannel() &&
+        affineInSequenceArg(dynOuterSize, stepUnit, stepBase,
+                            /*widenOnly=*/true) &&
+        stepUnit > 0 && stepBase == 0) {
+      air::DmaBdLimits lim = air::getDmaBdLimits(op, air::MemorySpace::L3);
+      int64_t bits =
+          cast<MemRefType>(op.getMemref().getType()).getElementTypeBitWidth();
+      // An addressing dimension's wrap, in the BD's units, if it fits.
+      auto wrap = [&](int64_t elems) {
+        return elems * bits % lim.granuleBits == 0 &&
+               elems * bits / lim.granuleBits <= lim.maxWrap;
+      };
+      SmallVector<std::pair<int64_t, int64_t>> inner;
+      if (staticSizes[2] > 1) {
+        if (staticSizes[2] <= lim.maxWrap && staticStrides[3] == 1 &&
+            wrap(staticSizes[3]))
+          inner = {{staticSizes[2], staticStrides[2]}, {staticSizes[3], 1}};
+      } else if (staticStrides[3] == 1) {
+        // One contiguous run per step: split it into rows the innermost wrap
+        // holds.
+        int64_t n = staticSizes[3];
+        for (int64_t k = 1; k <= std::min<int64_t>(n, lim.maxWrap); k++)
+          if (n % k == 0 && wrap(n / k)) {
+            inner = {{k, n / k}, {n / k, 1}};
+            break;
+          }
       }
-      if (ok)
-        stepLenParam = declareBlockArgLengthParameter(
-            module, dynOuterSize, rewriter, stepUnit, stepBase);
-      // The static length is 0; the parameter gives all of it.
-      if (stepLenParam && stepBase == 0) {
+      // The length's unit must be whole 16-byte blocks.
+      int64_t unitBits = stepUnit * transferLen * bits;
+      if (!inner.empty() && unitBits % 128 == 0) {
+        ModuleOp module = op->getParentOfType<ModuleOp>();
+        bool ok = true;
+        if (dynOffset && reachesSequenceArg(dynOffset)) {
+          stepOffParam = declareBlockArgOffsetParameter(
+              module, dynOffset, rewriter, stepOffResidual);
+          ok = bool(stepOffParam);
+        }
+        if (ok)
+          stepLenParam = declareBlockArgLengthParameter(
+              module, dynOuterSize, rewriter, stepUnit, stepBase);
+      }
+      if (stepLenParam) {
+        // The static length is 0; the parameter gives all of it.
         stepUnit *= transferLen;
         stepDims.push_back(
             AIE::BDDimLayoutAttr::get(ctx, staticSizes[0], staticStrides[0]));
-        if (staticSizes[2] > 1) {
-          for (int i = 2; i < 4; i++)
-            stepDims.push_back(AIE::BDDimLayoutAttr::get(ctx, staticSizes[i],
-                                                         staticStrides[i]));
-        } else if (staticStrides[3] == 1) {
-          // One contiguous run per step: split it into rows the innermost
-          // wrap holds.
-          air::DmaBdLimits lim = air::getDmaBdLimits(op, air::MemorySpace::L3);
-          int64_t bits = cast<MemRefType>(op.getMemref().getType())
-                             .getElementTypeBitWidth();
-          int64_t n = staticSizes[3], k = 1;
-          auto fits = [&](int64_t k) {
-            int64_t row = n / k;
-            return n % k == 0 && row * bits % lim.granuleBits == 0 &&
-                   row * bits / lim.granuleBits <= lim.maxWrap &&
-                   k <= lim.maxWrap;
-          };
-          while (k <= n && !fits(k))
-            k++;
-          if (k > n) {
-            stepLenParam = nullptr;
-          } else {
-            stepDims.push_back(AIE::BDDimLayoutAttr::get(ctx, k, n / k));
-            stepDims.push_back(AIE::BDDimLayoutAttr::get(ctx, n / k, 1));
-          }
-        } else {
-          stepLenParam = nullptr;
-        }
-      } else {
-        stepLenParam = nullptr;
-      }
-      if (stepLenParam) {
+        for (auto [size, stride] : inner)
+          stepDims.push_back(AIE::BDDimLayoutAttr::get(ctx, size, stride));
         repeatCount = 0;
         repeatCountVal = Value();
       }
@@ -6264,18 +6291,11 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       // The shim channels that source packet flows: each task there is one
       // packet, its end the end of a BD on the receiving side, so the tasks
       // stay apart.
-      llvm::SmallDenseSet<std::pair<Operation *, int>> packetSources;
-      device.walk([&](AIE::PacketSourceOp src) {
-        if (src.port().bundle == AIE::WireBundle::DMA)
-          packetSources.insert(
-              {src.getTile().getDefiningOp(), src.port().channel});
-      });
       auto isFeed = [&](AIEX::DMAConfigureTaskForOp cfg) {
         auto alloc = AIE::ShimDMAAllocationOp::getForSymbol(
             device, cfg.getAlloc().getLeafReference().getValue());
         return alloc && alloc.getChannelDir() == AIE::DMAChannelDir::MM2S &&
-               !packetSources.contains({alloc.getTile().getDefiningOp(),
-                                        (int)alloc.getChannelIndex()});
+               !sourcesPacketFlow(device, alloc);
       };
       // The task's one linear BD with a constant range, run once, else null.
       // (A repeated task sends its range several times in a row, and a run-time
