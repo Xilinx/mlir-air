@@ -2283,29 +2283,70 @@ static LogicalResult lowerCountingTokens(AIE::DeviceOp aie_device,
              << n;
     // The core no longer waits for the DMA, nor the DMA for the core: only
     // the locks order them. What the core does to the transfer's positions
-    // before it must be released into the token the transfer acquires, and
-    // what it does to them after it must acquire the token it releases.
+    // before it must be released into the token the transfer acquires, or
+    // into a token that feeds it, and what it does to them after it must
+    // acquire the token it releases.
+    //
+    // A token feeds another when both start with no count and each release
+    // of the other that a core runs follows, in its block, an acquire of the
+    // same amount of it, with no other such release between: a relay through
+    // another core, which takes what this core released and only then
+    // releases, unit for unit, what the transfer acquires.
+    llvm::SmallDenseSet<Value> fed{tokenOf(acq)};
+    auto feeds = [&](Value from, Value to) {
+      if (lockOf[from].getInit().value_or(0) != 0 ||
+          lockOf[to].getInit().value_or(0) != 0)
+        return false;
+      auto runs = [&](Operation *op, Value token, bool acquire) {
+        return op && isa<air::TokenAcquireOp, air::TokenReleaseOp>(op) &&
+               tokenOf(op) == token &&
+               isa<air::TokenAcquireOp>(op) == acquire &&
+               accessReachableInCore(op);
+      };
+      bool any = false;
+      for (Operation *r : coreTokenOps) {
+        if (!runs(r, to, /*acquire=*/false))
+          continue;
+        any = true;
+        Operation *a = r->getPrevNode();
+        while (a && !runs(a, from, /*acquire=*/true) &&
+               !runs(a, to, /*acquire=*/false))
+          a = a->getPrevNode();
+        if (!runs(a, from, /*acquire=*/true) || amountOf(a) != amountOf(r))
+          return false;
+      }
+      return any;
+    };
+    for (bool grew = true; grew;) {
+      grew = false;
+      for (auto &entry : lockOf) {
+        Value token = entry.first;
+        if (!fed.contains(token) &&
+            llvm::any_of(fed, [&](Value to) { return feeds(token, to); }))
+          grew = fed.insert(token).second;
+      }
+    }
     auto t =
         bufferAccessOf(chan.getOperation(), aliases, sharedBuffer.getResult());
+    // A transfer or an access in a per-core branch its core does not take
+    // (another core's role, not yet folded) never runs there.
+    bool live = accessReachableInCore(chan.getOperation());
     for (const BufferAccess &other : accesses) {
-      if (other.op == chan.getOperation() || !(other.writes || t->writes) ||
-          !spansMeet(other.span, t->span))
+      if (!live || other.op == chan.getOperation() ||
+          !(other.writes || t->writes) || !spansMeet(other.span, t->span) ||
+          !accessReachableInCore(other.op))
         continue;
-      auto viaToken = [&](Operation *from, Operation *to, Value token,
-                          bool acquire, Operation *except) {
-        return llvm::any_of(coreTokenOps, [&](Operation *op) {
-          return op != except && tokenOf(op) == token &&
-                 isa<air::TokenAcquireOp>(op) == acquire &&
-                 tokenBetween(from, op, to);
-        });
-      };
       if (tokenReaches(other.op, chan.getOperation()) &&
-          !viaToken(other.op, chan.getOperation(), tokenOf(acq),
-                    /*acquire=*/false, rel)) {
+          !llvm::any_of(coreTokenOps, [&](Operation *op) {
+            return op != rel && fed.contains(tokenOf(op)) &&
+                   isa<air::TokenReleaseOp>(op) &&
+                   tokenBetween(other.op, op, chan.getOperation());
+          })) {
         InFlightDiagnostic d = chan->emitOpError(
             "becomes a DMA transfer of a buffer with counting tokens, which "
             "waits for the token it acquires only: an access of the same "
-            "positions before it must be released into that token");
+            "positions before it must be released into that token, or into "
+            "one that feeds it");
         d.attachNote(other.op->getLoc()) << "this access";
         return d;
       }
