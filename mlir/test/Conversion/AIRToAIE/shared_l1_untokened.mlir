@@ -237,3 +237,41 @@ func.func @core_and_dma(%arg0: memref<16xi32>) {
   }
   return
 }
+
+// -----
+
+// The reader takes the buffer through an arith.select: it takes part all the
+// same.
+
+module {
+  func.func @read_through_select() {
+    %c1 = arith.constant 1 : index
+    air.launch (%arg2) in (%arg4=%c1) {
+      air.segment @segment_0 {
+        // expected-error @below {{L1 buffer is shared by 2 cores with no counting tokens}}
+        %alloc_shared = memref.alloc() : memref<16xi32, 2>
+        %c1_1 = arith.constant 1 : index
+        // expected-note @below {{accessed by the core at (0, 2)}}
+        air.herd @herd_writer tile (%tx, %ty) in (%sx=%c1_1, %sy=%c1_1) args(%shared_buf=%alloc_shared) : memref<16xi32, 2> attributes {x_loc=0, y_loc=2} {
+          %c0 = arith.constant 0 : index
+          %v = arith.constant 7 : i32
+          memref.store %v, %shared_buf[%c0] : memref<16xi32, 2>
+        }
+        // expected-note @below {{accessed by the core at (0, 3)}}
+        air.herd @herd_reader tile (%tx, %ty) in (%sx=%c1_1, %sy=%c1_1) args(%shared_buf=%alloc_shared) : memref<16xi32, 2> attributes {x_loc=0, y_loc=3} {
+          %c0 = arith.constant 0 : index
+          %zero = arith.constant 0 : i32
+          %own = memref.alloc() : memref<16xi32, 2>
+          %flag = memref.load %own[%c0] : memref<16xi32, 2>
+          %s2 = arith.cmpi eq, %flag, %zero : i32
+          %src = arith.select %s2, %shared_buf, %own : memref<16xi32, 2>
+          %v = memref.load %src[%c0] : memref<16xi32, 2>
+          memref.store %v, %own[%c0] : memref<16xi32, 2>
+          memref.dealloc %own : memref<16xi32, 2>
+        }
+        memref.dealloc %alloc_shared : memref<16xi32, 2>
+      }
+    }
+    return
+  }
+}

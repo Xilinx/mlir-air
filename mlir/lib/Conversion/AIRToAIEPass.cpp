@@ -2375,24 +2375,19 @@ checkUntokenedSharedL1(AIE::BufferOp sharedBuffer,
   air::collectBufferAliases(sharedBuffer->getResult(0), aliases);
   SmallVector<AIE::CoreOp> participants;
   for (auto coreOp : coreOps) {
+    // Any op the core runs that takes the buffer or a view of it: an access,
+    // a channel transfer its tile's DMA runs, or an op that hands the buffer
+    // on (an arith.select, an scf.yield, a loop's iter_args) to accesses the
+    // aliases do not follow. Ops in a per-core branch not taken on this core
+    // do not count.
     bool touches = coreOp
                        .walk([&](Operation *op) {
-                         if (isa<air::ChannelPutOp, air::ChannelGetOp>(op)) {
-                           if (accessReachableInCore(op) &&
-                               llvm::any_of(op->getOperands(), [&](Value v) {
-                                 return aliases.contains(v);
-                               }))
-                             return WalkResult::interrupt();
-                           return WalkResult::advance();
-                         }
-                         // Accesses in a per-core branch not taken on this
-                         // core do not count.
-                         if (!accessReachableInCore(op))
-                           return WalkResult::advance();
-                         bool reads = false, writes = false;
-                         air::getOpAccess(op, aliases, reads, writes);
-                         return reads || writes ? WalkResult::interrupt()
-                                                : WalkResult::advance();
+                         if (accessReachableInCore(op) &&
+                             llvm::any_of(op->getOperands(), [&](Value v) {
+                               return aliases.contains(v);
+                             }))
+                           return WalkResult::interrupt();
+                         return WalkResult::advance();
                        })
                        .wasInterrupted();
     if (touches)
