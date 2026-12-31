@@ -138,18 +138,29 @@ def cwd(d):
         os.chdir(old)
 
 
+# objects a generator writes, and the files that generate them
+GENERATED = {"q41_b8": ["q41_gen.py"]}
+
+
 def kernel_sources(module):
     """The kernel sources a module links: kernels/<x>.cc for each x.o it
-    names, and the files they include from kernels/; every kernel when an
-    object has no source of that name. So one program's stamp does not
-    change with another's kernels."""
+    names and the files they include from kernels/, or a generated object's
+    generator and the generator modules it uses; every kernel when an object
+    has neither. So one program's stamp does not change with another's
+    kernels."""
     import re
+
+    from air.generators.fa import sm_gen
 
     kernels = HERE / "kernels"
     objects = set(re.findall(r'link_with = "([\w.]+)\.o"', str(module)))
-    todo = [kernels / f"{o}.cc" for o in objects]
+    made = [HERE / n for o in sorted(objects) for n in GENERATED.get(o, [])]
+    if made:
+        fa = Path(sm_gen.__file__).parent
+        made += [fa / n for n in ("itin.py", "shuffle.py", "sm_gen.py")]
+    todo = [kernels / f"{o}.cc" for o in objects if o not in GENERATED]
     if not objects or not all(f.is_file() for f in todo):
-        return sorted(kernels.glob("*"))
+        return sorted(kernels.glob("*")) + made
     seen = set()
     while todo:
         f = todo.pop()
@@ -157,7 +168,7 @@ def kernel_sources(module):
             continue
         seen.add(f)
         todo += [kernels / n for n in re.findall(r'#include "([^"]+)"', f.read_text())]
-    return sorted(seen)
+    return sorted(seen) + made
 
 
 def _stamp(module, key):
