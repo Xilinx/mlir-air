@@ -76,5 +76,15 @@ class Q41GenTests(unittest.TestCase):
                         self.assertIn(m.group(1), ("p0", "p1"))
 
 
+class FunctionTests(unittest.TestCase):
+    def test_early_return_avoids_long_instructions(self):
+        # a long movxm takes the alu slot as well as the move slot, so ret goes in another bundle
+        bundles = Q.schedule([Q.movxm("r0", 0x12345678)])
+        text = Q.function("t", bundles, args={"t": (0, [], 0)}, rnd=False)
+        ret = [line for line in text.splitlines() if "ret lr" in line]
+        self.assertEqual(len(ret), 1)
+        self.assertNotIn("movxm", ret[0])
+
+
 if __name__ == "__main__":
     unittest.main()

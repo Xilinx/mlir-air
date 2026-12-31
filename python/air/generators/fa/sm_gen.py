@@ -44,6 +44,8 @@ from .itin import itin
 
 def atoms(reg):
     """smallest independently written pieces of a register name"""
+    if ":" in reg:  # a 64-bit scalar pair, high:low
+        return reg.split(":")[::-1]
     if reg.startswith("dm"):
         i = reg[2:]
         return ["bmll" + i, "bmlh" + i, "bmhl" + i, "bmhh" + i]
@@ -1157,10 +1159,17 @@ class Sim:
                     for a in atoms(reg)
                 ]
             )
+        if ":" in reg:
+            hi, lo = reg.split(":")
+            return (self.R.get(hi, 0) << 32) | self.R.get(lo, 0)
         return self.R.get(reg, 0)
 
     def put(self, reg, val):
         if isinstance(val, (int, np.integer)):
+            if ":" in reg:
+                hi, lo = reg.split(":")
+                self.R[lo], self.R[hi] = int(val) & 0xFFFFFFFF, int(val) >> 32
+                return
             self.R[reg] = int(val)
             return
         off = 0

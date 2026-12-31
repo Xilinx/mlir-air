@@ -139,7 +139,16 @@ def cwd(d):
 
 
 # objects a generator writes, and the files that generate them
-GENERATED = {"q41_b8": ["q41_gen.py"]}
+GENERATED = {
+    "q41_b8": ["q41_gen.py"],
+    "mx_b8": ["mx_gen.py", "q41_gen.py"],
+    "plan_b8": ["plan_gen.py", "q41_gen.py"],
+    "attn_b8": ["attn_gen.py", "plan_gen.py", "mx_gen.py", "q41_gen.py"],
+    "attn16": ["attn_gen.py", "plan_gen.py", "mx_gen.py", "q41_gen.py"],
+    "attn16pre": ["attn_gen.py", "plan_gen.py", "mx_gen.py", "q41_gen.py"],
+    "draft_attn": ["attn_gen.py", "plan_gen.py", "mx_gen.py", "q41_gen.py"],
+    "layers24_attn": ["attn_gen.py", "plan_gen.py", "mx_gen.py", "q41_gen.py"],
+}
 
 
 def kernel_sources(module):

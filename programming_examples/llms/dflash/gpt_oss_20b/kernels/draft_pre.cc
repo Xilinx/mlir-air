@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // The pre core of an attention pair in drafter_npu.py (the GPT-OSS drafters):
-// attn16pre.cc with Qwen3's per-head q_norm / k_norm between the bias and
+// attn16pre's core with Qwen3's per-head q_norm / k_norm between the bias and
 // RoPE. It takes the pair's QKV rows from the projection array and the blob,
 // and gives each of the pair's two attention cores (KV heads 2p, 2p + 1) its
 // q tiles and its 8 new K/V rows.

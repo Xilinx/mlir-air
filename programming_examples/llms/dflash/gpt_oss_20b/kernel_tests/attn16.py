@@ -20,10 +20,10 @@
 #                 chunks broadcast from its row-2 core), down the column
 #                 once; and the KV stream of the pair above it
 #   pair p        (column 0, 1, 6, 7 for p = 0..3) KV heads 2p, 2p + 1:
-#     (c, 4)      pre core (attn16pre.cc): the pair's QKV rows (40 pieces of
+#     (c, 4)      pre core (attn16pre.o): the pair's QKV rows (40 pieces of
 #                 [8 tokens][32] float32), the blob; per head att_q's q tiles
 #                 and the 8 new K (+ bk, RoPE at P + t) and V (+ bv) rows
-#     (c, 2|3)    attention cores (attn16.cc over attn_b8), head 2p | 2p + 1:
+#     (c, 2|3)    attention cores (attn16.o over attn_b8), head 2p | 2p + 1:
 #                 att_blk over blocks b0 .. bt + 1 of its stream; the blocks
 #                 bt = P // 16 and bt + 1 get the 8 new rows merged in on the
 #                 core (so the attention never waits on its own cache write)
@@ -44,8 +44,6 @@
 # column block outermost.
 import argparse
 import json
-import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -83,31 +81,13 @@ KN = 1024 + 32  # new K, V rows, then the sinks
 
 
 def compile_kernels():
+    """q41_b8.o, attn16.o and attn16pre.o in the current directory, from their generators"""
     from q41_b8 import compile_kernel
+    import attn_gen
 
     compile_kernel()
-    peano = os.environ["PEANO_INSTALL_DIR"]
-    inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    for name in ("attn16", "attn16pre"):
-        subprocess.run(
-            [
-                f"{peano}/bin/clang++",
-                "-O2",
-                "-std=c++20",
-                "--target=aie2p-none-unknown-elf",
-                "-DNDEBUG",
-                "-D__AIE_API_AIE_ADF_HPP__",
-                "-Wno-deprecated-declarations",
-                "-Wno-unused-function",
-                f"-I{inc}",
-                f"-I{HERE.parent / 'kernels'}",
-                "-c",
-                str(HERE.parent / "kernels" / f"{name}.cc"),
-                "-o",
-                f"{name}.o",
-            ],
-            check=True,
-        )
+    attn_gen.kernel_object(".", "attn16", attn_gen.A16_FUNCS)
+    attn_gen.kernel_object(".", "attn16pre", attn_gen.PRE_FUNCS)
 
 
 class Array:
