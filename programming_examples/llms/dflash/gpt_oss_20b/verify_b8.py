@@ -147,6 +147,7 @@ GENERATED = {
     "attn16": ["attn_gen.py", "plan_gen.py", "mx_gen.py", "q41_gen.py"],
     "attn16pre": ["attn_gen.py", "plan_gen.py", "mx_gen.py", "q41_gen.py"],
     "draft_attn": ["attn_gen.py", "plan_gen.py", "mx_gen.py", "q41_gen.py"],
+    "layers24_attn": ["attn_gen.py", "plan_gen.py", "mx_gen.py", "q41_gen.py"],
 }
 
 

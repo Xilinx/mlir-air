@@ -2721,6 +2721,56 @@ def sim_dra_small(seed=0):
     return bad
 
 
+# ---------------------------------------------------------------- layers24_attn: the 24-wave program's attention cores
+
+
+def a24_setup_items():
+    """a24_setup(st, pos, b0s, ns, nf, lay): even layers slide (window 128 from block b0s, ns blocks), odd ones
+    are full (from block 0, nf blocks)"""
+    return schedule(
+        [
+            P.st_i("r0", "p0", S_P),
+            k("r5", 1),
+            P.a2("and", "r27", "r4", "r5"),  # full
+            k("r6", 0),
+            k("r7", 128),
+            P.sel("r7", "r6", "r7"),
+            P.sel("r1", "r6", "r1"),
+            P.sel("r2", "r3", "r2"),
+            P.st_i("r7", "p0", S_WIN),
+            P.st_i("r1", "p0", S_BLK),
+            P.st_i("r2", "p0", 16),
+        ]
+    )
+
+
+def a24_pad_items():
+    """a24_pad(ob): ob[0] = 0"""
+    return schedule([k("r1", 0), P.st_i("r1", "p0", 0)])
+
+
+def sim_a24_small():
+    bad = []
+    for lay in (0, 1, 6, 23):
+        mem = np.full(1 << 12, 0xAB, np.uint8)
+        run_items(
+            AttnSim(mem, dict(p0=0x100, r0=300, r1=11, r2=9, r3=20, r4=lay)),
+            a24_setup_items(),
+        )
+        sl = lay % 2 == 0
+        want = [300, 128 if sl else 0, 11 if sl else 0]
+        got = list(mem[0x100:0x10C].view(np.int32)) + [
+            int(mem[0x110:0x114].view(np.int32)[0])
+        ]
+        if got != want + [9 if sl else 20]:
+            bad.append(("a24_setup", lay))
+    mem = np.full(1 << 12, 0xAB, np.uint8)
+    run_items(AttnSim(mem, dict(p0=0x100)), a24_pad_items())
+    if int(mem[0x100:0x104].view(np.int32)[0]) != 0 or mem[0x104] != 0xAB:
+        bad.append("a24_pad")
+    return bad
+
+
 # ---------------------------------------------------------------- functions
 
 ARGS = {
@@ -2767,6 +2817,10 @@ ARGS = {
     "dra_fin": (4, ["mov crupsmode, #0", "mov crsrsmode, #0"], FIN_FRAME),
     "dra_perm": (2, [], 0),
     "dra_touch": (1, [], 0),
+    "a24_setup": (6, [], 0),
+    "a24_perm": (2, [], 0),
+    "a24_touch": (1, [], 0),
+    "a24_pad": (1, [], 0),
     "pre_init": (1, [], 0),
     "pre_blob": (4, [], 0),
     "pre_feed": (4, [], 0),
@@ -2787,6 +2841,7 @@ A16_FUNCS = (
     "att16_fin",
 )
 PRE_FUNCS = ("pre_init", "pre_blob", "pre_feed", "pre_head")
+LA_FUNCS = A16_FUNCS + ("a24_setup", "a24_perm", "a24_touch", "a24_pad")
 DRA_FUNCS = (
     "dra_setup",
     "dra_mark",
@@ -2806,6 +2861,10 @@ SCALAR_ONLY = (
     "dra_mark",
     "dra_perm",
     "dra_touch",
+    "a24_setup",
+    "a24_perm",
+    "a24_touch",
+    "a24_pad",
 )
 
 
@@ -2830,6 +2889,10 @@ def items_of(f):
         "dra_fin": lambda: fin_items(sinks + [P.padd_m("p2", "m0")]),
         "dra_perm": dra_perm_items,
         "dra_touch": dra_touch_items,
+        "a24_setup": a24_setup_items,
+        "a24_perm": dra_perm_items,
+        "a24_touch": dra_touch_items,
+        "a24_pad": a24_pad_items,
         "pre_init": pre_init_items,
         "pre_blob": pre_blob_items,
         "pre_feed": pre_feed_items,
@@ -2900,6 +2963,7 @@ def main():
             ("pre_feed", lambda: [x for x in sim_pre_feed() if len(x)]),
             ("pre_head", lambda: [x for x in sim_pre_head()[:2] if len(x)]),
             ("draft_attn small", sim_dra_small),
+            ("layers24_attn small", sim_a24_small),
             (
                 "dra_blk",
                 lambda: [

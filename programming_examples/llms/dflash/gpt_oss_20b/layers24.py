@@ -76,14 +76,10 @@ def compile_kernels():
     import attn_gen
 
     attn_gen.kernel_object(".", "attn16pre", attn_gen.PRE_FUNCS)
+    attn_gen.kernel_object(".", "layers24_attn", attn_gen.LA_FUNCS)
     peano = os.environ["PEANO_INSTALL_DIR"]
     inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    for name in (
-        "layers24_array",
-        "layers24_res",
-        "layers24_plan",
-        "layers24_attn",
-    ):
+    for name in ("layers24_array", "layers24_res", "layers24_plan"):
         subprocess.run(
             [
                 f"{peano}/bin/clang++",
