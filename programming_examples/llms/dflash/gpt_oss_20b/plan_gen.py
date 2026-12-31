@@ -1213,13 +1213,13 @@ def plan_model(lg, ebase, nlive):
         l0 = vals[top[0]]
         es = []
         for t in top:
-            d = np.float32(l0 - vals[t]).view(np.uint32)
+            d = Q.hw_add(l0, -vals[t]).view(np.uint32)
             y = model_fmul(np.array([d]), np.array([LOG2E], np.uint32))[0]
             z = 0 if y == 0 else int(y) + (16 << 23)
             if z > 0x49F00000:
                 q = 30 << 16
             else:
-                yh = (np.array([z], np.uint32).view(np.float32) + np.float32(0.5)).view(
+                yh = Q.hw_add(np.array([z], np.uint32).view(np.float32), 0.5).view(
                     np.uint32
                 )
                 q = int(model_f2i(yh)[0])
@@ -1814,9 +1814,10 @@ def plan_bundles(nlive):
     return out
 
 
-def sim_plan(seed=0, nlive=8, ebase=64):
+def sim_plan(seed=0, nlive=8, ebase=64, lg=None):
     rng = np.random.default_rng(seed)
-    lg = (rng.standard_normal(256) * 2).astype(np.float32)
+    if lg is None:
+        lg = (rng.standard_normal(256) * 2).astype(np.float32)
     mem = np.zeros(65536, np.uint8)
     L, PL, SP = 0x1000, 0x2000, 0x8000
     mem[L : L + 1024] = lg.view(np.uint8)
@@ -1975,7 +1976,7 @@ class PlanSim(Q.Q41Sim):
             return [(op.sem[1], o32(np.full(16, int(v["src"]) & 0xFFFFFFFF)), d("dst"))]
         if k == "fadd":
             a, b = f32(v["acc1"]), f32(v["acc2"])
-            r = (a - b if op.sem[1] == "sub" else a + b).astype(np.float32)
+            r = Q.hw_add(a, -b if op.sem[1] == "sub" else b)
             return [(op.sem[2], r.view(np.uint8), d("dst"))]
         if k == "ldw32m":
             p = int(v["ptr"])

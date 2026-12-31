@@ -35,24 +35,12 @@ from air.generators.fa.sm_gen import (
 
 import plan_gen as P
 import q41_gen as Q
+from q41_gen import _e2, hw_add
 
 KEY = "at"
 
 TOK, QH, DH, DT = 8, 8, 64, 8
 f32 = np.float32
-
-
-def _e2(x):
-    x = np.asarray(x, np.float64)
-    return np.where(x == 0, -(10**6), np.frexp(x)[1])
-
-
-def hw_add(x, y):
-    """the accumulators' fp32 add (vadd.f; vsub.f with -y): both rounded to the grid 24 bits below the larger"""
-    x, y = np.asarray(x, np.float64), np.asarray(y, np.float64)
-    E = np.maximum(_e2(x), _e2(y))
-    g = np.ldexp(1.0, np.where(E < -2000, 0, E) - 24)
-    return (np.rint(x / g) * g + np.rint(y / g) * g).astype(f32)
 
 
 def hw_mac(acc, a, b, sign=1.0):
@@ -423,10 +411,6 @@ class AttnSim(P.PlanSim, X.MxSim):
                 (bfv(v["s1"][:64]) * bfv(v["s2"][:64])).astype(f32).view(np.uint8)
             )
             return [(op.sem[1], acc, d("dst"))]
-        if k == "fadd":
-            a, b = f(v["acc1"]), f(v["acc2"])
-            r = hw_add(a, -b if op.sem[1] == "sub" else b)
-            return [(op.sem[2], r.view(np.uint8), d("dst"))]
         if k in ("macbfp", "mulbfp"):
             A, B = np.asarray(v["s1"], np.uint8), np.asarray(v["s2"], np.uint8)
             av = bfp16_decode(A[64:72], A[:64].view(np.int8)).reshape(8, 8)

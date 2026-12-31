@@ -496,6 +496,19 @@ def trip_ops():
     return ops
 
 
+def _e2(x):
+    x = np.asarray(x, np.float64)
+    return np.where(x == 0, -(10**6), np.frexp(x)[1])
+
+
+def hw_add(x, y):
+    """the accumulators' fp32 add (vadd.f; vsub.f with -y): both rounded to the grid 24 bits below the larger"""
+    x, y = np.asarray(x, np.float64), np.asarray(y, np.float64)
+    E = np.maximum(_e2(x), _e2(y))
+    g = np.ldexp(1.0, np.where(E < -2000, 0, E) - 24)
+    return (np.rint(x / g) * g + np.rint(y / g) * g).astype(np.float32)
+
+
 class Q41Sim(Sim):
     EARLY = ("push", "flush", "fill", "pop")
 
@@ -877,7 +890,7 @@ def function(name, pro, body=None, trips=0, epi=(), args=None, key=KEY, rnd=True
                 ret_at = max(ret_at, n - 5, n + max(lands, default=1) - 6)
         while ret_at < len(items) and not (
             isinstance(items[ret_at], list)
-            and all(o.it["slot"] != "alu" for o in items[ret_at])
+            and all("alu" not in o.slots() for o in items[ret_at])
         ):
             ret_at += 1
         items = list(items) + [[]] * max(0, ret_at + 6 - len(items))

@@ -13,6 +13,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import plan_gen as P  # noqa: E402
+import q41_gen as Q  # noqa: E402
 from air.generators.fa.sm_gen import schedule  # noqa: E402
 
 f32 = lambda u: np.asarray(u, np.uint32).view(np.float32)  # noqa: E731
@@ -172,6 +173,33 @@ class Functions(unittest.TestCase):
             for n, line in enumerate(text):
                 if line.endswith(":") and not line.startswith(".p2align"):
                     self.assertEqual(text[n - 1], ".p2align 4", line)
+
+
+class DeviceAdd(unittest.TestCase):
+    """vadd.f / vsub.f round both addends to the larger one's grid before adding: at a tie this differs from
+    IEEE (0x3f40017d + 0xb3000000 keeps 0x3f40017d), and the simulator and the model must add as the device
+    """
+
+    A, B = 0x3F40017D, 0xB3000000
+
+    def test_rule(self):
+        a, b = (np.array([v], np.uint32).view(np.float32) for v in (self.A, self.B))
+        self.assertEqual(int(Q.hw_add(a, b).view(np.uint32)[0]), self.A)
+        self.assertEqual(int((a + b).view(np.uint32)[0]), self.A - 1)
+
+    def test_plan_on_a_tie(self):
+        # the first logit minus the second is that tie; with IEEE adds the plan would differ
+        lg = np.full(256, -8.0, np.float32)
+        lg[:2] = np.array([self.A, self.B], np.uint32).view(np.float32)
+        bad, _ = P.sim_plan(0, 8, 64, lg=lg)
+        self.assertEqual(list(bad), [])
+        keep = Q.hw_add
+        Q.hw_add = lambda x, y: (np.float32(x) + np.float32(y)).astype(np.float32)
+        try:
+            ieee = np.asarray(P.plan_model(lg, 64, 8))
+        finally:
+            Q.hw_add = keep
+        self.assertTrue((ieee != np.asarray(P.plan_model(lg, 64, 8))).any())
 
 
 if __name__ == "__main__":
