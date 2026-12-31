@@ -150,6 +150,7 @@ class RtDense(RP.RtPrefill):
         over, or with past (a continuation) keep their rows before the row it
         runs from (resume_row) and take its rows."""
         ids = [int(t) for t in np.asarray(ids).reshape(-1)]
+        self.check(len(ids), past)
         keep = self.resume_row(ids, past)
         if not keep:
             self.kv = [([], []) for _ in self.layers]
@@ -297,7 +298,7 @@ class RtLayerPrefill(WrappedPrefill):
                 raise ValueError(f"a context of {n} tokens exceeds max_len")
         elif not self.min_len <= n <= min(self.rt.max_len, self.pf.max_len):
             self.rt.suspend()
-            self.rt.valid = 0  # the context moves on without rt's buffers
+            self.forget()
             return self.fall_back(ids, logits_from)
         self.rt.resume()
         try:
@@ -309,6 +310,11 @@ class RtLayerPrefill(WrappedPrefill):
         self.current_context_length = n
         self.last_path = PATH
         return self.logits(x, n - past, logits_from)
+
+    def forget(self):
+        """The context moves on without rt's kept keys and values (another
+        prefill ran the prompt)."""
+        self.rt.valid = 0
 
     def suspend(self):
         """Close both prefills' hw contexts (as before a decode); prefill

@@ -117,7 +117,11 @@ def halves(r0, r1, gm):
     pass r0 is in (a continuation's first block may start mid-pass), its end
     padded to a STEP."""
     a0 = r0 // 256 * 256
-    ends = [a0 + gm, padded(r1)] if r1 - a0 > gm else [padded(r1)]
+    # (no half longer than gm: a continuation's a0 need not be on a STEP)
+    if r1 - a0 > gm:
+        ends = [a0 + gm, min(padded(r1), a0 + 2 * gm)]
+    else:
+        ends = [min(padded(r1), a0 + gm)]
     return list(zip([a0] + ends[:-1], ends))
 
 

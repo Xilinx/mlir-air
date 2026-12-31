@@ -103,6 +103,7 @@ class MusePrefill(RP.RtPrefill):
         over, or with past (a continuation) keep their rows before the row it
         runs from (resume_row) and take its rows."""
         ids = [int(t) for t in np.asarray(ids).reshape(-1)]
+        self.check(len(ids), past)
         keep = self.resume_row(ids, past)
         self.kv = {
             j: ([np.concatenate(k)[:keep]], [np.concatenate(v)[:keep]])

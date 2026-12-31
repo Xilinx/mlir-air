@@ -256,6 +256,20 @@ class RtPrefill:
         before."""
         ids = [int(t) for t in np.asarray(ids).reshape(-1)]
         n = len(ids)
+        self.check(n, past)
+        start = self.resume_row(ids, past)
+        self.valid = start  # until this prefill's rows are in
+        x = np.ascontiguousarray(self.embed(ids[start:]), np.float32)
+        self.x0 = start  # the position of x's first row
+        for r0, r1 in FA.blocks(self.desc, n, start):
+            self._run(x, r0, r1)
+        self.n = n
+        self.ids, self.valid = ids, n
+        return x[past - start :]
+
+    def check(self, n, past):
+        """Raises if prefill cannot take an n-token prompt that continues past
+        rows (before a subclass changes its kept rows)."""
         if n > self.max_len:
             raise ValueError(f"prompt of {n} tokens exceeds max_len {self.max_len}")
         if not 0 <= past < n:
@@ -265,16 +279,6 @@ class RtPrefill:
                 f"a continuation to {n} tokens: past the keys the attention's "
                 "run-time builds hold"
             )
-        start = self.resume_row(ids, past)
-        self.valid = start  # until this prefill's rows are in
-        x = np.ascontiguousarray(self.embed(ids[start:]), np.float32)
-        self.x0 = start  # the position of x's first row
-        chunks = [(r0, min(CHUNK, n - r0)) for r0 in range(start, n, CHUNK)]
-        for r0, r1 in FA.blocks(self.desc, n, start):
-            self._run(x, r0, r1, chunks)
-        self.n = n
-        self.ids, self.valid = ids, n
-        return x[past - start :]
 
     def resume_row(self, ids, past):
         """The row a prefill of ids continuing past rows runs from: the first
@@ -285,7 +289,7 @@ class RtPrefill:
             held += 1
         return held // 64 * 64
 
-    def _run(self, x, b0, b1, chunks):
+    def _run(self, x, b0, b1):
         """Every layer for block [b0, b1) of the prompt, x in place. Its rows go
         in one or two halves (rt_attn.half_rows), each through six stages a layer: 0 the input norm and the q | k | v GEMM,
         1 attention_pre and the attention, 2 attention_post and the o GEMM, 3
@@ -308,11 +312,15 @@ class RtPrefill:
         self.A, self.C, self.U, self.acc = self._gemm_bufs(gm)
         self.packed = {}
         self.rows = [(max(b0, s), min(b1, e) - max(b0, s)) for s, e in hv]
-        self.hchunks = [
-            [c for c, (r0, _) in enumerate(chunks) if h0 <= r0 < h0 + gm]
-            for h0, _ in self.rows
-        ]
-        self.chunks, self.pend = chunks, {}
+        # each half's rows in chunks of CHUNK rows from its first
+        self.chunks, self.hchunks = [], []
+        for h0, t in self.rows:
+            c0 = len(self.chunks)
+            self.chunks += [
+                (r, min(CHUNK, h0 + t - r)) for r in range(h0, h0 + t, CHUNK)
+            ]
+            self.hchunks.append(list(range(c0, len(self.chunks))))
+        self.pend = {}
         stages = (
             self._s_qkv,
             self._s_attn,
