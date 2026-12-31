@@ -14,7 +14,7 @@ read once and split with vector.shuffle.
 
 from air import api as air
 from air.api import ops
-from air.api.types import bf16, f32
+from air.api.types import bf16, f32, i8, i32
 
 
 def build(
@@ -262,8 +262,8 @@ def transposed_b_blocks():
     )
 
 
-def build_beta(body):
-    out = air.tensor([128], f32)
+def build_beta(body, in_t=bf16, acc_t=f32):
+    out = air.tensor([128], acc_t)
 
     with air.launch(name="dot", target="npu2") as launch:
 
@@ -274,10 +274,10 @@ def build_beta(body):
                 @h.body
                 def _(tx):
                     p = h.private()
-                    a = air.alloc([128], bf16, scope=p, vector=32)
-                    b = air.alloc([256], bf16, scope=p, vector=32)
-                    acc = air.alloc([128], f32, scope=p, vector=32)
-                    beta = air.alloc([64], f32, scope=p, vector=32)
+                    a = air.alloc([128], in_t, scope=p, vector=32)
+                    b = air.alloc([256], in_t, scope=p, vector=32)
+                    acc = air.alloc([128], acc_t, scope=p, vector=32)
+                    beta = air.alloc([64], acc_t, scope=p, vector=32)
                     body(a, b, acc, beta)
                     air.ops.store(acc, out)
 
@@ -304,6 +304,28 @@ def acc_scaled_by_beta():
                 beta=beta.reshape(1, 1, 8, 8).broadcast_to(2, 1, 8, 8),
                 inline=True,
             )
+        )
+    )
+
+
+# CHECK-LABEL: TEST: int_acc_scaled_by_beta
+# An integer accumulator is scaled with arith.muli.
+# CHECK: arith.muli {{.*}} : vector<32xi32>
+# CHECK-NOT: arith.mulf
+# CHECK-COUNT-4: vector.contract
+@run
+def int_acc_scaled_by_beta():
+    print(
+        build_beta(
+            lambda a, b, acc, beta: ops.dot(
+                a.reshape(2, 1, 8, 8),
+                b.reshape(2, 2, 8, 8).transpose(1, 0, 2, 3),
+                acc=acc.reshape(2, 1, 8, 8),
+                beta=beta.reshape(1, 1, 8, 8).broadcast_to(2, 1, 8, 8),
+                inline=True,
+            ),
+            in_t=i8,
+            acc_t=i32,
         )
     )
 

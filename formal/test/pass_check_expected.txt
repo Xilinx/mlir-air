@@ -531,6 +531,7 @@
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_memtile_dma_bds_put_chains.mlir#8 @dynamic_offset: inherited
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_memtile_dma_bds_put_chains.mlir#9 @interleaved_chains: inherited
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_memtile_dma_bds_run_time_loop.mlir#0 @run_time_trips: fragment
+-air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_memtile_dma_bds_share_pointers.mlir#0 @f: ok
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_memtile_dma_bds_slots.mlir#0 @slots: fragment
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_memtile_dma_bds_slots.mlir#1 @whole_drain: fragment
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_fill_once_resend.mlir#0 @unroll_fill_once_resend: fragment

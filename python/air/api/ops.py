@@ -2150,6 +2150,7 @@ def _dot_inline(a, b, acc, beta=None):
         ArrayAttr,
         Attribute,
         FloatAttr,
+        FloatType,
         IndexType,
         InsertionPoint,
         IntegerAttr,
@@ -2347,8 +2348,9 @@ def _dot_inline(a, b, acc, beta=None):
         ]
         if bat is not None:
             # scaled at the width read: a part, not the joined block
+            mul = arith.mulf if isinstance(etype["acc"], FloatType) else arith.muli
             parts = [
-                arith.mulf(p, read("beta", at_plus(bat, j), chunk, None))
+                mul(p, read("beta", at_plus(bat, j), chunk, None))
                 for p, j in zip(parts, range(0, m * n, chunk))
             ]
         while len(parts) > 1:
