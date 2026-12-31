@@ -5022,17 +5022,22 @@ leading dims during LLVM lowering into one narrow op per innermost row.
    reshaped with <code>vector.shape_cast</code>; transfers, contractions and loops
    keep their n-D types.</li>
 <li>Rank-1 rewrites:</li>
-<li><code>(x &gt;&gt; [0, 4, 8, ...]) &amp; 15</code> on 16- or 32-bit words, where lane l
-     of <code>x</code> is word <code>l / k</code> of one vector (<code>k</code> fields per word), is
-     unpacked as <code>vector.bitcast</code> to i4 and <code>arith.extui</code>, or with
-     <code>aievec.unpack</code> on AIE2P when it is exactly 64 or 128 fields;</li>
+<li><code>(x &gt;&gt; [0, 4, 8, ...]) &amp; 15</code> on 16- or 32-bit lanes, where lane l
+     of <code>x</code> is word <code>l / k</code> of one vector (<code>k</code> fields per word), the
+     words its lanes or narrower ones extended to them (bytes, two
+     fields each), is unpacked as <code>vector.bitcast</code> to i4 and
+     <code>arith.extui</code>, or with <code>aievec.unpack</code> on AIE2P when it is exactly
+     64 or 128 fields; another mask of at most 4 bits of the same shift
+     takes those bits of the fields;</li>
 <li>an f32 <code>addf(mulf(a, b), c)</code> with <code>a</code> and <code>b</code> widened from bf16
      becomes <code>vector.fma</code>, when both ops carry the <code>contract</code> fast-math
      flag or <code>contract</code> is set here: contraction drops the product's
      rounding;</li>
 <li>elementwise float ops wider than the native width are halved until
      they fit: 32 lanes for bf16, <code>f32_lanes</code> for ops on f32;</li>
-<li>an f32 add, sub or mul on fewer than 16 lanes whose result is only
+<li>an f32 add, sub or mul on fewer than 16 lanes, or an elementwise
+     op on integers (comparisons, choices and conversions from or to
+     them included) on fewer than 512 bits, whose result is only
      replicated (a value per row, broadcast across the row) is done on
      replicated operands instead;</li>
 <li>a strided rank-1 read that is in bounds is read element by element.</li>
