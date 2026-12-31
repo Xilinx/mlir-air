@@ -1169,7 +1169,15 @@
 -transform-interpreter: AIRTransform/LinearizeVectors/narrow_ops_aie2p.mlir#0 @mul_of_bf16: ok
 -transform-interpreter: AIRTransform/LinearizeVectors/narrow_ops_aie2p.mlir#0 @narrow_float: ok
 -transform-interpreter: AIRTransform/LinearizeVectors/narrow_ops_aie2p.mlir#0 @narrow_int: ok
+-transform-interpreter: AIRTransform/LinearizeVectors/narrow_ops_aie2p.mlir#0 @nibbles_of_bytes: ok
+-transform-interpreter: AIRTransform/LinearizeVectors/narrow_ops_aie2p.mlir#0 @nibbles_of_bytes_64: ok
+-transform-interpreter: AIRTransform/LinearizeVectors/narrow_ops_aie2p.mlir#0 @nibbles_of_bytes_masked_narrower: ok
+-transform-interpreter: AIRTransform/LinearizeVectors/narrow_ops_aie2p.mlir#0 @nibbles_of_bytes_wider_mask: ok
+-transform-interpreter: AIRTransform/LinearizeVectors/narrow_ops_aie2p.mlir#0 @nibbles_of_i12_words: ok
+-transform-interpreter: AIRTransform/LinearizeVectors/narrow_ops_aie2p.mlir#0 @nibbles_of_widened_words: ok
 -transform-interpreter: AIRTransform/LinearizeVectors/narrow_ops_aie2p.mlir#0 @not_widened: ok
+-transform-interpreter: AIRTransform/LinearizeVectors/narrow_ops_aie2p.mlir#0 @per_row_bytes: ok
+-transform-interpreter: AIRTransform/LinearizeVectors/narrow_ops_aie2p.mlir#0 @wide_operands_not_replicated: ok
 -transform-interpreter: AIRTransform/LinearizeVectors/preconditions.mlir: air-opt failed
 -transform-interpreter: AIRTransform/MergeAdjacentReads/preconditions.mlir: air-opt failed
 -transform-interpreter: AIRTransform/MergeSiblingCopies/preconditions.mlir#0: unchanged
