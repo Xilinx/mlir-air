@@ -580,6 +580,142 @@ static StringAttr declareBlockArgLengthParameter(ModuleOp module, Value length,
   return name;
 }
 
+// A value the host computes from one sequence argument x:
+// scale * floor((x + pre) / div) + addend, with 0 <= pre < div.
+struct SeqArgRule {
+  BlockArgument arg;
+  int64_t scale = 1, addend = 0, pre = 0, div = 1;
+};
+
+// `v` as a SeqArgRule: affine in a sequence (or func) argument through casts,
+// adds, subtracts and multiplies by constants, and at most one affine.apply of
+// it whose map may take one floor division.
+static std::optional<SeqArgRule> seqArgRule(Value v) {
+  SeqArgRule r;
+  // f(x) = scale * x + addend is what has been applied so far.
+  int64_t scale = 1, addend = 0;
+  bool floored = false;
+  while (Operation *def = v.getDefiningOp()) {
+    if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::TruncIOp,
+            arith::ExtUIOp, arith::ExtSIOp>(def)) {
+      v = def->getOperand(0);
+      continue;
+    }
+    if (auto apply = dyn_cast<affine::AffineApplyOp>(def)) {
+      AffineMap map = apply.getAffineMap();
+      if (floored || map.getNumResults() != 1 || apply->getNumOperands() != 1)
+        return std::nullopt;
+      // g(s) = a * floor((s + p) / d) + b
+      struct G {
+        int64_t a = 1, b = 0, p = 0, d = 1;
+      };
+      std::function<std::optional<G>(AffineExpr)> parse =
+          [&](AffineExpr e) -> std::optional<G> {
+        if (isa<AffineDimExpr, AffineSymbolExpr>(e))
+          return G{};
+        auto bin = dyn_cast<AffineBinaryOpExpr>(e);
+        if (!bin)
+          return std::nullopt;
+        auto c = dyn_cast<AffineConstantExpr>(bin.getRHS());
+        AffineExpr other = bin.getLHS();
+        if (!c && e.getKind() == AffineExprKind::Add) {
+          c = dyn_cast<AffineConstantExpr>(bin.getLHS());
+          other = bin.getRHS();
+        }
+        if (!c)
+          return std::nullopt;
+        std::optional<G> g = parse(other);
+        if (!g)
+          return std::nullopt;
+        int64_t k = c.getValue();
+        switch (e.getKind()) {
+        case AffineExprKind::Add:
+          g->b += k;
+          return g;
+        case AffineExprKind::Mul:
+          g->a *= k;
+          g->b *= k;
+          return g;
+        case AffineExprKind::FloorDiv:
+          if (g->d != 1 || g->a != 1 || k <= 0)
+            return std::nullopt;
+          return G{1, 0, g->b, k};
+        default:
+          return std::nullopt;
+        }
+      };
+      std::optional<G> g = parse(map.getResult(0));
+      if (!g)
+        return std::nullopt;
+      // floor((s + p) / d) = floor((s + p mod d) / d) + p floordiv d
+      int64_t q = llvm::divideFloorSigned(g->p, g->d);
+      g->b += g->a * q;
+      g->p -= q * g->d;
+      addend += scale * g->b;
+      scale *= g->a;
+      r.pre = g->p;
+      r.div = g->d;
+      floored = g->d != 1;
+      v = apply->getOperand(0);
+      continue;
+    }
+    if (!isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(def) || floored)
+      return std::nullopt;
+    IntegerAttr c;
+    Value lhs = def->getOperand(0), rhs = def->getOperand(1);
+    bool constOnRight = matchPattern(rhs, m_Constant(&c));
+    if (!constOnRight && !matchPattern(lhs, m_Constant(&c)))
+      return std::nullopt;
+    int64_t k = c.getInt();
+    if (isa<arith::MulIOp>(def)) {
+      scale *= k;
+    } else if (isa<arith::AddIOp>(def)) {
+      addend += scale * k;
+    } else if (constOnRight) {
+      addend -= scale * k;
+    } else {
+      addend += scale * k;
+      scale = -scale;
+    }
+    v = constOnRight ? lhs : rhs;
+  }
+  auto arg = dyn_cast<BlockArgument>(v);
+  if (!arg || !isa<func::FuncOp, xilinx::AIE::RuntimeSequenceOp>(
+                  arg.getOwner()->getParentOp()))
+    return std::nullopt;
+  r.arg = arg;
+  r.scale = scale;
+  r.addend = addend;
+  return r;
+}
+
+// The scratchpad parameter `prefix_<arg>...` holding `scale * floor((arg +
+// pre) / div) + addend`; its air.source tells the host how to compute it.
+static StringAttr declareRuleParameter(ModuleOp module, OpBuilder &builder,
+                                       StringRef prefix, const SeqArgRule &r) {
+  std::string name = (prefix + "_" + Twine(r.arg.getArgNumber())).str();
+  if (r.scale != 1 || r.addend != 0)
+    name += "_x" + std::to_string(r.scale) + (r.addend < 0 ? "_m" : "_p") +
+            std::to_string(r.addend < 0 ? -r.addend : r.addend);
+  if (r.div != 1)
+    name += "_d" + std::to_string(r.div) + "_p" + std::to_string(r.pre);
+  auto attr = builder.getStringAttr(name);
+  if (!module.lookupSymbol(attr)) {
+    OpBuilder::InsertionGuard g(builder);
+    builder.setInsertionPointToStart(module.getBody());
+    auto p = xilinx::AIEX::ScratchpadParameterOp::create(
+        builder, module.getLoc(), attr, TypeAttr::get(builder.getI32Type()),
+        /*state_table_idx=*/nullptr, /*kind=*/nullptr, /*min_value=*/nullptr,
+        /*max_value=*/nullptr, /*joint_bounds=*/nullptr,
+        /*offset_multiple=*/nullptr);
+    if (r.div != 1)
+      p->setAttr("air.source",
+                 builder.getDenseI64ArrayAttr(
+                     {r.arg.getArgNumber(), r.scale, r.addend, r.pre, r.div}));
+  }
+  return attr;
+}
+
 // Each (argument, scale, addend, most) in `air.ctrl_bounds` asks the host to
 // keep `scale * argument + addend` within [1, most]: a runtime size that the
 // descriptor cannot hold the transfer to by itself.
@@ -7551,6 +7687,51 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           // elements per unit of the transfer's run-time outer size
           int64_t unit = full / bound.getInt();
           OpBuilder lb(task);
+          // A full ELF holds no computed BD word: the host writes the
+          // length's (and offset's) parameter to the scratchpad.
+          if (clOutputElf) {
+            std::optional<SeqArgRule> lr = seqArgRule(issue.getLength());
+            if (!lr || lr->scale <= 0 || lr->addend < 0)
+              return LogicalResult(issue->emitOpError(
+                  "has a host chain's length that a full ELF cannot hold: "
+                  "it must be scale * floor((x + c) / d) + addend in one "
+                  "sequence argument x"));
+            SeqArgRule raw = *lr;
+            raw.scale = 1;
+            raw.addend = 0;
+            StringAttr lp =
+                declareRuleParameter(module, lb, "__air_param_arglen", raw);
+            bd.getLenMutable().clear();
+            bd.setStaticLenAttr(lb.getI32IntegerAttr(unit * lr->addend));
+            bd.setLengthParameterAttr(FlatSymbolRefAttr::get(lp));
+            bd.setLengthUnitAttr(lb.getI32IntegerAttr(unit * lr->scale));
+            if (Value off = issue.getOffset()) {
+              std::optional<SeqArgRule> orule = seqArgRule(off);
+              // A memtile BD's address counts 4-byte words: an offset into
+              // narrower elements is a parameter in whole words.
+              int64_t ebytes = cast<BaseMemRefType>(bd.getBuffer().getType())
+                                   .getElementTypeBitWidth() /
+                               8;
+              int64_t k = ebytes && ebytes < 4 ? 4 / ebytes : 1;
+              if (orule && k > 1) {
+                if (orule->scale % k || orule->addend % k)
+                  orule.reset();
+                else {
+                  orule->scale /= k;
+                  orule->addend /= k;
+                  bd->setAttr("offset_unit", lb.getI32IntegerAttr(k));
+                }
+              }
+              if (!orule)
+                return LogicalResult(issue->emitOpError(
+                    "has a host chain's offset that a full ELF cannot hold"));
+              StringAttr offP = declareRuleParameter(
+                  module, lb, "__air_param_argoff", *orule);
+              bd.setOffsetParameterAttr(FlatSymbolRefAttr::get(offP));
+            }
+            bd->removeAttr("air.host_chain");
+            continue;
+          }
           FailureOr<Value> hl = hoist(issue.getLength(), lb, lenMap);
           if (failed(hl))
             return LogicalResult(
