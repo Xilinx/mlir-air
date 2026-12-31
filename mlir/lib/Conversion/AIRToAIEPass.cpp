@@ -1911,90 +1911,6 @@ LogicalResult outlineAIEMemtiles(OpBuilder &builder, AIE::DeviceOp aie_device,
 // dead per-core branches (not yet folded) when analyzing shared L1 buffers.
 static bool accessReachableInCore(Operation *op);
 
-// The subscripts of a load or store that indexes a buffer directly; none for
-// any other access, such as a call, which takes the buffer whole.
-static std::optional<ValueRange> directSubscripts(Operation *access) {
-  if (auto op = dyn_cast<memref::LoadOp>(access))
-    return op.getIndices();
-  if (auto op = dyn_cast<memref::StoreOp>(access))
-    return op.getIndices();
-  if (auto op = dyn_cast<vector::TransferReadOp>(access))
-    return op.getIndices();
-  if (auto op = dyn_cast<vector::TransferWriteOp>(access))
-    return op.getIndices();
-  if (auto op = dyn_cast<vector::LoadOp>(access))
-    return op.getIndices();
-  if (auto op = dyn_cast<vector::StoreOp>(access))
-    return op.getIndices();
-  if (auto op = dyn_cast<affine::AffineLoadOp>(access))
-    return op.getMapOperands();
-  if (auto op = dyn_cast<affine::AffineStoreOp>(access))
-    return op.getMapOperands();
-  return std::nullopt;
-}
-
-// Whether `iv` feeds any of `values`.
-static bool dependsOnIv(ValueRange values, Value iv) {
-  SmallVector<Value> worklist(values.begin(), values.end());
-  llvm::SmallPtrSet<Value, 16> seen;
-  while (!worklist.empty()) {
-    Value v = worklist.pop_back_val();
-    if (v == iv)
-      return true;
-    if (!seen.insert(v).second)
-      continue;
-    Operation *def = v.getDefiningOp();
-    if (def && !def->getNumRegions())
-      llvm::append_range(worklist, def->getOperands());
-  }
-  return false;
-}
-
-/// A core's ops in walk order, the locks of other shared buffers and
-/// constants (which may already be placed differently) aside.
-static SmallVector<Operation *> bodyOps(Operation *core) {
-  SmallVector<Operation *> ops;
-  core->walk([&](Operation *o) {
-    if (o != core && !isa<AIE::UseLockOp, arith::ConstantOp>(o))
-      ops.push_back(o);
-  });
-  return ops;
-}
-
-/// Whether two cores' ops (`bodyOps`) are the same code: the same ops, each
-/// in the same region and block of the same parent, and loops of the same
-/// static trip counts, so that they pair one to one and their accesses come
-/// at the same rates.
-static bool alikeBodies(ArrayRef<Operation *> xs, ArrayRef<Operation *> ys) {
-  if (xs.size() != ys.size())
-    return false;
-  // an op's index in its core's list, the core itself -1
-  auto indices = [](ArrayRef<Operation *> ops) {
-    DenseMap<Operation *, int> index;
-    for (auto [i, op] : llvm::enumerate(ops))
-      index[op] = i;
-    return index;
-  };
-  DenseMap<Operation *, int> xi = indices(xs), yi = indices(ys);
-  auto place = [](Operation *op, DenseMap<Operation *, int> &index) {
-    Region *r = op->getParentRegion();
-    return std::make_tuple(
-        index.lookup_or(op->getParentOp(), -1), r->getRegionNumber(),
-        std::distance(r->begin(), op->getBlock()->getIterator()));
-  };
-  for (auto [x, y] : llvm::zip_equal(xs, ys)) {
-    if (x->getName() != y->getName() ||
-        x->getNumRegions() != y->getNumRegions() ||
-        place(x, xi) != place(y, yi))
-      return false;
-    if (auto fx = dyn_cast<scf::ForOp>(x))
-      if (air::getStaticScfForTripCountAsInt(fx) !=
-          air::getStaticScfForTripCountAsInt(cast<scf::ForOp>(y)))
-        return false;
-  }
-  return true;
-}
-
 static std::optional<bool> evalConstBoolCond(Value cond);
 
 /// Whether `to` waits, through tokens, for `from`'s token: through the ops
@@ -2299,9 +2215,9 @@ static LogicalResult lowerCountingTokens(AIE::DeviceOp aie_device,
   // DMA's: its buffer descriptor takes and gives the locks, not the core.
   // The acquire's token feeds only the transfer, and the release waits only
   // for it. A put (the DMA reads) acquires what the writers release; a get
-  // (the DMA writes) the other way round: as the producer/consumer pair
-  // allocateSharedL1BufferLocks gives a DMA, whose counts are the
-  // producer lock's init.
+  // (the DMA writes) the other way round. The transfer is stamped with the
+  // pair (air.shared_prod_lock / air.shared_cons_lock), whose counts the BD
+  // takes from the producer lock's init.
   llvm::SmallDenseSet<Value> aliases;
   air::collectBufferAliases(sharedBuffer.getResult(), aliases);
   // A cascade transfer is the core's own access, not its DMA's: its acquire
@@ -2446,700 +2362,55 @@ static LogicalResult lowerCountingTokens(AIE::DeviceOp aie_device,
   return success();
 }
 
-/// Allocate producer/consumer locks for shared L1 buffer synchronization.
-/// This enables safe inter-core communication via shared L1 memory.
-///
-/// The function:
-/// 1. Pre-analyzes buffer access patterns across ALL participating cores
-/// 2. Determines if producer/consumer protocol is needed or if mutex suffices
-/// 3. Allocates appropriate locks and inserts lock pairs around operations
-///
-/// Access pattern handling:
-/// - Both readers and writers exist: Use producer/consumer lock protocol
-/// - Only writers exist (write-only): Use mutex-style lock (same lock for
-/// acq/rel)
-/// - Only readers exist (read-only): Use mutex-style lock (same lock for
-/// acq/rel)
-/// - Neither exists: Skip lock insertion entirely
-///
-/// This prevents deadlocks that occur when the producer/consumer protocol is
-/// used on buffers that only have reads OR only have writes (locks never
-/// get replenished without the complementary operation).
-///
-/// \param aie_device The surrounding AIE device operation
-/// \param sharedBuffer The shared L1 buffer allocated on the owner tile
-/// \param ownerTile The tile that owns the shared buffer
-/// \param coreOps Set of cores that use the shared buffer
-/// \param alloc The AIR allocation of the buffer, for diagnostics
-static LogicalResult allocateSharedL1BufferLocks(
-    AIE::DeviceOp aie_device, AIE::BufferOp sharedBuffer, AIE::TileOp ownerTile,
-    const llvm::SmallSet<AIE::CoreOp, 2> &coreOps, Operation *alloc) {
-
-  const auto &targetModel = aie_device.getTargetModel();
-  bool usesSemaphoreLocks =
-      targetModel.hasProperty(AIE::AIETargetModel::UsesSemaphoreLocks);
-
-  std::string bufName = sharedBuffer.getSymName().value_or("shared_l1").str();
-
-  // A put or a get in a core's body is its tile's DMA, not the core; the DMA
-  // accessors are collected on their own below.
-  auto isCoreAccess = [](Operation *op) {
-    return !isa<air::ChannelInterface>(op) && accessReachableInCore(op);
-  };
-
-  // ========================================================================
-  // PRE-ANALYSIS: Determine buffer access patterns across ALL participating
-  // cores to detect write-only or read-only scenarios that would deadlock
-  // with the standard producer/consumer protocol.
-  // ========================================================================
-  bool hasAnyProducer = false; // Any write to buffer across all cores
-  bool hasAnyConsumer = false; // Any read from buffer across all cores
-
-  // Collect all aliases of the shared buffer
-  llvm::SmallDenseSet<Value> bufferAliases;
-  air::collectBufferAliases(sharedBuffer->getResult(0), bufferAliases);
-
+/// Without counting tokens nothing orders the accesses to a shared L1
+/// buffer. That is sound while at most one participant touches it: one core,
+/// with its compute or with the channel transfers its tile's DMA runs. Two or
+/// more participants hand the buffer over, which the program must state with
+/// counting tokens (air.token.alloc, air.token.acquire/release).
+static LogicalResult
+checkUntokenedSharedL1(AIE::BufferOp sharedBuffer,
+                       const llvm::SmallSet<AIE::CoreOp, 2> &coreOps,
+                       Operation *alloc) {
+  llvm::SmallDenseSet<Value> aliases;
+  air::collectBufferAliases(sharedBuffer->getResult(0), aliases);
+  SmallVector<AIE::CoreOp> participants;
   for (auto coreOp : coreOps) {
-    coreOp.walk([&](Operation *op) {
-      // Ignore accesses in dead per-core branches (not yet folded).
-      if (!isCoreAccess(op))
-        return;
-      air::getOpAccess(op, bufferAliases, hasAnyConsumer, hasAnyProducer);
-    });
+    bool touches = coreOp
+                       .walk([&](Operation *op) {
+                         if (isa<air::ChannelPutOp, air::ChannelGetOp>(op)) {
+                           if (accessReachableInCore(op) &&
+                               llvm::any_of(op->getOperands(), [&](Value v) {
+                                 return aliases.contains(v);
+                               }))
+                             return WalkResult::interrupt();
+                           return WalkResult::advance();
+                         }
+                         // Accesses in a per-core branch not taken on this
+                         // core do not count.
+                         if (!accessReachableInCore(op))
+                           return WalkResult::advance();
+                         bool reads = false, writes = false;
+                         air::getOpAccess(op, aliases, reads, writes);
+                         return reads || writes ? WalkResult::interrupt()
+                                                : WalkResult::advance();
+                       })
+                       .wasInterrupted();
+    if (touches)
+      participants.push_back(coreOp);
   }
-
-  // Count how many cores are producers (write to the shared buffer), and how
-  // many of them also read it.
-  int numProducerCores = 0, numReadWriteCores = 0;
-  AIE::CoreOp writerCore = nullptr;
-  for (auto coreOp : coreOps) {
-    bool coreIsProducer = false, coreIsConsumer = false;
-    coreOp.walk([&](Operation *op) {
-      if (!isCoreAccess(op))
-        return;
-      air::getOpAccess(op, bufferAliases, coreIsConsumer, coreIsProducer);
-    });
-    if (coreIsProducer) {
-      numProducerCores++;
-      writerCore = coreOp;
-    }
-    if (coreIsProducer && coreIsConsumer)
-      numReadWriteCores++;
-  }
-
-  // ========================================================================
-  // 3-WAY DETECTION: collect the DMA accessors of the shared buffer. An
-  // air.channel.put whose source aliases the buffer becomes an MM2S BD that
-  // READS the buffer out (DMA reader); an air.channel.get whose dest aliases
-  // the buffer becomes an S2MM BD that WRITES it (DMA writer). These are the
-  // "third participant" the core-only analysis above misses: with N writer
-  // cores + 1 DMA reader on one buffer, the DMA is the
-  // effective consumer. (At outline time the put/get still lives in the core
-  // body; it is hoisted to mem_X_Y later by lowerAIRMemcpyOp.) We keep the ops
-  // themselves so the shared prod/cons identity can be stamped onto the op that
-  // becomes the DMA BD (see the 3-way carrier stash below).
-  SmallVector<Operation *> dmaAccessOps;
-  bool hasDmaReader = false;
-  bool hasDmaWriter = false;
-  for (auto coreOp : coreOps) {
-    coreOp.walk([&](Operation *op) {
-      bool isPut = isa<air::ChannelPutOp>(op);
-      bool isGet = isa<air::ChannelGetOp>(op);
-      if (!isPut && !isGet)
-        return;
-      for (Value operand : op->getOperands())
-        if (bufferAliases.contains(operand)) {
-          dmaAccessOps.push_back(op);
-          hasDmaReader |= isPut;
-          hasDmaWriter |= isGet;
-          break;
-        }
-    });
-  }
-
-  // The buffer's only writer may read it as it pleases: no other core or DMA
-  // writes it, and its next write waits on the producer lock until the
-  // readers have taken the last one. Its reads take no locks; the locks order
-  // its writes against the other cores' reads.
-  bool ownerReads =
-      numProducerCores == 1 && numReadWriteCores == 1 && !hasDmaWriter;
-  if (ownerReads)
-    numReadWriteCores = 0;
-  else
-    writerCore = nullptr;
-
-  // 3-way share: the cores access the buffer ONE-SIDED (write-only or
-  // read-only) AND a DMA participant supplies the missing side. This is the
-  // shared-L1 pattern (N writer cores + 1 DMA reader). It UPGRADES the
-  // would-be Mutex case to producer/consumer; it must NOT change the Skip
-  // case (a buffer touched only by a DMA and never by core compute keeps its
-  // locks from getLockForDMA as before). Requires AIE2 semaphore locks: the
-  // DMA-side reuse in getLockForDMA / generateDmaBd is UsesSemaphoreLocks-
-  // gated, so on AIE1 the DMA cannot share the prod/cons pair.
-  bool coreOneSidedProducer = hasAnyProducer && !hasAnyConsumer;
-  bool coreOneSidedConsumer = hasAnyConsumer && !hasAnyProducer;
-  bool isThreeWay =
-      usesSemaphoreLocks && ((coreOneSidedProducer && hasDmaReader) ||
-                             (coreOneSidedConsumer && hasDmaWriter));
-
-  // ========================================================================
-  // DECISION: Determine lock strategy based on access patterns
-  // ========================================================================
-  enum class LockStrategy {
-    Skip,  // No synchronization needed (no accesses)
-    Mutex, // Single lock for mutual exclusion (write-only or read-only)
-    ProducerConsumer // Standard producer/consumer protocol (mixed read/write)
-  };
-
-  LockStrategy strategy;
-  if (!hasAnyProducer && !hasAnyConsumer) {
-    // No CORE operations access the buffer - skip lock insertion entirely.
-    // (A buffer touched only by DMA gets its locks from getLockForDMA.)
-    strategy = LockStrategy::Skip;
-    LLVM_DEBUG(llvm::dbgs()
-               << "AIRToAIE: Skipping locks for shared L1 buffer " << bufName
-               << " - no read/write operations detected\n");
-  } else if ((hasAnyProducer && hasAnyConsumer) || isThreeWay) {
-    // Both readers and writers exist - use producer/consumer protocol. This
-    // covers the classic core-reader/core-writer case AND the 3-way case
-    // (one-sided cores + DMA other side), where the DMA participant is the
-    // counterpart that releases the lock and prevents the write-only deadlock
-    // the mutex path guards against.
-    strategy = LockStrategy::ProducerConsumer;
-    LLVM_DEBUG(
-        llvm::dbgs()
-        << "AIRToAIE: Using producer/consumer locks for shared L1 buffer "
-        << bufName << " - both readers and writers detected"
-        << (isThreeWay ? " (3-way: includes DMA participant)" : "") << "\n");
-  } else {
-    // Only writers OR only readers AND no DMA counterpart - use mutex to
-    // prevent deadlock
-    strategy = LockStrategy::Mutex;
-    // Emit warning about potential deadlock pattern that was avoided
-    sharedBuffer->emitWarning()
-        << "shared L1 buffer has "
-        << (hasAnyProducer ? "write-only" : "read-only")
-        << " access pattern; using mutex lock to avoid producer/consumer "
-           "deadlock";
-    LLVM_DEBUG(llvm::dbgs()
-               << "AIRToAIE: Using mutex lock for shared L1 buffer " << bufName
-               << " - " << (hasAnyProducer ? "write-only" : "read-only")
-               << " access pattern detected (avoids deadlock)\n");
-  }
-
-  if (strategy == LockStrategy::Skip)
+  if (participants.size() < 2)
     return success();
-
-  // A core that both writes and reads the buffer acquires the consumer lock
-  // once per producer core before its accesses, but each producer releases
-  // it once only after its own accesses, so that core waits forever. (A DMA
-  // writer is not wired to these locks when a core both reads and writes.)
-  if (strategy == LockStrategy::ProducerConsumer && numReadWriteCores > 0)
-    return alloc->emitOpError()
-           << "a core both writes and reads this shared L1 buffer, which "
-              "the producer/consumer locks cannot order without deadlocking. "
-              "Exchange the data through channels instead.";
-
-  // ========================================================================
-  // LOCK ALLOCATION: Allocate locks based on chosen strategy
-  // ========================================================================
-  AIE::LockOp prodLock = nullptr;
-  AIE::LockOp consLock = nullptr;
-  AIE::LockOp mutexLock = nullptr;
-
-  OpBuilder lockBuilder(ownerTile);
-
-  if (strategy == LockStrategy::ProducerConsumer) {
-    // Producer/consumer: init prod lock to number of producers so all can
-    // write concurrently before consumer reads.
-    int prodLockInit = std::max(numProducerCores, 1);
-    int consLockInit = 0;
-
-    prodLock =
-        air::allocateLockOp(aie_device, ownerTile, prodLockInit, -1,
-                            lockBuilder.getStringAttr(bufName + "_prod_lock"));
-    consLock =
-        air::allocateLockOp(aie_device, ownerTile, consLockInit, -1,
-                            lockBuilder.getStringAttr(bufName + "_cons_lock"));
-
-    LLVM_DEBUG(llvm::dbgs()
-               << "AIRToAIE: Allocated producer/consumer locks for " << bufName
-               << " - prod_lock(init=" << prodLockInit
-               << "), cons_lock(init=" << consLockInit << ")\n");
-
-    // 3-way carrier stash: when a DMA participant accesses this shared
-    // buffer, the DMA BD's locks are allocated much later (getLockForDMA,
-    // after lowerAIRMemcpyOp), in a phase that has no view of these
-    // prod/cons locks. Stamp the lock symbol-refs onto the channel put/get
-    // op that becomes the DMA BD (the op both phases touch), so getLockForDMA
-    // reads them off the op it is already processing and reuses the SAME pair
-    // (instead of allocating a private channel-put pair, which would break the
-    // 3-way share with no error). The per-side token count N is the prod
-    // lock's init; the DMA side reads it back via LockOp::getInit(), so no
-    // separate count attribute is carried.
-    if (isThreeWay) {
-      auto *ctx = aie_device.getContext();
-      auto prodRef = FlatSymbolRefAttr::get(ctx, prodLock.getSymName().value());
-      auto consRef = FlatSymbolRefAttr::get(ctx, consLock.getSymName().value());
-      for (auto *op : dmaAccessOps) {
-        op->setAttr("air.shared_prod_lock", prodRef);
-        op->setAttr("air.shared_cons_lock", consRef);
-      }
-    }
-  } else {
-    // Mutex: allocate single lock initialized to 1 (available)
-    mutexLock =
-        air::allocateLockOp(aie_device, ownerTile, /*init=*/1, -1,
-                            lockBuilder.getStringAttr(bufName + "_mutex_lock"));
-
-    LLVM_DEBUG(llvm::dbgs() << "AIRToAIE: Allocated mutex lock for " << bufName
-                            << " - mutex_lock(init=1)\n");
-  }
-
-  AIE::LockAction acqAction = usesSemaphoreLocks
-                                  ? AIE::LockAction::AcquireGreaterEqual
-                                  : AIE::LockAction::Acquire;
-
-  // ========================================================================
-  // LOCK INSERTION: Insert lock pairs around buffer-accessing operations.
-  // For inline MLIR kernels (memref.load/store in loops), locks are placed
-  // at the outermost loop scope that contains ALL accesses, not per-op.
-  //
-  // Cross-core scope normalization: pre-fix, per-core lock scope was
-  // chosen independently. When producer and consumer cores accessed the
-  // buffer at different nesting depths (e.g. one inside an inner scf.for,
-  // the other at core-body level), the cadence of acquire/release
-  // mismatched (N-per-iter on one side, 1-per-iter on the other) →
-  // permanent stall after the first iteration. Two passes now:
-  //   (1) compute per-core (accessingOps, lockScope, roles)
-  //   (2) detect asymmetric scope (any NULL while any non-NULL); if so,
-  //       HOIST ALL cores to core-body level by wrapping the closest
-  //       ancestor of each accessing op that's a direct child of the
-  //       core op (== the core-body-level "statement"). This produces
-  //       1 acquire/release per AIE-core iteration regardless of inner
-  //       scf.for nesting and is the minimum shared-L1 invariant.
-  //   (3) emit per-core locks using the chosen scope.
-  // ========================================================================
-  struct PerCoreLockInfo {
-    AIE::CoreOp coreOp;
-    SmallVector<Operation *> accessingOps;
-    bool coreIsProducer;
-    bool coreIsConsumer;
-    Operation *lockScope;
-  };
-  SmallVector<PerCoreLockInfo> coreInfos;
-
-  for (auto coreOp : coreOps) {
-    PerCoreLockInfo info;
-    info.coreOp = coreOp;
-    info.coreIsProducer = false;
-    info.coreIsConsumer = false;
-    info.lockScope = nullptr;
-
-    coreOp.walk([&](Operation *op) {
-      if (!isCoreAccess(op))
-        return;
-      bool isProducer = false;
-      bool isConsumer = false;
-      bool accessesBuffer =
-          air::getOpAccess(op, bufferAliases, isConsumer, isProducer);
-
-      // the only writer's reads are its own business (see ownerReads): an
-      // access of its that also writes is a write only
-      if (coreOp == writerCore) {
-        isConsumer = false;
-        accessesBuffer = isProducer;
-      }
-      if (accessesBuffer) {
-        info.accessingOps.push_back(op);
-        if (isProducer)
-          info.coreIsProducer = true;
-        if (isConsumer)
-          info.coreIsConsumer = true;
-      }
-    });
-
-    if (info.accessingOps.empty()) {
-      coreInfos.push_back(info);
-      continue;
-    }
-
-    // Find the OUTERMOST scf.for that contains ALL accessing ops
-    Operation *candidate = info.accessingOps[0]->getParentOp();
-    while (candidate && candidate != coreOp.getOperation()) {
-      if (isa<scf::ForOp>(candidate)) {
-        bool containsAll = true;
-        for (auto *other : info.accessingOps) {
-          if (!candidate->isProperAncestor(other)) {
-            containsAll = false;
-            break;
-          }
-        }
-        if (containsAll)
-          info.lockScope = candidate;
-      }
-      candidate = candidate->getParentOp();
-    }
-
-    // A loop whose induction variable subscripts the buffer walks through it:
-    // its iterations together make one production or consumption, not one
-    // each. The outermost such loop is the access, and the lock scope is the
-    // loop around it, if any. Only when every access is a direct load or
-    // store, and no DMA shares the locks: a call and a DMA transfer each still
-    // hand the buffer over once per iteration.
-    Operation *walk = nullptr;
-    bool allDirect = llvm::all_of(info.accessingOps, [](Operation *a) {
-      return directSubscripts(a).has_value();
-    });
-    for (Operation *p = info.accessingOps[0]->getParentOp();
-         allDirect && !isThreeWay && p && p != coreOp.getOperation();
-         p = p->getParentOp()) {
-      auto forOp = dyn_cast<scf::ForOp>(p);
-      if (!forOp || !llvm::all_of(info.accessingOps, [&](Operation *a) {
-            return forOp->isProperAncestor(a);
-          }))
-        continue;
-      if (llvm::any_of(info.accessingOps, [&](Operation *a) {
-            return dependsOnIv(*directSubscripts(a), forOp.getInductionVar());
-          }))
-        walk = forOp;
-    }
-    if (walk) {
-      info.accessingOps.assign({walk});
-      info.lockScope = nullptr;
-      for (Operation *p = walk->getParentOp(); p && p != coreOp.getOperation();
-           p = p->getParentOp())
-        if (isa<scf::ForOp>(p))
-          info.lockScope = p;
-    }
-    coreInfos.push_back(info);
-  }
-
-  // Cores that run one kernel (bodies alike, op by op), as a herd's cores or
-  // the herds of one kernel do, take the buffer in the same loop: the
-  // innermost loop around every core's accesses, all of them placed in each
-  // core's body by position. A core's own accesses may lie deeper (filling
-  // the buffer under a loop the run-time may skip, reading it per row group)
-  // than where its peer's are; by its own accesses alone, the cores would
-  // hand the buffer over at different rates.
-  SmallVector<PerCoreLockInfo *> users;
-  for (auto &info : coreInfos)
-    if (!info.accessingOps.empty())
-      users.push_back(&info);
-  SmallVector<SmallVector<Operation *>> ops;
-  for (auto *u : users)
-    ops.push_back(bodyOps(u->coreOp));
-  bool alike = users.size() > 1 && llvm::all_of(ops, [&](auto &o) {
-                 return alikeBodies(ops.front(), o);
-               });
-  {
-    // the innermost op around every access, as the first core's op
-    Operation *common = nullptr;
-    for (auto [u, o] : llvm::zip_equal(users, ops)) {
-      for (Operation *a : u->accessingOps) {
-        auto *it = llvm::find(o, a);
-        if (!alike || it == o.end()) {
-          alike = false;
-          break;
-        }
-        Operation *a0 = ops.front()[it - o.begin()];
-        if (!common)
-          common = a0;
-        while (!common->isAncestor(a0))
-          common = common->getParentOp();
-      }
-    }
-    if (alike) {
-      Operation *core0 = users.front()->coreOp;
-      auto *pos = llvm::find(ops.front(), common);
-      for (auto [u, o] : llvm::zip_equal(users, ops)) {
-        Operation *at = common == core0 ? u->coreOp.getOperation()
-                                        : o[pos - ops.front().begin()];
-        // (an access itself is no scope; the loops around it are)
-        if (llvm::is_contained(u->accessingOps, at))
-          at = at->getParentOp();
-        // (the innermost loop around it; the core has none around it)
-        u->lockScope =
-            isa<scf::ForOp>(at) ? at : at->getParentOfType<scf::ForOp>();
-      }
-    }
-  }
-
-  // Detect cross-core scope asymmetry that needs hoisting to core-body level.
-  //
-  // The genuine hazard is a core that accesses the buffer ONLY at core-body
-  // level (no enclosing scf.for at all) paired with a core that accesses it
-  // INSIDE a loop: the core-body-level participant cycles the shared lock once
-  // per AIE-core iter while the loop-nested participant cycles it once per loop
-  // iteration -> cadence mismatch / deadlock. Hoisting the loop-nested locks
-  // out to core-body level makes both cycle once per AIE-core iter. This is
-  // only correct when the core-body-level participant produces/consumes the
-  // buffer ONCE (e.g. a whole-buffer write read N times); hoisting is what the
-  // shared_l1_asymmetric_scope regression needs.
-  //
-  // It must NOT trigger when EVERY participant is loop-nested but merely lacks
-  // a single common enclosing loop (e.g. a producer that writes the buffer in
-  // a prologue AND inside its loop -> lockScope==null despite being
-  // loop-nested). Such buffers are reused per loop iteration and require
-  // per-iteration lock handoff; hoisting out of the loop would let the producer
-  // overwrite the buffer N times before the consumer reads (correctness bug /
-  // hang). So key the decision on core-body-only vs loop-nested, NOT on the
-  // presence of a single common loop (lockScope null-ness).
-  auto hasLoopNestedAccess = [&](PerCoreLockInfo &info) {
-    for (auto *op : info.accessingOps) {
-      for (Operation *p = op->getParentOp();
-           p && p != info.coreOp.getOperation(); p = p->getParentOp())
-        if (isa<scf::ForOp>(p))
-          return true;
-    }
-    return false;
-  };
-  bool hoistAllToCoreBody = false;
-  {
-    bool anyCoreBodyOnly = false, anyLoopNested = false;
-    for (auto &info : coreInfos) {
-      if (info.accessingOps.empty())
-        continue;
-      if (hasLoopNestedAccess(info))
-        anyLoopNested = true;
-      else
-        anyCoreBodyOnly = true;
-    }
-    if (anyCoreBodyOnly && anyLoopNested) {
-      hoistAllToCoreBody = true;
-      sharedBuffer->emitWarning()
-          << "shared L1 buffer " << bufName
-          << ": asymmetric per-core lock scopes detected (some cores "
-             "access buffer at core-body level, others inside scf.for); "
-             "hoisting all locks to core-body level to avoid cadence "
-             "mismatch deadlock";
-    }
-  }
-
-  // Group a program-ordered list of accesses into maximal runs of immediate
-  // successors, returned as (first, last) pairs. Wherever locks are placed
-  // per-access, they are placed per-RUN instead: a run is bracketed once.
-  //
-  // Two ADJACENT writes to one buffer must not take a section each. The first
-  // release hands the buffer to the DMA before the second write has happened,
-  // and the consumer lock is signalled twice per production. A compiler-emitted
-  // packet header sitting next to its payload write is exactly that shape, and
-  // on device it hangs. Accesses separated by other work are untouched, so
-  // ping-ponged buffers keep the per-access placement they need.
-  auto adjacentRuns = [](ArrayRef<Operation *> ops) {
-    SmallVector<std::pair<Operation *, Operation *>> runs;
-    for (size_t i = 0; i < ops.size();) {
-      size_t j = i;
-      while (j + 1 < ops.size() && ops[j]->getNextNode() == ops[j + 1])
-        ++j;
-      runs.push_back({ops[i], ops[j]});
-      i = j + 1;
-    }
-    return runs;
-  };
-
-  // How many times `op` runs per iteration of `scope`, none if a run-time
-  // loop or another region lies between. A branch's run is counted as if
-  // taken: cores that hand a buffer over under branches (a polling
-  // handshake) decide them alike, and bracketing the whole branch would hold
-  // the buffer while its other accesses wait on the peer.
-  auto timesPerIteration = [](Operation *op, Operation *scope) {
-    return air::getStaticTripCountInRange(op, scope, /*strict=*/true);
-  };
-  // Every core's accesses one run: then each run is bracketed on its own,
-  // unless two runs are known to run a different number of times per
-  // iteration of their loops, which would hand the buffer over more often on
-  // one side than the other.
-  bool perRun = !hoistAllToCoreBody;
-  std::optional<int64_t> runTimes;
-  for (auto &info : coreInfos) {
-    if (!perRun || info.accessingOps.empty())
-      continue;
-    auto runs = adjacentRuns(info.accessingOps);
-    if (!info.lockScope || runs.size() != 1) {
-      perRun = false;
-      continue;
-    }
-    // (a run under a loop of unknown trip count may run any number of times
-    // per iteration, or not at all)
-    auto n = timesPerIteration(runs.front().first, info.lockScope);
-    if (!n || (runTimes && *n != *runTimes))
-      perRun = false;
-    if (n)
-      runTimes = n;
-  }
-
-  // Cores that run one kernel (alike), each handing the buffer over with
-  // calls (a call takes or gives the whole buffer once), in runs at the same
-  // places in every core (the k-th run of each in the same block, under
-  // branches whose conditions are the same where they are constants): each
-  // run is bracketed on its own, wherever it is, even when a core has several
-  // in different loops (a kind of pass each, say). The cores reach their k-th
-  // runs alike, so each handover on one side meets one on the other: alike
-  // bodies have loops of the same static trip counts, and a run-time trip
-  // count is trusted to be the same on every core, as it already is for the
-  // loop each run's bracket sits in when it is the only run. Held
-  // instead from the first run to the last, in the loop around them all,
-  // each core of a pair handing buffers both ways would hold its own buffer
-  // for the whole iteration and wait on its partner's, released only at the
-  // end of the partner's iteration: neither would start.
-  bool perRunAt = false;
-  if (!perRun && !hoistAllToCoreBody && !isThreeWay && alike &&
-      strategy != LockStrategy::Mutex) {
-    perRunAt = true;
-    SmallVector<std::tuple<int, unsigned, long>> where0;
-    for (auto [i, u] : llvm::enumerate(users)) {
-      if (!llvm::all_of(u->accessingOps,
-                        [](Operation *a) { return isa<func::CallOp>(a); })) {
-        perRunAt = false;
-        break;
-      }
-      DenseMap<Operation *, int> index;
-      for (auto [j, op] : llvm::enumerate(ops[i]))
-        index[op] = j;
-      SmallVector<std::tuple<int, unsigned, long>> where;
-      for (auto [first, last] : adjacentRuns(u->accessingOps)) {
-        // the place of the run's op, through the air.execute an async
-        // body wraps each call in
-        Operation *op = first, *parent = first->getParentOp();
-        while (isa<air::ExecuteOp>(parent)) {
-          op = parent;
-          parent = parent->getParentOp();
-        }
-        Region *r = op->getParentRegion();
-        where.push_back(
-            std::make_tuple(index.lookup_or(parent, -1), r->getRegionNumber(),
-                            static_cast<long>(std::distance(
-                                r->begin(), op->getBlock()->getIterator()))));
-        // the constant conditions of the branches around it (alikeBodies
-        // compares no condition), -1 for a run-time one
-        for (Operation *p = parent; p && p != u->coreOp.getOperation();
-             p = p->getParentOp())
-          if (auto ifOp = dyn_cast<scf::IfOp>(p)) {
-            std::optional<bool> c = evalConstBoolCond(ifOp.getCondition());
-            where.push_back(std::make_tuple(c ? int(*c) : -1, 0u, -2L));
-          }
-      }
-      if (i == 0)
-        where0 = where;
-      else if (where != where0) {
-        perRunAt = false;
-        break;
-      }
-    }
-  }
-
-  for (auto &info : coreInfos) {
-    auto coreOp = info.coreOp;
-    auto &accessingOps = info.accessingOps;
-    bool coreIsProducer = info.coreIsProducer;
-    bool coreIsConsumer = info.coreIsConsumer;
-    Operation *lockScope = hoistAllToCoreBody ? nullptr : info.lockScope;
-
-    if (accessingOps.empty())
-      continue;
-
-    // The lock ops around [first, last] of one block, by the strategy and
-    // the core's role: the acquires before `first`, the releases after
-    // `last`.
-    auto emitBracket = [&](Operation *first, Operation *last, Location loc) {
-      OpBuilder builder(first);
-      if (strategy == LockStrategy::Mutex) {
-        AIE::UseLockOp::create(builder, loc, mutexLock, acqAction, 1);
-        builder.setInsertionPointAfter(last);
-        AIE::UseLockOp::create(builder, loc, mutexLock,
-                               AIE::LockAction::Release, 1);
-      } else if (coreIsProducer && !coreIsConsumer) {
-        AIE::UseLockOp::create(builder, loc, prodLock, acqAction, 1);
-        builder.setInsertionPointAfter(last);
-        AIE::UseLockOp::create(builder, loc, consLock, AIE::LockAction::Release,
-                               1);
-      } else if (coreIsConsumer && !coreIsProducer) {
-        AIE::UseLockOp::create(builder, loc, consLock, acqAction,
-                               numProducerCores);
-        builder.setInsertionPointAfter(last);
-        AIE::UseLockOp::create(builder, loc, prodLock, AIE::LockAction::Release,
-                               numProducerCores);
-      } else {
-        // Both producer and consumer
-        AIE::UseLockOp::create(builder, loc, prodLock, acqAction, 1);
-        AIE::UseLockOp::create(builder, loc, consLock, acqAction,
-                               numProducerCores);
-        builder.setInsertionPointAfter(last);
-        AIE::UseLockOp::create(builder, loc, consLock, AIE::LockAction::Release,
-                               1);
-        AIE::UseLockOp::create(builder, loc, prodLock, AIE::LockAction::Release,
-                               numProducerCores);
-      }
-    };
-
-    // 3-way shared L1: wrap each accessing op INDIVIDUALLY (per-buffer
-    // bracketing) rather than hoisting acquire/release to the loop-body
-    // boundaries. Required when multiple shared buffers are ping-ponged in
-    // one loop body: allocateSharedL1BufferLocks runs once per shared buffer,
-    // and the for-body-boundary placement would batch every buffer's prod
-    // acquire at loop top (serializing ping vs pong). Per-op placement keeps
-    // each buffer's lock around only its own access; cadence stays 1-per-iter
-    // because the accessing op is inside the loop. Symmetric across cores
-    // (all writers access at the same nesting), so no cadence-mismatch risk.
-    if (isThreeWay) {
-      // Per RUN of back-to-back accesses (see adjacentRuns), not per access.
-      for (auto [first, last] : adjacentRuns(accessingOps))
-        emitBracket(first, last, first->getLoc());
-      continue;
-    }
-
-    // Step 3: Insert locks at the determined scope, or around the core's one
-    // run (perRun): holding the buffer from the top of the loop body would
-    // also hold up the transfers its peer needs from this core before it can
-    // fill the buffer.
-    if (lockScope && !perRun && !perRunAt) {
-      auto forOp = cast<scf::ForOp>(lockScope);
-      // From the first access in the loop body to the last: held across the
-      // whole body, a consumer's acquire would wait on its peer before this
-      // core has made what the peer needs from it.
-      Operation *first = nullptr, *last = nullptr;
-      for (Operation *a : accessingOps) {
-        Operation *anc = forOp.getBody()->findAncestorOpInBlock(*a);
-        if (!first || anc->isBeforeInBlock(first))
-          first = anc;
-        if (!last || last->isBeforeInBlock(anc))
-          last = anc;
-      }
-      emitBracket(first, last, forOp.getLoc());
-    } else {
-      // Fallback: no single enclosing scf.for contains all accesses.
-      //
-      // When hoistAllToCoreBody is set (asymmetric cross-core scopes), wrap
-      // the closest core-body-level ancestor of each accessing op (the direct
-      // child of the AIE::CoreOp): for a core-body-level access that is the op
-      // itself; for an op inside an scf.for it is the scf.for. This hoists the
-      // acquire/release out of inner loops so every core cycles the shared
-      // lock once per AIE-core iter, avoiding the cadence-mismatch deadlock.
-      //
-      // Otherwise preserve the original per-op wrapping (acquire/release
-      // around each accessing op), which is the pre-existing behavior for
-      // symmetric cores with no common enclosing loop.
-      SetVector<Operation *> wrappingOps;
-      if (hoistAllToCoreBody) {
-        for (auto *op : accessingOps) {
-          Operation *stmt = op;
-          while (stmt && stmt->getParentOp() != coreOp.getOperation())
-            stmt = stmt->getParentOp();
-          if (stmt)
-            wrappingOps.insert(stmt);
-        }
-      } else {
-        for (auto *op : accessingOps)
-          wrappingOps.insert(op);
-      }
-
-      // Per RUN of back-to-back accesses (see adjacentRuns), not per access.
-      for (auto [first, last] : adjacentRuns(wrappingOps.getArrayRef()))
-        emitBracket(first, last, first->getLoc());
-    }
-  }
-  return success();
+  InFlightDiagnostic diag =
+      alloc->emitOpError()
+      << "L1 buffer is shared by " << participants.size()
+      << " cores with no counting tokens to order their accesses; hand it "
+         "over with air.token.alloc on it and air.token.acquire/release "
+         "around each core's accesses";
+  for (auto coreOp : participants)
+    diag.attachNote(coreOp.getLoc())
+        << "accessed by the core at (" << coreOp.getTileOp().getCol() << ", "
+        << coreOp.getTileOp().getRow() << ")";
+  return diag;
 }
 
 // Evaluate a boolean condition value to a compile-time constant, if possible.
@@ -3990,16 +3261,14 @@ LogicalResult createAIEModulesAndOutlineCores(
       auto aie_device = ownerTile->getParentOfType<AIE::DeviceOp>();
       if (!tokens.empty()) {
         // The program's counting tokens (D90): a lock each, on the buffer's
-        // tile, in place of the locks inferred below.
+        // tile.
         if (failed(lowerCountingTokens(aie_device, sharedBuffer, ownerTile,
                                        tokens)))
           return failure();
         continue;
       }
-      // Allocate producer/consumer locks for shared L1 buffer synchronization
-      if (failed(allocateSharedL1BufferLocks(aie_device, sharedBuffer,
-                                             ownerTile, coreOps,
-                                             memref.getDefiningOp())))
+      if (failed(checkUntokenedSharedL1(sharedBuffer, coreOps,
+                                        memref.getDefiningOp())))
         return failure();
     } else {
       // LOCAL L1 BUFFER: Single core uses the memref
@@ -10410,13 +9679,13 @@ public:
     if (failed(bufferOp)) {
       return memcpyOpIf->emitOpError("failed to get buffer.");
     }
-    // 3-way shared L1: the core-side acquire/release for a channel put/get on
-    // this buffer was already emitted by allocateSharedL1BufferLocks (the
-    // shared prod/cons wrapping around the core's kernel write). Emitting
-    // another core-side lock here would double-acquire the prod lock and
-    // deadlock. The op carries the shared prod/cons symbol-refs; skip the
-    // core-side lock. The DMA-side BD still picks up the shared pair via
-    // getLockForDMA in generateDmaBdProgram.
+    // A channel put/get on a buffer with counting tokens: the acquire and
+    // release around it became the DMA's (lowerCountingTokens), which
+    // stamped the op with the tokens' locks. Another core-side lock here
+    // would acquire the producer lock twice and deadlock; the op carries the
+    // shared prod/cons symbol-refs, so the core-side lock is skipped. The
+    // DMA-side BD picks up the pair via getLockForDMA in
+    // generateDmaBdProgram.
     //
     // An L1 buffer the core only relays (a get fills it, a later put sends
     // it, nothing else here touches it; possibly several times in a row) is
@@ -10426,7 +9695,7 @@ public:
     // So the S2MM refills the buffer only after the MM2S has sent it. With a
     // lock pair per direction, the core would give the S2MM's lock back at
     // the put, before the MM2S has read the buffer. The DMA BDs pick up the
-    // locks the same way as for a 3-way buffer.
+    // locks the same way as for a buffer with counting tokens.
     auto relay = findL1Relay(memcpyOpIf, tileDmaAlloc, tile);
     if (relay && UsesSemaphoreLocks && bufferOp->getSymName()) {
       auto device = tile->getParentOfType<AIE::DeviceOp>();
@@ -11781,11 +11050,12 @@ public:
     b.setInsertionPointToStart(bd);
     int64_t lockAqValue = -1;
     int64_t lockRelValue = -1;
-    // 3-way shared L1: the channel put/get op carries the shared prod/cons
-    // identity. The DMA participant must acquire/release N tokens against the
-    // shared prod/cons pair (init=N / 0) so it drains all N writer releases
-    // per cycle. N is the prod lock's init; getLockForDMA returns (cons, prod)
-    // for the shared case, so N = locks.second.getInit().
+    // A shared L1 transfer (counting tokens, or an L1 relay): the channel
+    // put/get op carries the shared prod/cons identity. The DMA acquires and
+    // releases N against the shared pair (init=N / 0) so it drains all N
+    // releases of the other side per cycle. N is the prod lock's init;
+    // getLockForDMA returns (cons, prod) for the shared case, so N =
+    // locks.second.getInit().
     std::optional<int> sharedLockCount;
     if (memcpyOp->hasAttr("air.shared_prod_lock"))
       sharedLockCount = locks.second.getInit();
@@ -11798,7 +11068,7 @@ public:
     // would break the chain because the multi-side BD would acquire/
     // release N tokens against the cap lock (init=#slots), reverting
     // to the legacy parallel-acquire behaviour.
-    // The 3-way (compute-tile) and chain-lock (memtile) cases are mutually
+    // The shared L1 (compute-tile) and chain-lock (memtile) cases are mutually
     // exclusive, so a chained selection is unambiguous.
     bool useChainLockCounts =
         isa_and_nonnull<AIE::BufferOp>(bufferOp.getOperation()) &&

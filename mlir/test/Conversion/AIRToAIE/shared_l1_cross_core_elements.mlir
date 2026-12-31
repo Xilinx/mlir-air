@@ -9,8 +9,7 @@
 
 // Every core writes and reads the buffer, but core ty reads the element core
 // 1-ty writes: the cores communicate through it, so it is one shared buffer,
-// not a copy per core. A core both writes and reads it, which the shared
-// buffer's producer/consumer locks cannot order without deadlocking.
+// not a copy per core, and it has no counting tokens to order the accesses.
 
 module {
   func.func @swap_elements() {
@@ -19,8 +18,10 @@ module {
       air.segment @s {
         %c1_0 = arith.constant 1 : index
         %c2 = arith.constant 2 : index
-        // expected-error @below {{a core both writes and reads this shared L1 buffer}}
+        // expected-error @below {{L1 buffer is shared by 2 cores with no counting tokens}}
         %buf = memref.alloc() : memref<2xi32, 2 : i32>
+        // expected-note @below {{accessed by the core at (1, 2)}}
+        // expected-note @below {{accessed by the core at (1, 3)}}
         air.herd @h tile (%tx, %ty) in (%sx=%c1_0, %sy=%c2) args(%b=%buf) : memref<2xi32, 2 : i32> {
           %k1 = arith.constant 1 : index
           %v = arith.index_cast %ty : index to i32

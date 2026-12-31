@@ -2096,14 +2096,13 @@ FailureOr<std::pair<AIE::LockOp, AIE::LockOp>> air::DMAAllocator::getLockForDMA(
   bool UsesSemaphoreLocks =
       target_model.hasProperty(AIE::AIETargetModel::UsesSemaphoreLocks);
 
-  // 3-way shared L1 branch (compute tile only). allocateSharedL1BufferLocks
-  // stamped this channel put/get op with prod/cons lock symbol-refs because
-  // its buffer is shared across N writer cores AND this DMA participant.
-  // Resolve and reuse that exact pair so all participants synchronize on the
-  // same locks, instead of allocating a private channel-put pair (which would
-  // silently break the 3-way share). Keyed on the op's attribute (only present
-  // on genuine 3-way ops), so it takes precedence for those ops and leaves all
-  // other callers unaffected.
+  // Shared L1 branch (compute tile only). The channel put/get op is stamped
+  // with prod/cons lock symbol-refs (by lowerCountingTokens for a buffer with
+  // counting tokens, or for an L1 relay): the DMA is one participant of a
+  // buffer others hand over on the same locks. Resolve and reuse that exact
+  // pair instead of allocating a private channel-put pair, which would break
+  // the handover silently. Keyed on the op's attribute, so it takes
+  // precedence for those ops and leaves all other callers unaffected.
   if (!tileIsMemTile && UsesSemaphoreLocks) {
     Operation *op = memcpyOp.getOperation();
     auto prodRef = op->getAttrOfType<FlatSymbolRefAttr>("air.shared_prod_lock");
