@@ -692,10 +692,10 @@ def blk_acc(gp, store):
     return ops
 
 
-def loop_setup(tag, trips):
+def loop_setup(tag, trips, key=KEY):
     return [
-        movxm_lbl("ls", ".L%s_ls_%s" % (KEY, tag)),
-        movxm_lbl("le", ".L%s_le_%s" % (KEY, tag)),
+        movxm_lbl("ls", ".L%s_ls_%s" % (key, tag)),
+        movxm_lbl("le", ".L%s_le_%s" % (key, tag)),
         movxm("lc", trips),
     ]
 
@@ -1983,6 +1983,16 @@ class PlanSim(Q.Q41Sim):
                 (op.sem[1], self.mem[p : p + 32].copy(), d("dst")),
                 (op.sem[2], p + int(v["mod"]), d("ptr_out")),
             ]
+        if k == "divs":
+            a, r, b = int(v["sd"]), int(v["s0"]), int(v["s1"])
+            r = (r << 1) | (a >> 31)
+            a = (a << 1) & 0xFFFFFFFF
+            if r >= b:
+                r, a = r - b, a | 1
+            return [(op.sem[1], r & 0xFFFFFFFF, d("d0")), ("r31", a, d("sd_out"))]
+        if k == "ldw32i":
+            p = int(v["ptr"]) + op.sem[3]
+            return [(op.sem[1], self.mem[p : p + 32].copy(), d("dst"))]
         if k == "stw32i":
             p = int(v["ptr"]) + op.sem[3]
             self.mem[p : p + 32] = np.asarray(v["src"][:32], np.uint8)
