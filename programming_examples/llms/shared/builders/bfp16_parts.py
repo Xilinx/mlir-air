@@ -11,8 +11,6 @@ operand is 4608 B, [m2 4][k1 8][m1 2] tiles (A) as the generated GEMM kernels re
 
 import functools
 import math
-import os
-import subprocess
 import sys
 import types
 from pathlib import Path
@@ -24,11 +22,9 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 from air import api as air
 from air.api import ops
 from air.api.types import bf16, bfp16ebs8, f32, i8, i32
+from air.generators.assemble import assemble_fa, assemble_g2
 
 from air_examples.matrix_multiplication.bfp16_generated_asm import gemm as bg
-
-KERNELS = Path(__file__).resolve().parents[1] / "kernels_bfp16"
-GEMM_DIR = Path(bg.__file__).resolve().parent
 
 STRIP = 4608  # bytes of one 64 x 64 packed bfp16 operand
 PS = (
@@ -70,127 +66,18 @@ def fitting(config, options):
 def kernel_objects(emb, tiles=((64, 128), (128, 64))):
     """The objects the kernels link, built in the current directory: the generated GEMM microkernels for the C
     tiles (tm, tn) or (tm, tn, tag) (a second symbol of the same tile, for a call with another A type), and flash
-    attention's and the SwiGLU epilogue's generated functions.
+    attention's and the SwiGLU epilogue's generated functions (air.generators.assemble).
     """
     for tile in sorted(set(tiles) | {(64, 128), (128, 64)}):
         tm, tn = tile[:2]
         name = f"gemm_{tm}x{tn}" + "".join(tile[2:])
         if Path(f"{name}.o").exists():
             continue
-        subprocess.check_call(
-            [
-                sys.executable,
-                str(GEMM_DIR / "gen" / "g2.py"),
-                "--m",
-                str(tm),
-                "--k",
-                "64",
-                "--n",
-                str(tn),
-                "--half",
-                str(tm * tn // 2),
-                "--max-bundles",
-                "3000",
-                "--name",
-                name,
-                "--obj-asm",
-                f"{name}.s",
-            ],
-            stdout=subprocess.DEVNULL,
-        )
-        peano = os.environ["PEANO_INSTALL_DIR"]
-        subprocess.check_call(
-            [
-                os.path.join(peano, "bin", "clang"),
-                "--target=aie2p-none-unknown-elf",
-                "-c",
-                f"{name}.s",
-                "-o",
-                f"{name}.o",
-            ]
-        )
-    fa_kernel_object()
-
-
-def fa_kernel_object():
-    """fa_bfp16.o in the current directory: flash attention's generated assembly functions -- the 64 x 64 x 64
-    bfp16 GEMMs (C = A B^T and C += A B^T, gemm_gen.py) and the softmax / rescale / merge / zero / cascade sweeps
-    (sm_gen.py). The generators place each kernel's loop on a 16-byte boundary in two passes (a size probe, then
-    the padded kernel).
-    """
-    if all(
-        Path(o).exists() for o in ("fa_bfp16.o", "fa_qk128.o", "fa_maskw.o", "geglu.o")
-    ):
-        return
-    peano = os.path.join(os.environ["PEANO_INSTALL_DIR"], "bin")
-    gen = KERNELS / "fa_gen"
-    py = lambda *a, **kw: subprocess.check_call(  # noqa: E731
-        [sys.executable, *map(str, a)], stdout=subprocess.DEVNULL, **kw
-    )
-    asm = lambda s, o: subprocess.check_call(  # noqa: E731
-        [
-            os.path.join(peano, "clang"),
-            "--target=aie2p-none-unknown-elf",
-            "-c",
-            s,
-            "-o",
-            o,
-        ]
-    )
-
-    def sym(obj, name):
-        out = subprocess.run(
-            [os.path.join(peano, "llvm-nm"), obj], capture_output=True, text=True
-        ).stdout
-        return next(
-            int(f.split()[0], 16) for f in out.splitlines() if f.endswith(" " + name)
-        )
-
-    # (name, k1, C = A B^T): the 64 x 64 x 64 GEMMs, and S = Q K^T over head dim 128 (its own object, so that
-    # head-dim-64 kernels do not carry it)
-    for name, k1, extra in (
-        ("fa2_gemm_impl_z", 8, ["--cz"]),
-        ("fa2_gemm_impl", 8, []),
-        ("fa2_qk128_z", 16, ["--cz"]),
-    ):
-        ga = ["--mode", "pipe", "--m2", "4", "--n2", "4", "--k1", str(k1), *extra]
-        py(gen / "gemm_gen.py", *ga, "--pad", "0", "--asm", "pro.s", "--pro-only")
-        asm("pro.s", "pro.o")
-        pad = -sym("pro.o", "proend") % 16
-        py(gen / "gemm_gen.py", *ga, "--pad", pad, "--asm", "p2.s")
-        asm("p2.s", "p2.o")
-        endpad = -sym("p2.o", "asmend") % 16
-        py(
-            gen / "gemm_gen.py",
-            *ga,
-            "--sim",
-            "--pad",
-            pad,
-            "--endpad",
-            endpad,
-            "--obj-asm",
-            f"{name}.s",
-            "--name",
-            name,
-        )
-        asm(f"{name}.s", f"{name}.o")
-    py(gen / "sm_mk.py", Path("smgen").resolve())
-    asm("smgen/sm.s", "fa_sm.o")
-    asm("smgen/swiglu.s", "swiglu.o")
-    asm("smgen/maskw.s", "fa_maskw.o")
-    asm("smgen/geglu.s", "geglu.o")
-    subprocess.check_call(
-        [
-            os.path.join(peano, "ld.lld"),
-            "-r",
-            "fa2_gemm_impl_z.o",
-            "fa2_gemm_impl.o",
-            "fa_sm.o",
-            "-o",
-            "fa_bfp16.o",
-        ]
-    )
-    os.replace("fa2_qk128_z.o", "fa_qk128.o")
+        assemble_g2(
+            f"{name}.o", "--m", tm, "--k", 64, "--n", tn, "--half", tm * tn // 2,
+            "--max-bundles", 3000, "--name", name,
+        )  # fmt: skip
+    assemble_fa()
 
 
 def externs(emb=2048):
@@ -245,7 +132,7 @@ def externs(emb=2048):
 def swiglu_epilogue(swiglu):
     """The gate|up GEMM's epilogue on its core's f32 C tile (64 x 128 as bytes; columns 0..63 gate, 64..127 up):
     act(gate) * up as the down GEMM's packed bfp16 A strip at the start of the tile, by the generated swiglu (SiLU)
-    or geglu (GELU, tanh form; sm_gen.py) passed in, one row group at a time."""
+    or geglu (GELU, tanh form; fa.sm_gen) passed in, one row group at a time."""
 
     def epi(acc):
         for m2 in air.sequential(4):

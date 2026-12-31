@@ -12,7 +12,7 @@ takes key blocks 4 c + 3 - s; a core computes both q heads 4 g + 2 u + j (j = 0,
 each block is relayed once per q pass. Stages merge their partial (O, max, sum) north to south over the cascade;
 stage 0 finishes the softmax division, packs O and sends it out. Scores are in log2 units (Q carries log2e).
 
-The cores' kernels are generated assembly in fa_bfp16.o (kernels_bfp16/fa_gen): the 64 x 64 x 64 bfp16 GEMMs, the
+The cores' kernels are generated assembly in fa_bfp16.o (air.generators.fa): the 64 x 64 x 64 bfp16 GEMMs, the
 softmax sweeps, the O rescale, merge, pack and zero fill, the causal mask and the cascade copies; the per-row
 arithmetic between them is air.api code.
 

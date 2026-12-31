@@ -188,3 +188,4 @@ endif() # AIE_ENABLE_BINDINGS_PYTHON
 # Always build backend and compiler Python utilities
 add_subdirectory(air/backend)
 add_subdirectory(air/compiler)
+add_subdirectory(air/generators)

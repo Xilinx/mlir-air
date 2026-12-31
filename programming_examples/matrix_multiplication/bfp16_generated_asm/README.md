@@ -2,14 +2,14 @@
 
 `C[M, N] = A[M, K] B[K, N]` with A and B in `bfp16ebs8` (8 values per shared exponent), C accumulated in f32 in L1
 and written as bf16, on all 32 cores of an NPU2 (4 x 8 herd). The dataflow is written with `air.api` (`gemm.py`);
-the per-core microkernel `gemm_stripe` is AIE2P assembly written by a generator (`gen/g2.py`).
+the per-core microkernel `gemm_stripe` is AIE2P assembly written by a generator (`air.generators.g2`, in the `air` Python package).
 
 ## Why a generator
 
 AIE2P exposes its pipeline: an instruction reads and writes its registers at fixed cycles, and nothing stalls on a
-register hazard. `gen/g2.py` builds the kernel's schedule from those timing rules (operand read / write cycles,
+register hazard. `air.generators.g2` builds the kernel's schedule from those timing rules (operand read / write cycles,
 slots and functional-unit stages from llvm-aie's AIE2P scheduling model, and our own hardware measurements),
-simulates the result cycle by cycle (`gen/sim3.py`, checked against a numpy model) and writes it
+simulates the result cycle by cycle (`air.generators.sim3`, checked against a numpy model) and writes it
 out. For the 64 x 64 x 112 tile it schedules 999 cycles per call against the 896-cycle VMAC bound (90%).
 
 The kernel is emitted as a standalone assembler function (`--obj-asm`) and assembled by Peano, so no inline-asm

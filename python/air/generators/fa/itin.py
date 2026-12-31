@@ -13,7 +13,7 @@ itin(defname) -> dict(name, slot, ops, byp, stages, mem) for an instruction def:
   mem     MemoryCycles, or None.
 
 TABLE holds the instructions the generators use. To add one, or to check the table against another llvm-aie:
-  python3 itin.py <llvm-aie>/llvm/lib/Target/AIE/aie2p DEF... > rows.txt
+  python3 -m air.generators.fa.itin <llvm-aie>/llvm/lib/Target/AIE/aie2p DEF... > rows.txt
 prints the TABLE rows of the given defs.
 """
 

@@ -108,15 +108,16 @@ def npu_lock():
 
 
 def bfp16_sources_digest():
-    """A digest of the sources the bfp16 kernels are built from (shared/builders, shared/kernels_bfp16 and the
-    bfp16 GEMM generator)."""
+    """A digest of the sources the bfp16 kernels are built from (shared/builders, the bfp16 GEMM's design and
+    the microkernel generators, air.generators)."""
+    import air.generators
     from air_examples.matrix_multiplication.bfp16_generated_asm import gemm as bg
 
     llms = Path(__file__).resolve().parents[2]
     h = hashlib.sha256()
     for d in (
         llms / "shared/builders",
-        llms / "shared/kernels_bfp16",
+        Path(air.generators.__file__).parent,
         Path(bg.__file__).parent,
     ):
         for p in sorted(d.rglob("*")):

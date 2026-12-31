@@ -4,9 +4,9 @@
 
 Usage (builders/bfp16_parts.py runs the three steps; the first two size the prologue and body so that --pad and
 --endpad 16-byte align the loop label and the function end):
-  gemm_gen.py --mode pipe --m2 4 --n2 4 --k1 8 [--cz] --pad 0 --asm pro.s --pro-only
-  gemm_gen.py --mode pipe --m2 4 --n2 4 --k1 8 [--cz] --pad PAD --asm p2.s
-  gemm_gen.py --mode pipe --m2 4 --n2 4 --k1 8 [--cz] --sim --pad PAD --endpad ENDPAD --obj-asm out.s --name NAME
+  python3 -m air.generators.fa.gemm_gen --mode pipe --m2 4 --n2 4 --k1 8 [--cz] --pad 0 --asm pro.s --pro-only
+  python3 -m air.generators.fa.gemm_gen --mode pipe --m2 4 --n2 4 --k1 8 [--cz] --pad PAD --asm p2.s
+  python3 -m air.generators.fa.gemm_gen --mode pipe --m2 4 --n2 4 --k1 8 [--cz] --sim --pad PAD --endpad ENDPAD --obj-asm out.s --name NAME
 --cz computes C = A B^T (no C load); without it C += A B^T. --sim runs the schedule through sim.py first.
 Constraints: m2*n2 even, k1 a multiple of 4 and >= 8.
 
@@ -592,7 +592,7 @@ def asm_text(g, pad, uid="UID", endpad=0, endlabel=False):
 
 
 def simulate(g, m2, n2, k1, pad=0, endpad=0):
-    from sim import Sim, AB, BB, C0B, C1B
+    from .sim import Sim, AB, BB, C0B, C1B
 
     lines = ([PADB[pad]] if pad else []) + g["pro"] + g["body"] + tail_lines(g, endpad)
     labels = {".Lloop_UID": (1 if pad else 0) + len(g["pro"])}

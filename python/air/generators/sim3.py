@@ -1,4 +1,4 @@
-"""Symbolic cycle simulator for gen/g2.py kernels.
+"""Symbolic cycle simulator for the kernels g2 generates.
 
 Timing convention: an operand is read at T+u-1 and a result is visible at T+d (llvm-aie's AIE2P scheduling model). Accumulator registers are tracked per
 512-bit quarter (bmll/bmlh/bmhl/bmhh = quarters 0..3 of dm i). Values are symbolic: ('acc', (mt, nt), quarter, count);

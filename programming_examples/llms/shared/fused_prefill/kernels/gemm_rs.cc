@@ -7,7 +7,7 @@
 // is its partner core's, read in place from the partner's shared L1 buffer.
 // gemm_bfp16.cc's K step at DIM_M = 16, its Q4_K dequant, and a native Q8_0
 // dequant. acc is groups [g][TN/8][2][8][8] f32 (column block, row block),
-// as rs_mm64 writes it: the generated K step (bfp16_generated_asm/gen/g2.py
+// as rs_mm64 writes it: the generated K step (air.generators.g2
 // --m 16 --k 128 --n 64 --half 64 --cstride 128 --bsplit) linked into the
 // same object.
 // Built with -DDIM_M=16 -DDIM_N=64 -DDIM_K=128 -DGEMM_Q4K.

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Generator of gemm_stripe, the per-core AIE2P microkernel of ../gemm.py, as a standalone assembler function.
+"""Generator of gemm_stripe, the per-core AIE2P microkernel of the bfp16 GEMM (programming_examples/
+matrix_multiplication/bfp16_generated_asm), as a standalone assembler function.
 
 One call accumulates an m x n f32 tile of C with the product of an m x k strip of A and a k x n strip of B
 (--m, --k, --n), all in 8x8 blocks; on a tile's first K step (its `first` argument) it writes the product instead,
@@ -14,7 +15,7 @@ stream through the lf0 / lf1 fifos (fill.512 / pop.576) into ex0..ex5 / ex6..ex1
 restarts per block, the B stream per row pair. C tiles are loaded and stored as accumulator quarters (vlda / vst bm).
 Everything is list-scheduled (dependences with operand cycles, slots and functional-unit stages from
 llvm-aie's AIE2P scheduling model): one segment for the whole call, or a jnz loop over row pairs (--cols).
-The strategy search simulates every strategy and loop body size with sim3.py and keeps the fastest error-free kernel
+The strategy search simulates every strategy and loop body size with sim3 and keeps the fastest error-free kernel
 within --max-bundles; --sim reports its simulation, --obj-asm writes it.
 """
 
@@ -23,7 +24,7 @@ import heapq
 import re
 import sys
 
-from sim3 import Sim
+from .sim3 import Sim
 
 
 def fmt(bd):

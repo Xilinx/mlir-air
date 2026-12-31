@@ -114,7 +114,7 @@ def build(out_dir, desc, seq, window, q0, q1, rows):
     tensors of `rows` rows, into out_dir / name.elf (its kernel objects
     generated in its work directory)."""
     from air.backend.xrt import XRTBackend
-    from air_examples.llms.shared.builders import bfp16_parts as BP
+    from air.generators.assemble import assemble_fa
     from air_examples.llms.shared.builders import flash_attn_bfp16 as FA
 
     out = Path(out_dir).resolve()
@@ -124,7 +124,7 @@ def build(out_dir, desc, seq, window, q0, q1, rows):
     cwd = Path.cwd()
     try:
         os.chdir(work)
-        BP.fa_kernel_object()
+        assemble_fa()
         mod = FA.build_flash_attn_bfp16(
             seq, desc.heads, desc.kv_heads, desc.dh, window, q0, q1, rows
         )

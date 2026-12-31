@@ -21,11 +21,11 @@ Timing: the store slot carries 8 stores of y / y2 and 2 bfp16 conversions per d 
 a block, two blocks (20 cycles) a trip, as the accumulators alternate between blocks. The core's data memory is four
 16 KB banks, and two accesses to one bank in one cycle cost a stall cycle: a load of y shares its cycle with a store of
 y2 or with nothing, and a load of y2 with a store of y, so the loop does not stall when y and y2 are in different banks.
-Ops are listed in program order and placed by sm_gen's list scheduler against the itineraries of itin.py; loopify
+Ops are listed in program order and placed by sm_gen's list scheduler against the itineraries of air.generators.fa.itin; loopify
 folds the periodic part into a zero-overhead loop.
 
 usage: python3 pv_gen.py [--sim] [--object DIR]
-kernel_object(DIR) writes DIR/pv_seed.o (needs Peano): the zero-overhead loop laid out as sm_mk.py lays out the
+kernel_object(DIR) writes DIR/pv_seed.o (needs Peano): the zero-overhead loop laid out as air.generators.fa.sm_mk lays out the
 softmax kernels, starting on a 16-byte boundary with a body a multiple of 16 bytes.
 """
 
@@ -35,16 +35,8 @@ import sys
 
 import numpy as np
 
-sys.path.insert(
-    0,
-    os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "../../shared/kernels_bfp16/fa_gen"
-    ),
-)
-
-import itin  # noqa: E402
-import sm_gen  # noqa: E402
-from sm_gen import (  # noqa: E402
+from air.generators.fa import itin, sm_gen
+from air.generators.fa.sm_gen import (
     Op,
     Sim,
     bf16_bytes,
@@ -68,7 +60,7 @@ from sm_gen import (  # noqa: E402
 )
 
 # Loads and stores with a modifier-register post-increment, from llvm-aie's AIE2PGenSchedule.td
-# (python3 itin.py <llvm-aie>/llvm/lib/Target/AIE/aie2p VLDA_dmx_lda_bm_pstm_nrm VST_dmx_sts_bm_pstm_nrm).
+# (python3 -m air.generators.fa.itin <llvm-aie>/llvm/lib/Target/AIE/aie2p VLDA_dmx_lda_bm_pstm_nrm VST_dmx_sts_bm_pstm_nrm).
 itin.TABLE.setdefault(
     "VLDA_dmx_lda_bm_pstm_nrm",
     (

@@ -6,7 +6,7 @@
 // are 128 elements apart (--cstride, acc's [column block][row block] order), checked by the generator's simulator
 // (every C value against A B, the pointers restored), with the plain layout next to it.
 //
-// RUN: %PYTHON %S/gen/g2.py --m 16 --k 128 --n 64 --half 64 --cstride 128 --bsplit --max-bundles 3000 --sim | FileCheck %s
-// RUN: %PYTHON %S/gen/g2.py --m 16 --k 128 --n 64 --half 64 --cstride 128 --max-bundles 3000 --sim | FileCheck %s
-// RUN: %PYTHON %S/gen/g2.py --m 16 --k 128 --n 64 --half 512 --max-bundles 3000 --sim | FileCheck %s
+// RUN: %PYTHON -m air.generators.g2 --m 16 --k 128 --n 64 --half 64 --cstride 128 --bsplit --max-bundles 3000 --sim | FileCheck %s
+// RUN: %PYTHON -m air.generators.g2 --m 16 --k 128 --n 64 --half 64 --cstride 128 --max-bundles 3000 --sim | FileCheck %s
+// RUN: %PYTHON -m air.generators.g2 --m 16 --k 128 --n 64 --half 512 --max-bundles 3000 --sim | FileCheck %s
 // CHECK: sim gemm_stripe 16x128x64: {{.*}} errors=0
