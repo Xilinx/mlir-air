@@ -30,3 +30,28 @@ extern "C" void gemm_mx_glu(const bfloat16 *gu, bfloat16 *h) {
     }
   }
 }
+
+// gemm_mx_h2mx(c): h bf16 [64][32] -> MXINT8 rows [64][36] (an exponent per 8
+// values, then 8 int8), in place: a pair of rows takes 72 bytes in MXINT8 and
+// 128 in bf16, so the stores never reach rows not yet read.
+extern "C" void gemm_mx_h2mx(int8_t *c) {
+  ::aie::set_rounding(aie::rounding_mode::conv_even);
+  const bfloat16 *h = (const bfloat16 *)c;
+  auto *p = (v64mxint8_ebs8_unaligned *)c;
+  fifo_state_t s;
+  fifo_st_reset(s);
+  for (int r = 0; r < 32; r += 8) {
+    aie::accum<accfloat, 64> a[8];
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 8; k++) {
+      aie::accum<accfloat, 32> lo, hi;
+      lo.from_vector(aie::load_v<32>(h + 64 * (r + k)));
+      hi.from_vector(aie::load_v<32>(h + 64 * (r + k) + 32));
+      a[k] = aie::concat(lo, hi);
+    }
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 8; k++)
+      fifo_st_push_conv_v64mxint8_ebs8(p, a[k], s);
+  }
+  // 2304 bytes are 18 whole 128-byte lines: nothing is left in the store FIFO
+}

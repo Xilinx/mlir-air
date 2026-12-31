@@ -257,12 +257,19 @@ class KConfig:
     PBLK = 64 * 72
 
     @staticmethod
-    def herd(N):
-        """cores (cols, rows) for N columns: the fewest panel passes, then the fewest cores (padding)"""
+    def herd(N, hmx=False):
+        """cores (cols, rows) for N columns: the fewest panel passes, then the fewest cores (padding). hmx: only
+        herds with an even number of rows that need no padding (build_kpass)"""
         np_ = -(-N // 64)
         return min(
-            ((c, r) for c in (1, 2, 3) for r in (1, 2, 4)),
+            (
+                (c, r)
+                for c in (1, 2, 3)
+                for r in (1, 2, 4)
+                if not hmx or (r % 2 == 0 and np_ % (c * r) == 0)
+            ),
             key=lambda cr: (-(-np_ // (cr[0] * cr[1])), cr[0] * cr[1]),
+            default=(1, 2),  # (none fits: build_kpass reports what N needs)
         )
 
     def __init__(self, M, K, N, cols, rows):
@@ -325,7 +332,7 @@ class KConfig:
 
 
 def build_kpass(
-    kc, kernel_o, glu=False, rowmajor=False, hblock=False, ks=None, cmx=False
+    kc, kernel_o, glu=False, rowmajor=False, hblock=False, ks=None, cmx=False, hmx=False
 ):
     """The K passes of one launch: per panel pass (outer loop) its K passes (inner). The partial sums of a panel
     pass stay in each column's memtile, two buffers a core (a pass reads one and writes the other), and go back to
@@ -351,6 +358,12 @@ def build_kpass(
     pdin, pdout = k0 > 0, k1 < kp  # partial sums from / to DDR
     cout = k1 == kp  # this launch writes C
     assert not (cmx and glu), "cmx: C, not h"
+    # hmx: h in MXINT8, in the order a GEMM of K = N / 2 reads its A (XA), so that it can take h as its A. With N a
+    # multiple of 4096 that GEMM's K passes are all 1024 wide, and each 512 columns of h are half of one pass. Padded
+    # columns would become part of its K.
+    assert not hmx or (
+        glu and kc.rows % 2 == 0 and kc.N == kc.N_real and kc.N % 4096 == 0
+    ), "hmx: GLU, even rows, N a multiple of 4096 with no padding"
     mxc = cmx and cout
     pcs = [kc.at(k) for k in range(kp)]
     kinds = [kc.kind(k) for k in range(kp)]
@@ -401,7 +414,7 @@ def build_kpass(
         + 2 * R_ * (PB + PJ)
         + (R_ * PB if pdin else 0)
         + (R_ * (PB + PJ) if pdout or mxc else 0)
-        + (2 * nt * hr * blk if cout and not mxc else 0)
+        + (2 * nt * (R_ * OSZ if hmx else hr * blk) if cout and not mxc else 0)
     )
     # A: a pass's half (M x 144 x its K / 256 bytes) in parts of M x 72 bytes, smaller where the memtile is short.
     # AIR's ping-pong transform makes the ring of two buffers per half four.
@@ -425,7 +438,9 @@ def build_kpass(
     PT_IN = air.tensor([kc.npass, C_, R_, PB], i8, name="PIN") if pdin else None
     OUT = (
         air.tensor(
-            [kc.M * (kc.N * 9 // 8 if cmx else rowb)], i8, name="H" if glu else "C"
+            [kc.M * (kc.N * 9 // 8 if cmx else kc.N * 9 // 16 if hmx else rowb)],
+            i8,
+            name="H" if glu else "C",
         )
         if cout
         else None
@@ -484,8 +499,27 @@ def build_kpass(
                         )
                         l2_c = (
                             [mem([nt, hr, 64, R_ * wb]) for _ in range(2)]
-                            if cout and not mxc
+                            if cout and not mxc and not hmx
                             else None
+                        )
+                        # hmx: a buffer per K chunk of h (64 h columns: cores 2c and 2c + 1), each core's 8 KB
+                        # whole, its h rows (36 bytes in MXINT8) first, so that each buffer is filled by two
+                        # cores and read out in one transfer.
+                        l2_h = (
+                            [
+                                [mem([nt, 2, OSZ]) for _ in range(R_ // 2)]
+                                for _ in range(2)
+                            ]
+                            if hmx
+                            else None
+                        )
+                        # a K chunk of a part: [tile][64 rows][2 cores][36 bytes]
+                        h_chunk = lambda b: BufferSlice(
+                            b,
+                            [coerce_index(0)] * 4,
+                            [nt, 64, 2, 36],
+                            [2 * OSZ, 36, OSZ, 1],
+                            is_view=True,
                         )
                         for j in air.sequential(NPT // 2):
                             for w in range(2):
@@ -526,13 +560,27 @@ def build_kpass(
                                 for f in range(0 if pout else nf):
                                     for y in range(R_):
                                         c_out.get(
-                                            l2_c[f % 2][:, :, :, y * wb : (y + 1) * wb],
+                                            (
+                                                l2_h[f % 2][y // 2][
+                                                    :, y % 2 : y % 2 + 1, :
+                                                ]
+                                                if hmx
+                                                else l2_c[f % 2][
+                                                    :, :, :, y * wb : (y + 1) * wb
+                                                ]
+                                            ),
                                             indices=[x, y],
                                         )
                                     # each part read right after it is written: AIR pairs the locks in this order
-                                    c_l3[f % 2].put(
-                                        l2_c[f % 2][:, 0:1, :, :], indices=[x]
-                                    )
+                                    if hmx:
+                                        for c in range(R_ // 2):
+                                            c_l3[f % 2].put(
+                                                h_chunk(l2_h[f % 2][c]), indices=[x]
+                                            )
+                                    else:
+                                        c_l3[f % 2].put(
+                                            l2_c[f % 2][:, 0:1, :, :], indices=[x]
+                                        )
                         # DDR side, the panel passes unrolled (a loop with several transfers on one channel is not
                         # kept in order). A (x == 0: a broadcast to every column) and the column's B panels per K
                         # pass; the panel pass's output after its reads, so that it does not hold a shim
@@ -572,7 +620,23 @@ def build_kpass(
                             # C (h): each channel's parts f = u, u + 2, ...
                             cb = q * C_ + x
                             for u in range(2 if cout and not mxc else 0):
-                                if blocked:
+                                if hmx:
+                                    # the column's K chunks j0 .. j0 + R / 2 - 1 of the next GEMM's A, a part's
+                                    # chunks in turn, each over the part's tiles
+                                    j0 = cb * R_ // 2
+                                    V = OUT.reshape(
+                                        kc.N // 1024, nf // 2, 2, nt, 8, 4608
+                                    )[
+                                        j0 // 8 : j0 // 8 + 1,
+                                        :,
+                                        u : u + 1,
+                                        :,
+                                        j0 % 8 : j0 % 8 + R_ // 2,
+                                        :,
+                                    ].transpose(
+                                        0, 1, 2, 4, 3, 5
+                                    )
+                                elif blocked:
                                     V = OUT.reshape(nf // 2, 2, nt, ng, blk)[
                                         :, u : u + 1, :, cb : cb + 1, :
                                     ]
@@ -629,6 +693,7 @@ def build_kpass(
                             b_recv = ext("gemm_mx_b_recv", 2)
                             prime = ext("gemm_mx_prime_o", 1)
                             glu_epi = ext("gemm_mx_glu") if glu else None
+                            h2mx = ext("gemm_mx_h2mx") if hmx else None
 
                             def one_pass(k):
                                 pc = pcs[k]
@@ -707,10 +772,14 @@ def build_kpass(
                                                 r0[b], b1, cs, r1[b], c1[prev], skip, rs
                                             )
                                     if prev is not None:
+                                        if hmx:
+                                            h2mx(c1[prev])
                                         c_out.put(c1[prev], indices=[tx, ty])
                                     elif not fuse:
                                         if glu and not pout:
                                             glu_epi(c1[u], c1[u])
+                                            if hmx:
+                                                h2mx(c1[u])
                                         c_out.put(c1[u], indices=[tx, ty])
 
                                 if fuse:
@@ -721,6 +790,8 @@ def build_kpass(
                                             tile(0, 1)
                                     tile(1, 0)
                                     glu_epi(c1[1], c1[1])
+                                    if hmx:
+                                        h2mx(c1[1])
                                     c_out.put(c1[1], indices=[tx, ty])
                                 else:
                                     for i in air.sequential(kc.mt // 2):
@@ -870,15 +941,29 @@ def check_kpass(a, kc, out, acc, slack):
         dh = (
             1.1 * sl[:, :, 0] * np.abs(g[:, :, 1]) + np.abs(sg) * sl[:, :, 1]
         ).reshape(a.M, -1)
-        c = out.view(np.uint16).view(bfloat16).astype(np.float32)
-        if a.hblock:
+        if a.hmx:
+            # [K2 / 512][M / 64][8][64 rows][8 x (exponent, 8 int8)], K2 = N / 2
+            g8 = out.view(np.uint8).reshape(kc.N // 1024, kc.mt, 8, 64, 8, 9)
+            v = (
+                g8[..., 1:].view(np.int8).astype(np.float64)
+                / 64
+                * np.exp2(g8[..., :1].astype(np.float64) - 127)
+            )
+            c = v.transpose(1, 3, 0, 2, 4, 5).reshape(a.M, kc.N // 2)
+            # each value within half an MX step of the bf16 h it comes from
+            dh = dh + np.exp2(g8[..., 0].astype(np.float64) - 134).repeat(
+                8, -1
+            ).transpose(1, 3, 0, 2, 4).reshape(a.M, kc.N // 2)
+        else:
+            c = out.view(np.uint16).view(bfloat16).astype(np.float32)
+        if a.hblock and not a.hmx:
             c = c.reshape(kc.mt, kc.N // (64 * kc.rows), 64, 32 * kc.rows).transpose(
                 0, 2, 1, 3
             )
         c = c.reshape(a.M, -1)
         err = np.abs(c - ref)
         bad = err > np.abs(ref) * 2**-6 + 1e-3 * np.abs(ref).max() + 1.01 * dh
-        what = "h"
+        what = "h (MXINT8)" if a.hmx else "h"
     else:
         c = out.view(np.uint16).view(bfloat16).astype(np.float32)
         if a.rowmajor:
@@ -920,6 +1005,7 @@ def run_kpass(a, kc):
             a.hblock,
             ks=ks,
             cmx=a.cmx,
+            hmx=a.hmx,
         )
         if len(kgs) > 1:
             os.makedirs("g%d" % g, exist_ok=True)
@@ -973,7 +1059,11 @@ def run_kpass(a, kc):
             )
             xa[k, h2, : kc.M * hb] = t.transpose(0, 2, 1, 3).reshape(-1)
     bcat = np.ascontiguousarray(np.concatenate(bbs, 1))
-    nout = kc.M * kc.N * 9 // 8 if a.cmx else kc.M * kc.N * (1 if a.glu else 2)
+    nout = (
+        kc.M * kc.N * 9 // 8
+        if a.cmx
+        else kc.M * kc.N * 9 // 16 if a.hmx else kc.M * kc.N * (1 if a.glu else 2)
+    )
     pt = None  # the partial sums between launches
     for g, (be, f) in enumerate(runs):
         last = g == len(runs) - 1
@@ -1044,12 +1134,17 @@ def main():
         action="store_true",
         help="K passes: C in MXINT8 blocks [M / 64][N / 64][64][72] instead of bf16",
     )
+    p.add_argument(
+        "--hmx",
+        action="store_true",
+        help="with --glu: h in MXINT8, in the A order of a GEMM with K = N / 2 ([K / 512][M / 64][8][64][72])",
+    )
     p.add_argument("-v", "--verbose", action="store_true")
     a = p.parse_args()
     if a.K > KConfig.KP or a.glu or a.cmx:
         # K passes (MXINT8); --cols 0 --rows 0: the herd by N
         assert a.fmt == "mxi", "K passes: MXINT8 (--fmt mxi)"
-        cols, rows = (a.cols, a.rows) if a.cols and a.rows else KConfig.herd(a.N)
+        cols, rows = (a.cols, a.rows) if a.cols and a.rows else KConfig.herd(a.N, a.hmx)
         sys.exit(run_kpass(a, KConfig(a.M, a.K, a.N, cols, rows)))
     c = Config(a.M, a.K, a.N, a.cols, a.rows, a.seg)
     module = build(c, os.path.abspath(a.kernel_o)).build(target="npu3")
