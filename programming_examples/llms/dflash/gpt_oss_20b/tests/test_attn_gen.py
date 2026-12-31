@@ -48,10 +48,52 @@ class Schedules(unittest.TestCase):
                 self.assertEqual([b for b in A.check_blk(*case) if b[1] or b[2]], [])
 
 
+class Glue(unittest.TestCase):
+    """attn16.o's and attn16pre.o's functions against the C++ cores' models"""
+
+    def test_setup_mark_init(self):
+        self.assertEqual(A.sim_a16_small(), [])
+
+    def test_tail(self):
+        # rows in the block's first or second half, straddling it, none (a block before / after P .. P + 7)
+        for pos, blk in (
+            (37, 2),
+            (37, 3),
+            (40, 2),
+            (5, 0),
+            (100, 6),
+            (100, 7),
+            (100, 5),
+            (100, 8),
+        ):
+            with self.subTest(pos=pos, blk=blk):
+                rows, copy = A.sim_a16_tail(0, pos, blk)
+                self.assertEqual((list(rows), list(copy)), ([], []))
+
+    def test_blob(self):
+        for pair in (0, 3):
+            with self.subTest(pair=pair):
+                self.assertEqual(list(A.sim_pre_blob(pair, pair)), [])
+
+    def test_feed(self):
+        q, kv = A.sim_pre_feed()
+        self.assertEqual((list(q), list(kv)), ([], []))
+
+    def test_head(self):
+        for j in (0, 1):
+            with self.subTest(j=j):
+                kn, qb, counted = A.sim_pre_head(j, j)
+                self.assertEqual((list(kn), list(qb), counted), ([], [], True))
+
+    def test_blk_from_its_state(self):
+        bad = A.check_blk(4, 37, 5, st=True)
+        self.assertEqual([b for b in bad if b[1] or b[2]], [])
+
+
 class Branches(unittest.TestCase):
     def test_blk_takes_both_ways_of_the_rescale(self):
         seen = []
-        run = A.blk_run
+        run = A.run_items
 
         def counting(sim, items):
             get = sim.get
@@ -65,11 +107,11 @@ class Branches(unittest.TestCase):
             sim.get = spy
             return run(sim, items)
 
-        A.blk_run = counting
+        A.run_items = counting
         try:
             A.check_blk(0, 40, 0)
         finally:
-            A.blk_run = run
+            A.run_items = run
         self.assertIn(True, seen)
         self.assertIn(False, seen)
 
@@ -116,6 +158,17 @@ class Rules(unittest.TestCase):
             ],
         )
         self.assertGreaterEqual(lines[4:].count("nop"), 6)
+
+    def test_branches_test_a_written_register(self):
+        # a raw jz / jnz names its register as text: the ops before it must write that register
+        for f in A.FUNCS + A.A16_FUNCS + A.PRE_FUNCS:
+            written = set()
+            for it in A.items_of(f):
+                if isinstance(it, list):
+                    written |= {r for op in it for r, _ in op.writes}
+                elif isinstance(it, str) and it.startswith(("jz ", "jnz ")):
+                    with self.subTest(f=f, branch=it):
+                        self.assertIn(it.split()[1].rstrip(","), written)
 
     def test_vsel16_is_not_a_scalar_select(self):
         self.assertEqual(A.vsel16("x0", "x1", "x2", "r18").sem[0], "vsel16")

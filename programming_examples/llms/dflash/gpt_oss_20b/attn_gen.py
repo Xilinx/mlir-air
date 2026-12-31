@@ -28,7 +28,6 @@ from air.generators.fa.sm_gen import (
     bfp16_decode,
     bytes_bf16,
     movxm,
-    movxm_lbl,
     schedule,
     vbcst16,
     vshuffle,
@@ -386,6 +385,31 @@ class AttnSim(P.PlanSim, X.MxSim):
                     d("d"),
                 )
             ]
+        if k == "ldwi":
+            p = int(v["ptr"]) + op.sem[3]
+            return [
+                (
+                    op.sem[1],
+                    int(self.mem[p : p + 4].view(np.int32)[0]) & 0xFFFFFFFF,
+                    d("dst"),
+                )
+            ]
+        if k == "ld128":
+            p = int(v["ptr"]) + op.sem[3]
+            return [
+                (
+                    op.sem[1],
+                    np.concatenate([self.mem[p : p + 16], np.zeros(16, np.uint8)]),
+                    d("dst"),
+                )
+            ]
+        if k == "st128m":
+            p = int(v["ptr"])
+            self.mem[p : p + 16] = np.asarray(v["src"][:16], np.uint8)
+            return [(op.sem[2], p + int(v["mod"]), d("ptr_out"))]
+        if k == "ldxj":
+            p = int(v["ptr"]) + int(v["dj"])
+            return [(op.sem[1], self.mem[p : p + 64].copy(), d("dst"))]
         if k == "clr":
             return [(op.sem[1], np.zeros(256, np.uint8), d("dst"))]
         if k == "st128":
@@ -454,9 +478,10 @@ itin.TABLE.setdefault(
 )
 
 
-def init_items():
-    """p0 = sinks, p1 = m, p2 = y: m[t] = the 8 sinks twice; y = 0"""
+def init_items(entry=()):
+    """p0 = sinks, p1 = m, p2 = y: m[t] = the 8 sinks twice; y = 0. entry: ops first"""
     pre = [
+        *entry,
         movxm("r2", 12, True),
         movxm("r3", 0, True),
         ld_w_i("wl0", "p0", 0),
@@ -1002,12 +1027,12 @@ def _vlda_xi(x, p, imm):
     )
 
 
-def fin_items():
+def fin_items(entry=()):
     offs, cst = exp_consts(-64)
     b_setup, b = fin_b()
     d_setup, d = fin_d()
     return [
-        *schedule(cst + fin_a_ops(offs)),
+        *schedule(list(entry) + cst + fin_a_ops(offs)),
         *schedule(b_setup + P.loop_setup("fb", TOK * QH, KEY)),
         P.Loop(schedule(b), "fb"),
         *schedule(fin_c_ops() + d_setup + P.loop_setup("fd", 8, KEY)),
@@ -1270,9 +1295,10 @@ def q_body():
     return ops
 
 
-def q_items():
-    """p0 = q rows, p1 = rw, p2 = q tiles"""
+def q_items(entry=()):
+    """p0 = q rows, p1 = rw, p2 = q tiles. entry: ops first"""
     pre = [
+        *entry,
         movxm(CFG_Q, 828),
         movxm("r1", 0x3F80),
         movxm("r2", 0x3E00),
@@ -1801,12 +1827,13 @@ def blk_c_ops():
     return ops
 
 
-def blk_items():
+def blk_items(entry=()):
+    """entry: ops first (block, pos, win into r0 .. r2)"""
     offs, cst = exp_consts(-64)
     br = lambda c, lbl: ["%s, #.L%s_%s" % (c, KEY, lbl)] + ["nop"] * 5  # noqa: E731
     lab = lambda lbl: [".p2align 4", ".L%s_%s:" % (KEY, lbl)]  # noqa: E731
     return [
-        *schedule(blk_prep_ops()),
+        *schedule(list(entry) + blk_prep_ops()),
         *br("jnz r20", "blk_end"),
         *schedule(blk_tiles_ops(offs, cst)),
         *lab("tok"),
@@ -1820,8 +1847,8 @@ def blk_items():
     ]
 
 
-def blk_run(sim, items):
-    """runs items on sim, taking the branches"""
+def run_items(sim, items):
+    """runs function() items on sim: branches taken as the registers say, a loop lc times"""
     labels = {
         it[:-1]: i
         for i, it in enumerate(items)
@@ -1830,14 +1857,19 @@ def blk_run(sim, items):
     i, seg = 0, []
     while i < len(items):
         it = items[i]
-        if not isinstance(it, str):
+        if isinstance(it, list):
             seg.append(it)
             i += 1
             continue
         if seg:
             sim.run2(seg)
             seg = []
-        if it.startswith(("jz ", "jnz ")):
+        if isinstance(it, Q.Loop):
+            sim.run2(it.body * int(sim.get("lc")))
+        elif it.startswith("j #"):
+            i = labels[it[3:]]
+            continue
+        elif it.startswith(("jz ", "jnz ")):
             c, rest = it.split(" ", 1)
             reg, lbl = rest.split(", #")
             v = int(sim.get(reg)) & 0xFFFFFFFF
@@ -1849,20 +1881,35 @@ def blk_run(sim, items):
         sim.run2(seg)
 
 
-def sim_blk(qb, kv, m, y, sk, block, pos, win):
-    """att_blk on the simulator: (m, y) after"""
+def sim_blk(qb, kv, m, y, sk, block, pos, win, st=False):
+    """att_blk on the simulator (st: att16_blk, the scalars from its state, which must count the block):
+    (m, y) after"""
     mem = np.zeros(1 << 17, np.uint8)
-    QB, KV, KF, VF, M, Y, SP = 0x1000, 0x4000, 0x6000, 0x7000, 0x8000, 0x9000, 0x1E000
+    QB, KV, KF, VF, M, Y, ST, SP = (
+        0x1000,
+        0x4000,
+        0x6000,
+        0x7000,
+        0x8000,
+        0x9000,
+        0xF000,
+        0x1E000,
+    )
     mem[QB : QB + len(qb)] = np.asarray(qb, np.uint8)
     mem[KV : KV + 4096] = np.asarray(kv).view(np.uint8)
     mem[M : M + 256] = bf16_bytes(m)
     mem[Y : Y + y.size * 4] = np.asarray(y, f32).view(np.uint8)
     regs = dict(p0=QB, p1=KV, p2=KF, p3=VF, p4=M, p6=Y, sp=SP, r0=block, r1=pos, r2=win)
-    blk_run(AttnSim(mem, regs), blk_items())
+    if st:
+        mem[ST : ST + 16] = np.array([pos, win, block, 0], np.int32).view(np.uint8)
+        regs = dict(regs, p7=ST, r0=0, r1=0, r2=0)
+    run_items(AttnSim(mem, regs), blk_items(a16_blk_entry() if st else ()))
+    if st:
+        assert int(mem[ST + S_BLK : ST + S_BLK + 4].view(np.int32)[0]) == block + 1
     return bytes_bf16(mem[M : M + 256]), mem[Y : Y + y.size * 4].view(f32).copy()
 
 
-def check_blk(seed=0, pos=40, win=0, blocks=None):
+def check_blk(seed=0, pos=40, win=0, blocks=None, st=False):
     """sim_blk against att_blk over a case's blocks; the mismatching bytes of m and y"""
     rng = np.random.default_rng(seed)
     qr = bf(rng.normal(0, 2, TOK * QH * DH).astype(f32))
@@ -1889,7 +1936,7 @@ def check_blk(seed=0, pos=40, win=0, blocks=None):
     bad = []
     for b in blocks if blocks is not None else range(nb):
         m, y = att_blk(qb, kv[b], m, y, b, pos, win)
-        sm, sy = sim_blk(qb, kv[b], sm, sy, sk, b, pos, win)
+        sm, sy = sim_blk(qb, kv[b], sm, sy, sk, b, pos, win, st)
         bad.append(
             (
                 b,
@@ -1897,6 +1944,677 @@ def check_blk(seed=0, pos=40, win=0, blocks=None):
                 int((sy.view(np.uint32) != y.view(np.uint32)).sum()),
             )
         )
+    return bad
+
+
+# ---------------------------------------------------------------- attn16 / attn16pre: the cores around att_*
+
+for _k, _v in {
+    "VLDA_128_dmv_lda_w_idx_imm": (
+        "II_VLDA_128_dmv_lda_w_idx_imm",
+        "lda",
+        {"dst": 7, "ptr": 1, "imm": 1},
+        {},
+        [("AGUA__AGI_I", 0), ("DM_ADA", 1), ("QEY_WA_L0_PORT", 6)],
+        5,
+    ),
+    "VLDB_128_idx_imm": (
+        "II_VLDB_128_idx_imm",
+        "ldb",
+        {"dst": 7, "ptr": 1, "imm": 1},
+        {},
+        [("QEY_WB_L0_PORT", 6)],
+        5,
+    ),
+    "VST_128_dmv_sts_w_pstm_nrm": (
+        "II_VST_128_dmv_sts_w_pstm_nrm",
+        "st",
+        {"ptr_out": 1, "src": 1, "ptr": 1, "mod": 1},
+        {},
+        [("QEY_RS_L0_PORT", 0), ("DM_ADS", 1)],
+        5,
+    ),
+    "VLDA_dmx_lda_x_idx": (
+        "II_VLDA_dmx_lda_x_idx",
+        "lda",
+        {"dst": 7, "ptr": 1, "dj": 1},
+        {},
+        [("AGUA__AGI_I", 0), ("DM_ADA", 1), ("QEY_WA_L0_PORT", 6)],
+        5,
+    ),
+}.items():
+    itin.TABLE.setdefault(_k, _v)
+
+
+def lda_i(r, p, imm):
+    return Op(
+        "LDA_dms_lda_idx_imm",
+        f"lda {r}, [{p}, #{imm}]",
+        [(p, "ptr")],
+        [(r, "dst")],
+        ("ldwi", r, p, imm),
+    )
+
+
+def ld128(w, p, imm, unit):
+    """16 bytes into w's low half (unit a or b)"""
+    return Op(
+        "VLDA_128_dmv_lda_w_idx_imm" if unit == "a" else "VLDB_128_idx_imm",
+        f"vld{unit}.128 {w}, [{p}, #{imm}]",
+        [(p, "ptr")],
+        [(w, "dst")],
+        ("ld128", w, p, imm),
+    )
+
+
+def st128_m(w, p, m):
+    return Op(
+        "VST_128_dmv_sts_w_pstm_nrm",
+        f"vst.128 {w}, [{p}], {m}",
+        [(w, "src"), (p, "ptr"), (m, "mod")],
+        [(p, "ptr_out")],
+        ("st128m", w, p),
+    )
+
+
+def vlda_xj(x, p, dj):
+    return Op(
+        "VLDA_dmx_lda_x_idx",
+        f"vlda {x}, [{p}, {dj}]",
+        [(p, "ptr"), (dj, "dj")],
+        [(x, "dst")],
+        ("ldxj", x, p),
+    )
+
+
+def lc_from(r):
+    return Op(
+        "ADD_NC_mv_add_ri",
+        f"add.nc lc, {r}, #0",
+        [(r, "s0")],
+        [("lc", "dst")],
+        ("movp", "lc"),
+    )
+
+
+def runtime_loop(tag, r):
+    """ls / le, and lc = r"""
+    return P.loop_setup(tag, 1, KEY)[:2] + [lc_from(r)]
+
+
+def ptr_plus(p, base, r, m):
+    """p = base + r (bytes)"""
+    return [P.movs(m, r), P.mov_p(p, base), P.padd_m(p, m)]
+
+
+def k(r, v):
+    """r = v"""
+    return movxm(r, v, -32768 <= v < 32768)
+
+
+def br(cond, lbl):
+    """a branch (cond "j": always) and its 5 delay slots"""
+    to = "#.L%s_%s" % (KEY, lbl)
+    return ["j " + to if cond == "j" else "%s, %s" % (cond, to)] + ["nop"] * 5
+
+
+def lab(lbl):
+    return [".p2align 4", ".L%s_%s:" % (KEY, lbl)]
+
+
+# st (int32): pos, win, the next block, whether it is a tail block
+S_P, S_WIN, S_BLK, S_TAIL = 0, 4, 8, 12
+KN_SINKS = 2048  # bytes into kn: the sinks after the new K, V rows
+
+
+def a16_setup_items():
+    """att16_setup(st, pos, win, b0)"""
+    return schedule(
+        [P.st_i("r0", "p0", S_P), P.st_i("r1", "p0", S_WIN), P.st_i("r2", "p0", S_BLK)]
+    )
+
+
+def a16_mark_items():
+    """att16_mark(st): st[S_TAIL] = the next block holds some of keys P .. P + 7"""
+    return schedule(
+        [
+            lda_i("r3", "p0", S_P),
+            lda_i("r4", "p0", S_BLK),
+            k("r5", -4),
+            P.a2("ashl", "r3", "r3", "r5"),
+            P.a2("ge", "r6", "r4", "r3"),
+            P.st_i("r6", "p0", S_TAIL),
+        ]
+    )
+
+
+def a16_tail_items():
+    """att16_tail(kvb, st, kn, w): the new rows of the tokens whose key lands in this block into it, then the
+    block to w"""
+    setup = [
+        lda_i("r4", "p1", S_P),
+        lda_i("r5", "p1", S_BLK),
+        k("r6", 4),
+        P.a2("lshl", "r5", "r5", "r6"),
+        P.a2("sub", "r7", "r4", "r5"),  # D: token t's row j = D + t
+        k("r6", 0),
+        P.a2("sub", "r17", "r6", "r7"),
+        P.a2("lt", "r27", "r17", "r6"),
+        P.sel("r17", "r6", "r17"),  # t0 = max(0, -D)
+        k("r18", 15),
+        P.a2("sub", "r18", "r18", "r7"),
+        k("r6", 7),
+        P.a2("lt", "r27", "r6", "r18"),
+        P.sel("r18", "r6", "r18"),  # t1 = min(7, 15 - D)
+        P.a2("sub", "r20", "r18", "r17"),
+        P.addi("r20", "r20", 1),
+        k("r6", 1),
+        P.a2("lt", "r21", "r20", "r6"),
+        P.a2("add", "r22", "r7", "r17"),  # j of t0
+        k("r6", 7),
+        P.a2("lshl", "r23", "r17", "r6"),
+        *ptr_plus("p4", "p2", "r23", "m0"),  # its K row
+        P.mov_p("p5", "p4"),
+        k("m1", 1024),
+        P.padd_m("p5", "m1"),  # its V row
+        k("m2", 256),
+        k("m3", 128),
+        k("r25", 4),
+        k("r29", -3),
+        k("r30", 10),
+        k("r31", 7),
+        k("r16", 2048),
+        *runtime_loop("tr", "r20"),
+    ]
+    # a token: K row piece d to [d][j], V's to [j / 8][d][j % 8]
+    body = [
+        P.a2("lshl", "r24", "r22", "r25"),
+        *ptr_plus("p6", "p0", "r24", "m4"),
+        P.a2("lshl", "r26", "r22", "r29"),
+        P.a2("lshl", "r26", "r26", "r30"),
+        P.a2("and", "r28", "r22", "r31"),
+        P.a2("lshl", "r28", "r28", "r25"),
+        P.a2("add", "r26", "r26", "r28"),
+        P.a2("add", "r26", "r26", "r16"),
+        *ptr_plus("p7", "p0", "r26", "m5"),
+    ]
+    for d in range(DT):
+        body += [
+            ld128("wl%d" % d, "p4", 16 * d, "ab"[d % 2]),
+            ld128("wh%d" % d, "p5", 16 * d, "ba"[d % 2]),
+        ]
+    body += [st128_m("wl%d" % d, "p6", "m2") for d in range(DT)]
+    body += [st128_m("wh%d" % d, "p7", "m3") for d in range(DT)]
+    body += [P.padd_m("p4", "m3"), P.padd_m("p5", "m3"), P.addi("r22", "r22", 1)]
+    copy = [P.mov_p("p6", "p0"), P.mov_p("p7", "p3"), *P.loop_setup("tc", 8, KEY)]
+    cbody = [sm_gen.vlda_x("x%d" % i, "p6") for i in range(8)]
+    cbody += [sm_gen.vst_x("x%d" % i, "p7") for i in range(8)]
+    return [
+        *schedule(setup),
+        *br("jnz r21", "tail_copy"),
+        P.Loop(schedule(body), "tr"),
+        *lab("tail_copy"),
+        *schedule(copy),
+        P.Loop(schedule(cbody), "tc"),
+    ]
+
+
+def a16_blk_entry():
+    """att16_blk(qb, kvb, kf, vf, m, s, y, st), st in p7: block, pos, win into r0 .. r2; the block counter on"""
+    return [
+        lda_i("r0", "p7", S_BLK),
+        lda_i("r1", "p7", S_P),
+        lda_i("r2", "p7", S_WIN),
+        P.addi("r20", "r0", 1),
+        P.st_i("r20", "p7", S_BLK),
+    ]
+
+
+def pre_init_items():
+    """pre_init(cnt)"""
+    return schedule([k("r3", 0)] + [P.st_i("r3", "p0", 4 * i) for i in range(3)])
+
+
+# pre core state st (bf16 elements): per head j the RoPE rows and q bias at RW + 1024 j, the low limbs of the
+# RoPE rows at LO, the K / V biases' limbs and the sinks at B + 288 j
+PRE_RW, PRE_LO, PRE_B = 0, 2048, 2560
+C_PIECE, C_HEAD, C_UNIT = 0, 4, 8
+
+
+def pre_blob_items():
+    """pre_blob(u, st, cnt, p): unit q of the blobs, [pair][head j][RWS | LB] in 2 KB quarters; the core keeps
+    pair p's"""
+    setup = [
+        lda_i("r3", "p2", C_UNIT),
+        P.addi("r4", "r3", 1),
+        P.st_i("r4", "p2", C_UNIT),
+        k("r5", -2),
+        P.a2("lshl", "r6", "r3", "r5"),
+        P.a2("ne", "r7", "r6", "r0"),  # not this pair's
+        k("r5", 3),
+        P.a2("and", "r16", "r3", "r5"),
+        k("r5", -1),
+        P.a2("lshl", "r16", "r16", "r5"),  # j
+        k("r5", 1),
+        P.a2("and", "r20", "r3", "r5"),  # the second quarter
+        k("r5", 11),
+        P.a2("lshl", "r21", "r16", "r5"),
+        k("r5", 10),
+        P.a2("lshl", "r22", "r20", "r5"),
+        P.a2("add", "r21", "r21", "r22"),
+        *ptr_plus("p4", "p1", "r21", "m0"),  # RW + 1024 j (+ 512)
+        k("r5", 576),
+        P.a2("mul", "r23", "r16", "r5"),
+        k("r5", 2 * PRE_B),
+        P.a2("add", "r23", "r23", "r5"),
+        k("r24", 2 * PRE_LO),
+        P.a2("or", "r27", "r20", "r20"),
+        P.sel("r23", "r23", "r24"),
+        *ptr_plus("p5", "p1", "r23", "m1"),  # B + 288 j, or LO
+    ]
+    cp = lambda dst, n: [  # noqa: E731
+        op
+        for i in range(n)
+        for op in (
+            sm_gen.vlda_x("x%d" % (i % 8), "p0"),
+            sm_gen.vst_x("x%d" % (i % 8), dst),
+        )
+    ]
+    return [
+        *schedule(setup),
+        *br("jnz r7", "blob_end"),
+        *schedule(cp("p4", 16) + cp("p5", 9)),
+        *br("jnz r20", "blob_end"),
+        *schedule(cp("p5", 7)),
+        *lab("blob_end"),
+    ]
+
+
+def pre_feed_items():
+    """pre_feed(fb, qr, kv, cnt): piece i of the pair's QKV rows, f32 [8 tokens][32]: q pieces to bf16 rows,
+    k / v pieces as they are"""
+    setup = [
+        lda_i("r4", "p3", C_PIECE),
+        P.addi("r5", "r4", 1),
+        P.st_i("r5", "p3", C_PIECE),
+        k("r6", 32),
+        P.a2("lt", "r7", "r4", "r6"),
+        k("m0", 1024),
+        k("m1", 256),
+    ]
+    q = [
+        k("r6", -4),
+        P.a2("lshl", "r17", "r4", "r6"),
+        k("r6", 13),
+        P.a2("lshl", "r17", "r17", "r6"),
+        k("r6", 15),
+        P.a2("and", "r18", "r4", "r6"),
+        k("r6", 6),
+        P.a2("lshl", "r18", "r18", "r6"),
+        P.a2("add", "r17", "r17", "r18"),
+        *ptr_plus("p4", "p1", "r17", "m2"),
+    ]
+    for t in range(TOK):
+        dm = "dm%d" % (t % 4)
+        x = "x%d" % (t % 8)
+        q += [
+            sm_gen.vlda_bm("bmll" + dm[2:], "p0"),
+            sm_gen.vlda_bm("bmlh" + dm[2:], "p0"),
+        ]
+        q += [
+            sm_gen.vconv_tox(x, "cml" + dm[2:]),
+            sm_gen.vst_xi(x, "p4", 0),
+            P.padd_m("p4", "m0"),
+        ]
+    kv = [
+        P.addi("r17", "r4", -32),
+        k("r6", 3),
+        P.a2("and", "r17", "r17", "r6"),
+        k("r6", -1),
+        P.a2("lshl", "r18", "r17", "r6"),
+        k("r6", 12),
+        P.a2("lshl", "r18", "r18", "r6"),
+        k("r6", 1),
+        P.a2("and", "r19", "r17", "r6"),
+        k("r6", 7),
+        P.a2("lshl", "r19", "r19", "r6"),
+        P.a2("add", "r18", "r18", "r19"),
+        k("r6", 36),
+        P.a2("ge", "r20", "r4", "r6"),
+        k("r6", 11),
+        P.a2("lshl", "r20", "r20", "r6"),
+        P.a2("add", "r18", "r18", "r20"),
+        *ptr_plus("p5", "p2", "r18", "m2"),
+    ]
+    for t in range(TOK):
+        a, b = "x%d" % (2 * t % 8), "x%d" % (2 * t % 8 + 1)
+        kv += [sm_gen.vlda_x(a, "p0"), sm_gen.vlda_x(b, "p0")]
+        kv += [
+            sm_gen.vst_xi(a, "p5", 0),
+            sm_gen.vst_xi(b, "p5", 64),
+            P.padd_m("p5", "m1"),
+        ]
+    return [
+        *schedule(setup),
+        *br("jz r7", "feed_kv"),
+        *schedule(q),
+        *br("j", "feed_end"),
+        *lab("feed_kv"),
+        *schedule(kv),
+        *lab("feed_end"),
+    ]
+
+
+def pre_head_items():
+    """pre_head(qr, kv, st, qb, kn, cnt): head j = cnt's head count: k + bk, RoPE at P + t, v + bv as bf16
+    rows into kn, then its sinks; then att_q"""
+    ones = "x11"
+    setup = [
+        lda_i("r31", "p5", C_HEAD),
+        P.addi("r4", "r31", 1),
+        P.st_i("r4", "p5", C_HEAD),
+        P.mov_p("r28", "p0"),
+        P.mov_p("r29", "p3"),
+        P.mov_p("r30", "p2"),
+        movxm(CFG_Q, 828),
+        *bcst(ones, "r5", 0x3F80),
+        k("r5", 12),
+        P.a2("lshl", "r6", "r31", "r5"),
+        P.movs("m0", "r6"),
+        P.padd_m("p1", "m0"),  # its k rows
+        P.mov_p("p5", "p1"),
+        k("m1", 2048),
+        P.padd_m("p5", "m1"),  # its v rows
+        k("r5", 576),
+        P.a2("mul", "r6", "r31", "r5"),
+        k("r5", 2 * PRE_B),
+        P.a2("add", "r6", "r6", "r5"),
+        *ptr_plus("p3", "p2", "r6", "m2"),  # its biases' limbs, then sinks
+        k("r5", 11),
+        P.a2("lshl", "r6", "r31", "r5"),
+        *ptr_plus("p6", "p2", "r6", "m3"),  # cos hi; sin hi 512 B on
+        P.mov_p("p7", "p2"),
+        k("m4", 2 * PRE_LO),
+        P.padd_m("p7", "m4"),  # cos lo; sin lo 512 B on
+        P.mov_p("p0", "p4"),
+        k("m5", 1024),
+        P.padd_m("p0", "m5"),  # new V rows
+        k("dj0", 512),
+        k("m6", 128),
+        *P.loop_setup("kr", TOK, KEY),
+    ]
+    X_ = Ring(["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10"])
+    D_ = Ring(["dm0", "dm1", "dm2", "dm3", "dm4"])
+    body = []
+
+    def biased(p, at, nb):
+        """the next 32 f32 of p plus the bias pair (limbs at bias + nb[0], nb[1] bytes), as an accumulator"""
+        dm = D_.get()
+        ops = [sm_gen.vlda_bm("bmll" + dm[2:], p), sm_gen.vlda_bm("bmlh" + dm[2:], p)]
+        for off in nb:
+            b = X_.get()
+            ops += [sm_gen.vldb_xi(b, "p3", off), xx("mac", dm, b, ones, dm)]
+            X_.put(b)
+        return dm, ops
+
+    def split(dm):
+        h, lo = X_.get(), X_.get()
+        ops = [
+            sm_gen.vconv_tox(h, "cml" + dm[2:]),
+            xx("msc", dm, h, ones, dm),
+            sm_gen.vconv_tox(lo, "cml" + dm[2:]),
+        ]
+        D_.put(dm)
+        return h, lo, ops
+
+    dA, o = biased("p1", 0, (0, 128))
+    body += o
+    ah, al, o = split(dA)
+    body += o
+    dB, o = biased("p1", 0, (64, 192))
+    body += o
+    bh, bl, o = split(dB)
+    body += o
+    c, cc, n, nn = X_.get(), X_.get(), X_.get(), X_.get()
+    body += [
+        vlda_xj(n, "p6", "dj0"),
+        sm_gen.vlda_x(c, "p6"),
+        vlda_xj(nn, "p7", "dj0"),
+        sm_gen.vlda_x(cc, "p7"),
+    ]
+    for out, chain in (
+        (
+            0,
+            [
+                ("mul", ah, c),
+                ("mac", ah, cc),
+                ("mac", al, c),
+                ("msc", bh, n),
+                ("msc", bh, nn),
+                ("msc", bl, n),
+            ],
+        ),
+        (
+            64,
+            [
+                ("mul", bh, c),
+                ("mac", bh, cc),
+                ("mac", bl, c),
+                ("mac", ah, n),
+                ("mac", ah, nn),
+                ("mac", al, n),
+            ],
+        ),
+    ):
+        dm = D_.get()
+        for kind, a, b in chain:
+            body += [xx(kind, dm, a, b, None if kind == "mul" else dm)]
+        x = X_.get()
+        body += [sm_gen.vconv_tox(x, "cml" + dm[2:]), sm_gen.vst_xi(x, "p4", out)]
+        X_.put(x)
+        D_.put(dm)
+    X_.put(ah, al, bh, bl, c, cc, n, nn)
+    for h in range(2):
+        dm, o = biased("p5", 0, (256 + 64 * h, 384 + 64 * h))
+        x = X_.get()
+        body += o + [
+            sm_gen.vconv_tox(x, "cml" + dm[2:]),
+            sm_gen.vst_xi(x, "p0", 64 * h),
+        ]
+        X_.put(x)
+        D_.put(dm)
+    body += [P.padd_m("p4", "m6"), P.padd_m("p0", "m6")]
+    # then the sinks, and att_q on head j's rows with its RoPE rows and q bias
+    entry = [
+        k("m0", 512),
+        P.padd_m("p3", "m0"),
+        sm_gen.vldb_xi("x0", "p3", 0),
+        k("m1", 1024),
+        P.padd_m("p4", "m1"),
+        sm_gen.vst_xi("x0", "p4", 0),
+        k("r5", 13),
+        P.a2("lshl", "r6", "r31", "r5"),
+        *ptr_plus("p0", "r28", "r6", "m2"),
+        k("r5", 11),
+        P.a2("lshl", "r6", "r31", "r5"),
+        *ptr_plus("p1", "r30", "r6", "m3"),
+        P.mov_p("p2", "r29"),
+    ]
+    return [*schedule(setup), P.Loop(schedule(body), "kr"), *q_items(entry)]
+
+
+# models of the glue: the C++ cores' arithmetic
+
+
+def pre_head_model(qr, kv, st, j):
+    """qr bf16 bits [2][4096], kv f32 [2][1024], st bf16 bits; -> (kn bf16 bits [1056], qb bytes)"""
+    v = bytes_bf16(np.asarray(st, np.uint16).view(np.uint8))
+    bias = v[PRE_B + 288 * j :][:288]
+    ch, cl = v[PRE_RW + 1024 * j :][:256], v[PRE_LO:][:256]
+    sh, sl = v[PRE_RW + 1024 * j + 256 :][:256], v[PRE_LO + 256 :][:256]
+    kr, vr = kv[j, :512].reshape(TOK, 64), kv[j, 512:].reshape(TOK, 64)
+
+    def biased(x, bh, bl):
+        return hw_mac(hw_mac(np.asarray(x, f32), bh, 1.0), bl, 1.0)
+
+    def split(a):
+        h = bf(a)
+        return h, bf(hw_mac(a, h, 1.0, -1.0))
+
+    kn = np.zeros(1056, f32)
+    for t in range(TOK):
+        ah, al = split(biased(kr[t, :32], bias[:32], bias[64:96]))
+        bh, bl = split(biased(kr[t, 32:], bias[32:64], bias[96:128]))
+        c, cc, n, nn = (r[32 * t :][:32] for r in (ch, cl, sh, sl))
+        lo = hw_mul(ah, c)
+        for a, b, s in (
+            (ah, cc, 1),
+            (al, c, 1),
+            (bh, n, -1),
+            (bh, nn, -1),
+            (bl, n, -1),
+        ):
+            lo = hw_mac(lo, a, b, s)
+        hi = hw_mul(bh, c)
+        for a, b in ((bh, cc), (bl, c), (ah, n), (ah, nn), (al, n)):
+            hi = hw_mac(hi, a, b)
+        kn[64 * t :][:32], kn[64 * t + 32 :][:32] = bf(lo), bf(hi)
+        for h in range(2):
+            kn[512 + 64 * t + 32 * h :][:32] = bf(
+                biased(
+                    vr[t, 32 * h :][:32],
+                    bias[128 + 32 * h :][:32],
+                    bias[192 + 32 * h :][:32],
+                )
+            )
+    kn[1024:] = bias[256:]
+    rw = bf16_bytes(v[PRE_RW + 1024 * j :][:1024])
+    return bf16_bytes(kn).view(np.uint16), att_q(
+        np.asarray(qr[j], np.uint16).view(np.uint8), rw
+    )
+
+
+def sim_pre_head(seed=0, j=1):
+    rng = np.random.default_rng(seed)
+    qr = (
+        bf16_bytes(bf(rng.normal(0, 2, 2 * 4096).astype(f32)))
+        .view(np.uint16)
+        .reshape(2, 4096)
+    )
+    kv = rng.normal(0, 2, (2, 1024)).astype(f32)
+    st = bf16_bytes(bf(rng.normal(0, 0.5, 3200).astype(f32))).view(np.uint16)
+    mem = np.zeros(1 << 17, np.uint8)
+    QR, KV, ST, QB, KN, CN, SP = 0x1000, 0x6000, 0x8000, 0xA000, 0xD000, 0xE000, 0x1E000
+    mem[QR : QR + qr.nbytes] = qr.view(np.uint8).ravel()
+    mem[KV : KV + kv.nbytes] = kv.view(np.uint8).ravel()
+    mem[ST : ST + st.nbytes] = st.view(np.uint8)
+    mem[CN + C_HEAD : CN + C_HEAD + 4] = np.array([j], np.int32).view(np.uint8)
+    run_items(
+        AttnSim(mem, dict(p0=QR, p1=KV, p2=ST, p3=QB, p4=KN, p5=CN, sp=SP)),
+        pre_head_items(),
+    )
+    kn, qb = pre_head_model(qr, kv, st, j)
+    bad_kn = np.flatnonzero(mem[KN : KN + 2112].view(np.uint16) != kn)
+    bad_qb = np.flatnonzero(mem[QB : QB + qb.size] != qb)
+    cnt = int(mem[CN + C_HEAD : CN + C_HEAD + 4].view(np.int32)[0])
+    return bad_kn, bad_qb, cnt == j + 1
+
+
+def sim_pre_feed(seed=0):
+    """all 40 pieces through pre_feed against the C++ placement and rounding"""
+    rng = np.random.default_rng(seed)
+    mem = np.zeros(1 << 17, np.uint8)
+    FB, QR, KV, CN = 0x1000, 0x2000, 0x8000, 0xC000
+    want_q, want_kv = np.zeros(2 * 4096, f32), np.zeros(2 * 1024, f32)
+    items = pre_feed_items()
+    for i in range(40):
+        fb = rng.normal(0, 3, 256).astype(f32)
+        mem[FB : FB + 1024] = fb.view(np.uint8)
+        run_items(AttnSim(mem, dict(p0=FB, p1=QR, p2=KV, p3=CN)), items)
+        if i < 32:
+            base = (i // 16) * 4096 + (i % 16) * 32
+            for t in range(TOK):
+                want_q[base + 512 * t :][:32] = bf(fb[32 * t :][:32])
+        else:
+            rb = (i - 32) % 4
+            base = (rb // 2) * 1024 + (512 if i >= 36 else 0) + (rb % 2) * 32
+            for t in range(TOK):
+                want_kv[base + 64 * t :][:32] = fb[32 * t :][:32]
+    bad_q = np.flatnonzero(
+        mem[QR : QR + 16384].view(np.uint16) != bf16_bytes(want_q).view(np.uint16)
+    )
+    bad_kv = np.flatnonzero(
+        mem[KV : KV + 8192].view(np.uint32) != want_kv.view(np.uint32)
+    )
+    return bad_q, bad_kv
+
+
+def sim_pre_blob(seed=0, pair=2):
+    """the 16 units of 4 pairs through pre_blob; the kept state against the C++ copies"""
+    rng = np.random.default_rng(seed)
+    mem = np.zeros(1 << 17, np.uint8)
+    U, ST, CN = 0x1000, 0x2000, 0x8000
+    want = np.zeros(3200, np.uint16)
+    items = pre_blob_items()
+    for q in range(16):
+        u = rng.integers(0, 1 << 16, 1024, dtype=np.uint16)
+        mem[U : U + 2048] = u.view(np.uint8)
+        run_items(AttnSim(mem, dict(p0=U, p1=ST, p2=CN, r0=pair)), items)
+        if q // 4 == pair:
+            j = (q % 4) // 2
+            if q % 2 == 0:
+                want[PRE_RW + 1024 * j :][:512] = u[:512]
+                want[PRE_LO:][:512] = u[512:]
+            else:
+                want[PRE_RW + 1024 * j + 512 :][:512] = u[:512]
+                want[PRE_B + 288 * j :][:288] = u[512:800]
+    return np.flatnonzero(mem[ST : ST + 6400].view(np.uint16) != want)
+
+
+def sim_a16_tail(seed=0, pos=37, blk=2):
+    """att16_tail against the C++ row placement"""
+    rng = np.random.default_rng(seed)
+    mem = np.zeros(1 << 17, np.uint8)
+    KVB, ST, KN, W = 0x1000, 0x3000, 0x4000, 0x6000
+    kvb = rng.integers(0, 1 << 16, 2048, dtype=np.uint16)
+    kn = rng.integers(0, 1 << 16, 1056, dtype=np.uint16)
+    mem[KVB : KVB + 4096] = kvb.view(np.uint8)
+    mem[KN : KN + 2112] = kn.view(np.uint8)
+    mem[ST : ST + 16] = np.array([pos, 0, blk, 0], np.int32).view(np.uint8)
+    run_items(AttnSim(mem, dict(p0=KVB, p1=ST, p2=KN, p3=W)), a16_tail_items())
+    want = kvb.copy()
+    for t in range(TOK):
+        j = pos + t - 16 * blk
+        if 0 <= j <= 15:
+            for d in range(DT):
+                want[d * 128 + j * 8 :][:8] = kn[64 * t + 8 * d :][:8]
+                want[1024 + (j // 8) * 512 + d * 64 + (j % 8) * 8 :][:8] = kn[
+                    512 + 64 * t + 8 * d :
+                ][:8]
+    got, w = mem[KVB : KVB + 4096].view(np.uint16), mem[W : W + 4096].view(np.uint16)
+    return np.flatnonzero(got != want), np.flatnonzero(w != want)
+
+
+def sim_a16_small():
+    """att16_setup, att16_mark, pre_init"""
+    bad = []
+    for pos, b0 in ((37, 0), (37, 2), (37, 3), (0, 0), (100, 6), (100, 7)):
+        mem = np.zeros(1 << 12, np.uint8)
+        run_items(
+            AttnSim(mem, dict(p0=0x100, r0=pos, r1=128, r2=b0)), a16_setup_items()
+        )
+        run_items(AttnSim(mem, dict(p0=0x100)), a16_mark_items())
+        if list(mem[0x100:0x110].view(np.int32)) != [
+            pos,
+            128,
+            b0,
+            int(b0 >= pos // 16),
+        ]:
+            bad.append((pos, b0))
+    mem = np.full(1 << 12, 0xAB, np.uint8)
+    run_items(AttnSim(mem, dict(p0=0x100)), pre_init_items())
+    if list(mem[0x100:0x10C].view(np.int32)) != [0, 0, 0]:
+        bad.append("pre_init")
     return bad
 
 
@@ -1920,25 +2638,75 @@ ARGS = {
     ),
     # att_init(sinks, m, y)
     "att_init": (3, [], 0),
+    "att16_setup": (4, [], 0),
+    "att16_mark": (1, [], 0),
+    "att16_init": (3, [], 0),
+    "att16_tail": (4, [], 0),
+    # att16_blk(qb, kvb, kf, vf, m, s, y, st): y and st, the 7th and 8th pointers, on the stack
+    "att16_blk": (
+        8,
+        [
+            "mov p6, sp",
+            "movxm m0, #-%d" % (BLK_FRAME + 4),
+            "padda [p6], m0",
+            "lda p7, [p6, #-4]",
+            "lda p6, [p6, #0]",
+        ]
+        + ["nop"] * 7
+        + ["mov crupsmode, #0", "mov crsrsmode, #0"],
+        BLK_FRAME,
+    ),
+    "att16_fin": (4, ["mov crupsmode, #0", "mov crsrsmode, #0"], FIN_FRAME),
+    "pre_init": (1, [], 0),
+    "pre_blob": (4, [], 0),
+    "pre_feed": (4, [], 0),
+    "pre_head": (6, [], Q_FRAME),
     # att_fin(y, m, sinks, ot)
     "att_fin": (4, ["mov crupsmode, #0", "mov crsrsmode, #0"], FIN_FRAME),
 }
 
 
 FUNCS = ("att_q", "att_init", "att_blk", "att_fin")
+A16_FUNCS = (
+    "att16_setup",
+    "att16_mark",
+    "att16_init",
+    "att16_tail",
+    "att16_blk",
+    "att16_fin",
+)
+PRE_FUNCS = ("pre_init", "pre_blob", "pre_feed", "pre_head")
+SCALAR_ONLY = ("att16_setup", "att16_mark", "pre_init")  # no rounding mode to set
+
+
+def items_of(f):
+    sinks = [k("m0", KN_SINKS)]
+    return {
+        "att_q": q_items,
+        "att_init": init_items,
+        "att_blk": blk_items,
+        "att_fin": fin_items,
+        "att16_setup": a16_setup_items,
+        "att16_mark": a16_mark_items,
+        "att16_init": lambda: init_items(sinks + [P.padd_m("p0", "m0")]),
+        "att16_tail": a16_tail_items,
+        "att16_blk": lambda: blk_items(a16_blk_entry()),
+        "att16_fin": lambda: fin_items(sinks + [P.padd_m("p2", "m0")]),
+        "pre_init": pre_init_items,
+        "pre_blob": pre_blob_items,
+        "pre_feed": pre_feed_items,
+        "pre_head": pre_head_items,
+    }[f]()
 
 
 def kernel_object(directory, name="attn_b8", funcs=FUNCS):
     """Writes directory/<name>.o (needs Peano) and returns its path."""
     import subprocess
 
-    items = {
-        "att_q": q_items,
-        "att_init": init_items,
-        "att_blk": blk_items,
-        "att_fin": fin_items,
-    }
-    text = "".join(Q.function(f, items[f](), args=ARGS, key=KEY) for f in funcs)
+    text = "".join(
+        Q.function(f, items_of(f), args=ARGS, key=KEY, rnd=f not in SCALAR_ONLY)
+        for f in funcs
+    )
     src = os.path.join(directory, name + ".s")
     obj = os.path.join(directory, name + ".o")
     with open(src, "w") as f:
@@ -1975,6 +2743,26 @@ def main():
             ("att_fin", sim_fin),
         ]
         for f, run in checks:
+            bad = run()
+            print("sim", f, "OK" if not len(bad) else f"{len(bad)} differ")
+            if len(bad):
+                sys.exit(1)
+        glue = [
+            ("att16 small", sim_a16_small),
+            (
+                "att16_tail",
+                lambda: [
+                    x
+                    for c in ((37, 2), (37, 3), (100, 8))
+                    for x in sim_a16_tail(0, *c)
+                    if len(x)
+                ],
+            ),
+            ("pre_blob", lambda: sim_pre_blob()),
+            ("pre_feed", lambda: [x for x in sim_pre_feed() if len(x)]),
+            ("pre_head", lambda: [x for x in sim_pre_head()[:2] if len(x)]),
+        ]
+        for f, run in glue:
             bad = run()
             print("sim", f, "OK" if not len(bad) else f"{len(bad)} differ")
             if len(bad):

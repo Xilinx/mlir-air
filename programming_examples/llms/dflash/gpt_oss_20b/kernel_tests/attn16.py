@@ -44,8 +44,6 @@
 # column block outermost.
 import argparse
 import json
-import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -83,31 +81,13 @@ KN = 1024 + 32  # new K, V rows, then the sinks
 
 
 def compile_kernels():
+    """q41_b8.o, attn16.o and attn16pre.o in the current directory, from their generators"""
     from q41_b8 import compile_kernel
+    import attn_gen
 
     compile_kernel()
-    peano = os.environ["PEANO_INSTALL_DIR"]
-    inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    for name in ("attn16", "attn16pre"):
-        subprocess.run(
-            [
-                f"{peano}/bin/clang++",
-                "-O2",
-                "-std=c++20",
-                "--target=aie2p-none-unknown-elf",
-                "-DNDEBUG",
-                "-D__AIE_API_AIE_ADF_HPP__",
-                "-Wno-deprecated-declarations",
-                "-Wno-unused-function",
-                f"-I{inc}",
-                f"-I{HERE.parent / 'kernels'}",
-                "-c",
-                str(HERE.parent / "kernels" / f"{name}.cc"),
-                "-o",
-                f"{name}.o",
-            ],
-            check=True,
-        )
+    attn_gen.kernel_object(".", "attn16", attn_gen.A16_FUNCS)
+    attn_gen.kernel_object(".", "attn16pre", attn_gen.PRE_FUNCS)
 
 
 class Array:

@@ -831,10 +831,10 @@ class Loop:
         self.body, self.tag, self.compact = body, tag, compact
 
 
-def function(name, pro, body=None, trips=0, epi=(), args=None, key=KEY):
+def function(name, pro, body=None, trips=0, epi=(), args=None, key=KEY, rnd=True):
     """One generated function for Peano's AIE2P calling convention (pointer arguments in p0..; r8..r15, p6, p7 and
-    lr callee-saved; ret lr has 5 delay slots), crRnd = 12; body, if any, a zero-overhead loop of trips trips, then
-    epi. A str in pro is emitted as it is, a Loop as a zero-overhead loop.
+    lr callee-saved; ret lr has 5 delay slots), crRnd = 12 unless rnd is False (no rounding op); body, if any, a
+    zero-overhead loop of trips trips, then epi. A str in pro is emitted as it is, a Loop as a zero-overhead loop.
     """
     import re as _re
 
@@ -862,7 +862,7 @@ def function(name, pro, body=None, trips=0, epi=(), args=None, key=KEY):
     if frame:
         out += ["paddxm [sp], #%d" % frame]
         out += ["st %s, [sp, #-%d]" % (r, frame - 4 * i) for i, r in enumerate(csr)]
-    out += derive + ["mov crrnd, #12"]
+    out += derive + ["mov crrnd, #12"] * rnd
     # a leaf with nothing to restore returns from inside its last bundles: they are ret's delay slots
     early_ret = not frame and not csr and items and isinstance(items[-1], list)
     if early_ret:
