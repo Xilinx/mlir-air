@@ -595,10 +595,18 @@ static std::optional<SeqArgRule> seqArgRule(Value v) {
   // f(x) = scale * x + addend is what has been applied so far.
   int64_t scale = 1, addend = 0;
   bool floored = false;
+  auto width = [](Type t) -> unsigned {
+    return t.isIndex() ? IndexType::kInternalStorageBitWidth
+                       : t.getIntOrFloatBitWidth();
+  };
   while (Operation *def = v.getDefiningOp()) {
     if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::TruncIOp,
             arith::ExtUIOp, arith::ExtSIOp>(def)) {
-      v = def->getOperand(0);
+      // A narrowing cast would change the value the host computes.
+      Value src = def->getOperand(0);
+      if (width(def->getResult(0).getType()) < width(src.getType()))
+        return std::nullopt;
+      v = src;
       continue;
     }
     if (auto apply = dyn_cast<affine::AffineApplyOp>(def)) {
@@ -647,10 +655,6 @@ static std::optional<SeqArgRule> seqArgRule(Value v) {
       std::optional<G> g = parse(map.getResult(0));
       if (!g)
         return std::nullopt;
-      // floor((s + p) / d) = floor((s + p mod d) / d) + p floordiv d
-      int64_t q = llvm::divideFloorSigned(g->p, g->d);
-      g->b += g->a * q;
-      g->p -= q * g->d;
       addend += scale * g->b;
       scale *= g->a;
       r.pre = g->p;
@@ -659,7 +663,7 @@ static std::optional<SeqArgRule> seqArgRule(Value v) {
       v = apply->getOperand(0);
       continue;
     }
-    if (!isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(def) || floored)
+    if (!isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(def))
       return std::nullopt;
     IntegerAttr c;
     Value lhs = def->getOperand(0), rhs = def->getOperand(1);
@@ -667,6 +671,14 @@ static std::optional<SeqArgRule> seqArgRule(Value v) {
     if (!constOnRight && !matchPattern(lhs, m_Constant(&c)))
       return std::nullopt;
     int64_t k = c.getInt();
+    if (floored) {
+      // Under the floor only x + c folds into the rule, as more of pre.
+      if (isa<arith::MulIOp>(def) || (isa<arith::SubIOp>(def) && !constOnRight))
+        return std::nullopt;
+      r.pre += isa<arith::SubIOp>(def) ? -k : k;
+      v = constOnRight ? lhs : rhs;
+      continue;
+    }
     if (isa<arith::MulIOp>(def)) {
       scale *= k;
     } else if (isa<arith::AddIOp>(def)) {
@@ -683,9 +695,12 @@ static std::optional<SeqArgRule> seqArgRule(Value v) {
   if (!arg || !isa<func::FuncOp, xilinx::AIE::RuntimeSequenceOp>(
                   arg.getOwner()->getParentOp()))
     return std::nullopt;
+  // floor((x + p) / d) = floor((x + p mod d) / d) + p floordiv d
+  int64_t q = llvm::divideFloorSigned(r.pre, r.div);
+  r.pre -= q * r.div;
   r.arg = arg;
   r.scale = scale;
-  r.addend = addend;
+  r.addend = addend + scale * q;
   return r;
 }
 
@@ -7690,21 +7705,27 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           // A full ELF holds no computed BD word: the host writes the
           // length's (and offset's) parameter to the scratchpad.
           if (clOutputElf) {
-            std::optional<SeqArgRule> lr = seqArgRule(issue.getLength());
-            if (!lr || lr->scale <= 0 || lr->addend < 0)
-              return LogicalResult(issue->emitOpError(
-                  "has a host chain's length that a full ELF cannot hold: "
-                  "it must be scale * floor((x + c) / d) + addend in one "
-                  "sequence argument x"));
-            SeqArgRule raw = *lr;
-            raw.scale = 1;
-            raw.addend = 0;
-            StringAttr lp =
-                declareRuleParameter(module, lb, "__air_param_arglen", raw);
             bd.getLenMutable().clear();
-            bd.setStaticLenAttr(lb.getI32IntegerAttr(unit * lr->addend));
-            bd.setLengthParameterAttr(FlatSymbolRefAttr::get(lp));
-            bd.setLengthUnitAttr(lb.getI32IntegerAttr(unit * lr->scale));
+            // (a chain with only a run-time offset has a constant length)
+            if (std::optional<int64_t> c =
+                    getConstantIntValue(issue.getLength())) {
+              bd.setStaticLenAttr(lb.getI32IntegerAttr(unit * *c));
+            } else {
+              std::optional<SeqArgRule> lr = seqArgRule(issue.getLength());
+              if (!lr || lr->scale <= 0 || lr->addend < 0)
+                return LogicalResult(issue->emitOpError(
+                    "has a host chain's length that a full ELF cannot hold: "
+                    "it must be scale * floor((x + c) / d) + addend in one "
+                    "sequence argument x"));
+              SeqArgRule raw = *lr;
+              raw.scale = 1;
+              raw.addend = 0;
+              StringAttr lp =
+                  declareRuleParameter(module, lb, "__air_param_arglen", raw);
+              bd.setStaticLenAttr(lb.getI32IntegerAttr(unit * lr->addend));
+              bd.setLengthParameterAttr(FlatSymbolRefAttr::get(lp));
+              bd.setLengthUnitAttr(lb.getI32IntegerAttr(unit * lr->scale));
+            }
             if (Value off = issue.getOffset()) {
               std::optional<SeqArgRule> orule = seqArgRule(off);
               // A memtile BD's address counts 4-byte words: an offset into
