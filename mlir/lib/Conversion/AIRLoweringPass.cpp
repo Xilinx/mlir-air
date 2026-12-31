@@ -187,21 +187,31 @@ public:
 // (air.herd_params). The same herd in the other funcs' bodies runs on those
 // cores, so it takes the same record.
 static void shareRepeatHerdParams(ModuleOp module) {
-  llvm::DenseMap<std::pair<StringAttr, Attribute>, Attribute> recorded;
-  auto key = [](air::HerdOp h) {
-    return std::make_pair(
-        h->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName()),
-        h->getAttr(air::attrs::HerdRtpIndex));
+  // A herd is the same one in another func when its segment and its own name
+  // (and instance number among herds of that name) match.
+  using Key = std::tuple<StringAttr, StringAttr, Attribute>;
+  auto key = [](air::HerdOp h) -> std::optional<Key> {
+    auto segment = h->getParentOfType<air::SegmentOp>();
+    auto segName = segment ? segment->getAttrOfType<StringAttr>(
+                                 SymbolTable::getSymbolAttrName())
+                           : StringAttr();
+    auto name = h->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
+    if (!segName || !name)
+      return std::nullopt;
+    return Key{segName, name, h->getAttr(air::attrs::HerdRtpIndex)};
   };
+  llvm::DenseMap<Key, Attribute> recorded;
   module.walk([&](air::HerdOp h) {
-    if (auto names = h->getAttr(air::attrs::HerdParams); names && key(h).first)
-      recorded.try_emplace(key(h), names);
+    auto k = key(h);
+    if (auto names = h->getAttr(air::attrs::HerdParams); names && k)
+      recorded.try_emplace(*k, names);
   });
   module.walk([&](air::HerdOp h) {
-    if (h->hasAttr(air::attrs::HerdParams) || !key(h).first)
+    auto k = key(h);
+    if (h->hasAttr(air::attrs::HerdParams) || !k)
       return;
-    if (Attribute names = recorded.lookup(key(h)))
-      h->setAttr(air::attrs::HerdParams, names);
+    if (auto it = recorded.find(*k); it != recorded.end())
+      h->setAttr(air::attrs::HerdParams, it->second);
   });
 }
 
@@ -1644,7 +1654,33 @@ static void deferDeviceToHostDrainWaits(ModuleOp module) {
       if (!queueDepth)
         queueDepth = d.getTargetModel().getDmaTaskQueueDepth();
     });
-    llvm::DenseMap<Attribute, SmallVector<airrt::DmaMemcpyNdOp>> byChannel;
+    // A drain's shim channel, by its allocation: several symbols may name one
+    // channel. (Its symbol, where no device resolves it to one channel.)
+    using Channel = std::tuple<Attribute, int64_t, int64_t>;
+    llvm::DenseMap<Attribute, Channel> channels;
+    auto channelOf = [&](airrt::DmaMemcpyNdOp dma) -> Channel {
+      auto sym = dma->getAttrOfType<FlatSymbolRefAttr>("metadata");
+      if (auto it = channels.find(sym); it != channels.end())
+        return it->second;
+      std::optional<Channel> found;
+      if (sym)
+        module.walk([&](AIE::DeviceOp d) {
+          auto alloc =
+              AIE::ShimDMAAllocationOp::getForSymbol(d, sym.getValue());
+          if (!alloc)
+            return;
+          auto tile = alloc.getTile().getDefiningOp<AIE::TileOp>();
+          Channel c{Attribute(), tile ? tile.colIndex() : -1,
+                    (int64_t)alloc.getChannelIndex()};
+          if (found && *found != c)
+            c = Channel{sym, -1, -1};
+          found = c;
+        });
+      if (!found || std::get<1>(*found) < 0)
+        found = Channel{sym, -1, -1};
+      return channels[sym] = *found;
+    };
+    llvm::DenseMap<Channel, SmallVector<airrt::DmaMemcpyNdOp>> byChannel;
     llvm::SmallSetVector<Value, 8> queueAwaited;
     if (llvm::any_of(window, isInput)) {
       SmallVector<airrt::DmaMemcpyNdOp> drainsSoFar;
@@ -1657,13 +1693,14 @@ static void deferDeviceToHostDrainWaits(ModuleOp module) {
       for (Operation *op : window) {
         auto dma = dyn_cast<airrt::DmaMemcpyNdOp>(op);
         if (dma && isDrain(dma)) {
-          bool paced = dma->hasAttr(air::attrs::PreserveShimDmaOrder);
-          auto &channel = byChannel[dma->getAttr("metadata")];
-          if (paced)
-            channel.push_back(dma);
-          if (paced && queueDepth && channel.size() > queueDepth) {
+          SmallVector<airrt::DmaMemcpyNdOp> *channel = nullptr;
+          if (queueDepth && dma->hasAttr(air::attrs::PreserveShimDmaOrder)) {
+            channel = &byChannel[channelOf(dma)];
+            channel->push_back(dma);
+          }
+          if (channel && channel->size() > queueDepth) {
             Value older =
-                channel[channel.size() - 1 - queueDepth]->getResult(0);
+                (*channel)[channel->size() - 1 - queueDepth]->getResult(0);
             OpBuilder b(op);
             airrt::WaitAllOp::create(b, op->getLoc(), TypeRange{}, older);
             queueAwaited.insert(older);

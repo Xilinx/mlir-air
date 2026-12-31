@@ -10,12 +10,16 @@
 // (cfg_seg {keep}, run_<func> {resident}, td_seg). Those are set up and torn
 // down by control packets: aircc asks aiecc for teardown between
 // configurations, with the overlay's PDI load in the reconfig_init entry. A
-// module of one func keeps the default (ctrl_pkt_configure.mlir).
+// module of one func keeps the default (ctrl_pkt_configure.mlir), and so does
+// a module configured by PDI loads.
 
 // RUN: rm -rf %t && mkdir -p %t
 // RUN: aircc %s --device=npu2 --tmpdir=%t/c --output-format=elf --ctrl-pkt-configure -v > %t/c.log 2>&1 || true
 // RUN: FileCheck %s --input-file=%t/c.log
 // RUN: cat %t/c/npu.*.mlir | FileCheck %s --check-prefix=IR
+// RUN: aircc %s --device=npu2 --tmpdir=%t/e --output-format=elf -v > %t/e.log 2>&1 || true
+// RUN: FileCheck %s --input-file=%t/e.log --check-prefix=PDI
+// RUN: cat %t/e/npu.*.mlir | FileCheck %s --check-prefix=PDI-IR
 
 // CHECK: Running aiecc with options: {{.*}} --load-pdi-to-ctrl-pkt --ctrlpkt-optimize --ctrlpkt-multicast-span=8 --reconfig-teardown --reconfig-init-entry
 // IR: aie.runtime_sequence @cfg_seg(
@@ -24,6 +28,11 @@
 // IR: aie.runtime_sequence @run_copy(
 // IR: } {resident}
 // IR: aie.runtime_sequence @run_copy_again(
+// Configured by PDI loads, the devices keep the plain sequences only.
+// PDI: Running aiecc with options:
+// PDI-NOT: --reconfig-teardown
+// PDI-IR: aie.runtime_sequence @copy_again(
+// PDI-IR-NOT: @cfg_seg
 
 module {
   func.func @copy(%arg0: memref<4096xui8>, %arg1: memref<4096xui8>) {

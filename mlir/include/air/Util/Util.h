@@ -289,8 +289,8 @@ Value resolveBufferRoot(Value v);
 // and ops whose other operand is a constant, walking up through air.execute
 // results and air.hierarchy block arguments to the operands they are tied to.
 // Null otherwise (a loop induction variable, a value of two arguments, ...).
-// With `chain`, the non-cast ops on the way, the one nearest the argument
-// first: replaying them on the argument's value recomputes `v`.
+// With `chain`, the ops on the way, casts included, the one nearest the
+// argument first: replaying them on the argument's value recomputes `v`.
 BlockArgument getScalarSourceArg(Value v,
                                  SmallVectorImpl<Operation *> *chain = nullptr);
 

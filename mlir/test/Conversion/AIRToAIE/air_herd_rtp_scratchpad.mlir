@@ -254,3 +254,29 @@ func.func @two_argument_scalar(%m: i32, %n: i32) {
   }
   return
 }
+
+// -----
+
+// Casts on the way take part as the arithmetic does: a truncation and a zero
+// extension change the value (257 -> 1 here), so the core replays them.
+
+// ELF-LABEL: aie.device
+// ELF: aie.core
+// ELF: %[[P:.*]] = aiex.read_scratchpad_parameter @__air_param_argrtp_0 : i32
+// ELF-NEXT: %[[T:.*]] = arith.trunci %[[P]] : i32 to i8
+// ELF-NEXT: %[[E:.*]] = arith.extui %[[T]] : i8 to i32
+// ELF-NEXT: %[[M:.*]] = arith.muli %[[E]], %{{.*}} : i32
+// ELF: memref.store %[[M]]
+func.func @trunc_ext_scalar(%n: i32) {
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : i32
+  %t = arith.trunci %n : i32 to i8
+  %e = arith.extui %t : i8 to i32
+  %m = arith.muli %e, %c2 : i32
+  air.herd @teh tile(%tx, %ty) in (%sx = %c1, %sy = %c1) args(%a = %m) : i32 attributes {x_loc = 0 : i64, y_loc = 2 : i64} {
+    %b = memref.alloc() : memref<1xi32, 2>
+    %zero = arith.constant 0 : index
+    memref.store %a, %b[%zero] : memref<1xi32, 2>
+  }
+  return
+}

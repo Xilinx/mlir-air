@@ -2444,8 +2444,12 @@ BlockArgument air::getScalarSourceArg(Value v,
     if (!def) {
       auto arg = cast<BlockArgument>(v);
       Operation *owner = arg.getOwner()->getParentOp();
+      bool sequence = isa<func::FuncOp>(owner);
+#ifdef AIR_ENABLE_AIE
       // (a runtime sequence holds the function's body after airrt-to-npu)
-      if (isa<func::FuncOp, AIE::RuntimeSequenceOp>(owner)) {
+      sequence |= isa<AIE::RuntimeSequenceOp>(owner);
+#endif
+      if (sequence) {
         if (chain)
           chain->append(ops.rbegin(), ops.rend());
         return arg;
@@ -2467,6 +2471,7 @@ BlockArgument air::getScalarSourceArg(Value v,
     }
     if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::TruncIOp,
             arith::ExtUIOp, arith::ExtSIOp, arith::BitcastOp>(def)) {
+      ops.push_back(def);
       v = def->getOperand(0);
       continue;
     }

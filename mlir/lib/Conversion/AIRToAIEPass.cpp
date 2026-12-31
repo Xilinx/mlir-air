@@ -297,10 +297,11 @@ static Value castScalarTo(OpBuilder &b, Location loc, Value v, Type ty) {
 }
 
 // Recompute a herd operand in the core from `arg`, the i32 the core read for
-// the function argument it derives from. `chain` holds the arithmetic between
-// the two (getScalarSourceArg, nearest the argument first); each op is cloned
-// with its constant operand, its other operand being the value so far cast to
-// that operand's type. Returns the operand as the i32 an RTP slot holds.
+// the function argument it derives from. `chain` holds the casts and
+// arithmetic between the two (getScalarSourceArg, nearest the argument first);
+// each op is cloned with its constant operand, its other operand being the
+// value so far (cast from the i32 read to the argument's type at the start).
+// Returns the operand as the i32 an RTP slot holds.
 static Value replayScalarChain(OpBuilder &b, Location loc, Value arg,
                                ArrayRef<Operation *> chain) {
   Value cur = arg;

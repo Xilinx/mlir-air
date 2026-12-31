@@ -103,3 +103,26 @@ func.func @shared_second(%arg0: i32) {
   }
   return
 }
+
+// A herd of the same name in a segment of another name is another device's:
+// it takes no record.
+// CHECK-LABEL: func.func @other_segment
+// CHECK: airrt.herd_load "shh"
+// CHECK-NOT: air.herd_params
+// CHECK: return
+func.func @other_segment(%arg0: i32) {
+  air.launch () in () args(%l=%arg0) : i32 {
+    air.segment @otherseg args(%s=%l) : i32 {
+      %c1 = arith.constant 1 : index
+      air.herd @shh tile(%tx, %ty) in (%sx = %c1, %sy = %c1) args(%a = %s) : i32 {
+        %zero = arith.constant 0 : index
+        %dst = memref.alloc() : memref<1xi32, 2>
+        memref.store %a, %dst[%zero] : memref<1xi32, 2>
+        air.herd_terminator
+      }
+      air.segment_terminator
+    }
+    air.launch_terminator
+  }
+  return
+}

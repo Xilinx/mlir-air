@@ -26,21 +26,9 @@
 // CHECK: aiex.run @segment_0_sequence(
 // CHECK: aie.runtime_sequence @op_b(
 // CHECK: aiex.run @segment_0_op_b_sequence(
-// The device both funcs drive can stay configured across their dispatches:
-// configure it and keep it, tear it down, and run each func on it.
-// CHECK: aie.runtime_sequence @cfg_segment_0(
-// CHECK-NEXT: aiex.configure @segment_0 {
-// CHECK-NEXT: } {keep}
-// CHECK: aie.runtime_sequence @td_segment_0() {
-// CHECK-NEXT: aiex.npu.write_teardown @segment_0 {resident}
-// CHECK: aie.runtime_sequence @run_op_a(
-// CHECK-NEXT: aiex.configure @segment_0 {
-// CHECK-NEXT: aiex.run @segment_0_sequence(
-// CHECK: } {resident}
-// CHECK: aie.runtime_sequence @run_op_b(
-// CHECK-NEXT: aiex.configure @segment_0 {
-// CHECK-NEXT: aiex.run @segment_0_op_b_sequence(
-// CHECK: } {resident}
+// The sequences that keep the device configured come with control-packet
+// configuration (air-ctrl-pkt-shim-sharing; aircc/ctrl_pkt_kept_configuration.mlir).
+// CHECK-NOT: @cfg_segment_0
 
 module {
   aie.device(npu2) @segment_0 {

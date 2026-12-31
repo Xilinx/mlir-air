@@ -859,28 +859,31 @@ static void parameterizeRuntimeBD(ModuleOp module, xilinx::AIE::DMABDOp bd) {
       return;
   }
   if (len) {
+    // Under an iteration the length is counted in rows; without a row that
+    // fits, the BD keeps its runtime length (checked before anything changes).
+    std::pair<int64_t, int64_t> rows{0, 0};
+    if (auto it = bd.getIteration()) {
+      auto memTy = dyn_cast<MemRefType>(bd.getBuffer().getType());
+      if (memTy && memTy.hasStaticShape())
+        rows = iterationRows(
+            memTy,
+            xilinx::air::getDmaBdLimits(bd, xilinx::air::MemorySpace::L3), unit,
+            base, bd.getConstantOffset().value_or(0), it->getSize(),
+            it->getStride());
+      if (!rows.second)
+        return;
+    }
     StringAttr lenParam =
         declareBlockArgLengthParameter(module, len, b, unit, base);
     if (!lenParam)
       return;
     bd.getLenMutable().clear();
     bd.setStaticLenAttr(b.getI32IntegerAttr(base));
-    if (auto it = bd.getIteration()) {
-      auto memTy = dyn_cast<MemRefType>(bd.getBuffer().getType());
-      auto [most, row] =
-          memTy && memTy.hasStaticShape()
-              ? iterationRows(memTy,
-                              xilinx::air::getDmaBdLimits(
-                                  bd, xilinx::air::MemorySpace::L3),
-                              unit, base, bd.getConstantOffset().value_or(0),
-                              it->getSize(), it->getStride())
-              : std::make_pair<int64_t, int64_t>(0, 0);
-      if (!row)
-        return;
+    if (rows.second) {
       bd->setAttr(bd.getStaticSizesAttrName(),
-                  b.getDenseI64ArrayAttr({most, row}));
+                  b.getDenseI64ArrayAttr({rows.first, rows.second}));
       bd->setAttr(bd.getStaticStridesAttrName(),
-                  b.getDenseI64ArrayAttr({row, 1}));
+                  b.getDenseI64ArrayAttr({rows.second, 1}));
     }
     bd.setLengthParameterAttr(FlatSymbolRefAttr::get(lenParam));
     bd.setLengthUnitAttr(b.getI32IntegerAttr(unit));
@@ -2651,6 +2654,15 @@ struct HerdLoadToNpuPattern : public OpConversionPattern<airrt::HerdLoadOp> {
                 arg = xilinx::air::getScalarSourceArg(oper);
                 scale = 1;
                 addend = 0;
+                // The cores recompute the operand from one argument; a
+                // sequence passing something else (a constant, say) has no
+                // argument to write the parameter from.
+                if (!arg)
+                  return op->emitOpError("slot ")
+                         << rtp_slot << " is read from scratchpad parameter "
+                         << pname
+                         << ", but this sequence passes it a value not "
+                            "computed from one of its arguments";
               } else {
                 arg = affineInSequenceArg(oper, scale, addend);
               }
@@ -3076,7 +3088,7 @@ struct PendingMainDevice {
 // A host running the device's funcs back to back then configures it once, and
 // switches to another device of the ELF with td_ of the one and cfg_ of the
 // other. Only main sequences consisting of a single configure take part.
-static void addResidentSequences(ModuleOp module) {
+void xilinx::airrt::addResidentSequences(ModuleOp module) {
   AIE::DeviceOp mainDevice;
   for (auto d : module.getOps<AIE::DeviceOp>())
     if (d.getSymName() == "main")
@@ -7244,7 +7256,6 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                               pending.mainSeqName, deviceSequences);
     }
     pendingMainDevices.clear();
-    addResidentSequences(module);
   }
 
   // Clone each device that is reset after a launch, without its runtime
