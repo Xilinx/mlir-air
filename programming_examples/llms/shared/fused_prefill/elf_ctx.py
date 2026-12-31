@@ -156,8 +156,8 @@ class ElfCtx:
                 ps = None  # a sequence without parameters
             if ps is not None:
                 rs = [
-                    (ps.slot(n).index, ps.slot(n).shift, a, sc, ad)
-                    for n, a, sc, ad in self.rules
+                    (ps.slot(n).index, ps.slot(n).shift, a, sc, ad, pre, div)
+                    for n, a, sc, ad, pre, div in self.rules
                     if n in ps.names
                 ]
                 if rs:
@@ -173,10 +173,10 @@ class ElfCtx:
         enc = self.enc[name]
         if enc is None:
             return
-        idx, shift, arg, scale, addend, nw = enc
+        idx, shift, arg, scale, addend, pre, div, nw = enc
         a = np.zeros(max(len(args), int(arg.max()) + 1), np.int64)
         a[: len(args)] = args
-        words = ((scale * a[arg] + addend) << shift) & 0xFFFFFFFF
+        words = ((scale * ((a[arg] + pre) // div) + addend) << shift) & 0xFFFFFFFF
         sp = run.get_ctrl_scratchpad_bo()
         table = np.frombuffer(sp.map(), np.uint32, count=nw)
         table[:] = 0
