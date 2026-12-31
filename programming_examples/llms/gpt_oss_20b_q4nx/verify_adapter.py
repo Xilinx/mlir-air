@@ -5,7 +5,7 @@
 LM head, MXFP4 experts), for accuracy.py and lm_eval_npu.py.
 
 Drives the path `make run` uses (gpt_oss_20b_q4nx_inference.py): a prompt of
-prefill.MIN_PREFILL tokens or more goes through the fused prefill device up
+prefill_fused.MIN_PREFILL tokens or more goes through the fused prefill device up
 to its last token, whose K and V are handed to the 24-layer decode; that last
 token takes a decode step, whose LM head gives the first logits. A shorter
 prompt goes through the decode a token at a time. The fused prefill shares
@@ -196,11 +196,10 @@ class NpuRunner:
             sys.path.insert(0, str(_THIS_DIR))
         import gpt_oss_20b_q4nx_decode as dec
         import gpt_oss_20b_q4nx_weights as gw
-        import prefill
         import prefill_fused
 
         self.g = gw
-        self.min_prefill = prefill.MIN_PREFILL
+        self.min_prefill = prefill_fused.MIN_PREFILL
         # the decode is built for a whole number of 16-token KV blocks
         self.maxl = -(-max_seq // 16) * 16
         build = Path(os.environ.get("GPT_OSS_BUILD_DIR", "build_decode")).resolve()

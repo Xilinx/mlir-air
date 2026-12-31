@@ -19,7 +19,6 @@
 #   make profile         TTFT and decode tok/s, no reference check
 #   make profile-decode  Decode tok/s at each of CONTEXTS (one build each)
 #   make profile-prefill TTFT of a CTX-token prompt
-#   make prefill         The per-op prefill's NPU ops, then it vs the CPU reference
 #   make kernels         Every kernel test
 #   make accuracy        PPL + KL divergence against HF openai/gpt-oss-20b, or
 #                        with ACC_REF=dequant against it with the bundle's
@@ -47,7 +46,8 @@ BUILD_DIR ?= build_decode
 LONG_LEN ?= 128
 
 # The fused prefill build, under the invoking directory; the run prefills on
-# the build in FUSED_PREFILL_DIR, and with FUSED_PREFILL_DIR= on per-op ELFs.
+# the build in FUSED_PREFILL_DIR; with FUSED_PREFILL_DIR= the prompt goes through
+# the decode.
 FUSED_DIR ?= $(CURDIR)/_fused_prefill
 override FUSED_DIR := $(abspath $(FUSED_DIR))
 FUSED_JOBS ?= 4
@@ -58,7 +58,7 @@ export FUSED_PREFILL_DIR
 FUSED_DEP := $(if $(FUSED_PREFILL_DIR),$(abspath $(FUSED_PREFILL_DIR))/manifest.json)
 
 .PHONY: compile compile-fused-prefill run run-long verify profile profile-decode \
-	profile-prefill prefill prefill-fused decode-prefilled bench block kernels \
+	profile-prefill prefill-fused decode-prefilled bench block kernels \
 	clean
 
 compile:
@@ -112,15 +112,6 @@ profile-prefill: $(FUSED_DEP)
 	$(DRIVER) --maxl $$(( ($(CTX) + 31) / 16 * 16 )) --prompt-len $(CTX) \
 		--steps 2 --no-ref --warm --build-dir build_ctx$(CTX)
 
-prefill:
-	$(PYTHON) $(srcdir)/prefill_gemm.py --build-dir build_prefill_ops
-	$(PYTHON) $(srcdir)/prefill_gemm.py --build-dir build_prefill_ops --tm 32 \
-		--max-m 128 --n 3072 --m 128,40
-	$(PYTHON) $(srcdir)/prefill_dequant.py
-	$(PYTHON) $(srcdir)/prefill_attn.py
-	$(PYTHON) $(srcdir)/prefill_attn.py --window 128 --rounds 0,1,3
-	$(PYTHON) $(srcdir)/prefill.py --npu --build-dir build_prefill_ops
-
 bench:
 	$(DRIVER) --maxl $(MAXL) --bench $(BENCH) --build-dir $(BUILD_DIR)
 
@@ -147,5 +138,5 @@ accuracy tasks: $(FUSED_DEP)
 include $(srcdir)/../verify/accuracy.mk
 
 clean:
-	rm -rf $(BUILD_DIR) build_ctx* build_prefill* build_long $(FUSED_DIR) \
+	rm -rf $(BUILD_DIR) build_ctx* build_long $(FUSED_DIR) \
 		first_token.txt air_project *.o *.elf *.xclbin *.bin

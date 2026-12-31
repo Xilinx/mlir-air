@@ -24,7 +24,6 @@ The decode keeps every weight resident, so it needs a memlock limit
 ```bash
 make verify     # MoE block, run, prefill-fused, decode-prefilled, CPU reference vs HF
 make kernels    # every kernel test in kernel_tests/
-make prefill    # per-op prefill ops, then the per-op prefill vs the CPU reference
 make accuracy   # PPL and KL divergence against HF on wikitext-2
 make tasks      # GSM8K / MMLU on the NPU and on HF
 ```
@@ -54,6 +53,5 @@ The decode is this model's own module,
 describes the tile map. The prefill runs on the shared
 [`shared/fused_prefill`](../shared/fused_prefill) device with this model's spec
 in [`fused_spec.py`](fused_spec.py) and driver in
-[`prefill_fused.py`](prefill_fused.py); [`prefill.py`](prefill.py) is the
-per-op prefill. [`gpt_oss_20b_q4nx_inference.py`](gpt_oss_20b_q4nx_inference.py)
+[`prefill_fused.py`](prefill_fused.py). [`gpt_oss_20b_q4nx_inference.py`](gpt_oss_20b_q4nx_inference.py)
 decides how a prompt is prefilled and hands its KV to the decode.
