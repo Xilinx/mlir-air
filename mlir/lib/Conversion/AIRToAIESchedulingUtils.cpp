@@ -282,6 +282,14 @@ bool air::memcpyIMappedToEquivalentBDs(Operation *opA, Operation *opB) {
   // they cannot share a BD.
   if (opA != opB && fillCountsOf(opA) != fillCountsOf(opB))
     return false;
+  // Host-chain transfers with a run-time offset share a BD only when they
+  // come from the same issue: two offsets that look alike statically can
+  // differ at run time.
+  if (opA && opB && opA != opB &&
+      (opA->hasAttr("air.host_chain_offset") ||
+       opB->hasAttr("air.host_chain_offset")) &&
+      opA->getAttr("air.host_chain") != opB->getAttr("air.host_chain"))
+    return false;
   if (auto chanA = dyn_cast_if_present<air::ChannelInterface>(opA))
     if (auto chanB = dyn_cast_if_present<air::ChannelInterface>(opB))
       return chansMappedToEquivalentBDs(chanA, chanB);

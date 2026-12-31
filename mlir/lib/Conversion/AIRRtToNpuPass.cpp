@@ -7371,6 +7371,13 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             return alias->emitOpError(
                 "shares a BD of its host chain with a transfer of another "
                 "run-time length");
+          if (alias && bdIssue &&
+              (bool(alias.getOffset()) != bool(bdIssue.getOffset()) ||
+               (alias.getOffset() &&
+                root(alias.getOffset()) != root(bdIssue.getOffset()))))
+            return alias->emitOpError(
+                "shares a BD of its host chain with a transfer of another "
+                "run-time offset");
         }
       auto instantiate = [&](AIEX::DMAConfigureTaskOp from)
           -> FailureOr<AIEX::DMAConfigureTaskOp> {
@@ -7460,6 +7467,29 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
               arith::ConstantIntOp::create(lb, loc, lb.getI32Type(), unit));
           bd.getLenMutable().assign(len);
           bd.removeStaticLenAttr();
+          // The issue's run-time offset, in elements, adds to the BD's
+          // static offset.
+          if (Value off = issue.getOffset()) {
+            FailureOr<Value> ho = hoist(off, lb, lenMap);
+            if (failed(ho))
+              return LogicalResult(issue->emitOpError(
+                  "has a host chain's offset that is not computed from the "
+                  "sequence's arguments"));
+            Value o = *ho;
+            if (o.getType().isIndex())
+              o = arith::IndexCastOp::create(lb, loc, lb.getI32Type(), o);
+            else if (o.getType() != lb.getI32Type())
+              o = arith::TruncIOp::create(lb, loc, lb.getI32Type(), o);
+            int64_t base = 0;
+            if (auto so = bd.getStaticOffset())
+              base = *so;
+            if (base)
+              o = arith::AddIOp::create(
+                  lb, loc, o,
+                  arith::ConstantIntOp::create(lb, loc, lb.getI32Type(), base));
+            bd.getOffsetMutable().assign(o);
+            bd.removeStaticOffsetAttr();
+          }
           bd->removeAttr("air.host_chain");
         }
         return task;

@@ -2581,16 +2581,98 @@ static LogicalResult splitHostIssued(air::ChannelInterface op,
           "only the outermost size of a transfer can be a run-time value");
     dyn = i;
   }
-  if (dyn < 0)
+  // A run-time offset of an L2 transfer moves to its issue, in elements. An
+  // offset that depends on a loop inside the segment is not a run-time value
+  // and is left as it is. (An L3 offset goes on the shim BD instead.)
+  SmallVector<OpFoldResult> offsets =
+      put ? put.getMixedSrcOffsets() : get.getMixedDstOffsets();
+  auto runTime = [&](OpFoldResult o) {
+    if (getConstantIntValue(o))
+      return false;
+    SmallVector<Value> work{cast<Value>(o)};
+    llvm::SmallPtrSet<Value, 8> seen;
+    while (!work.empty()) {
+      Value v = work.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      if (auto arg = dyn_cast<BlockArgument>(v)) {
+        Operation *owner = arg.getOwner()->getParentOp();
+        if (isa<scf::ForOp, affine::AffineForOp, scf::ParallelOp>(owner) &&
+            seg->isAncestor(owner))
+          return false;
+        continue;
+      }
+      if (Operation *def = v.getDefiningOp())
+        llvm::append_range(work, def->getOperands());
+    }
+    return true;
+  };
+  bool dynOffset = !l3 && llvm::any_of(offsets, runTime);
+  if (dyn < 0 && !dynOffset)
     return success();
   if (static_cast<int64_t>(sizes.size()) != memrefType.getRank())
-    return op->emitOpError("a run-time size needs one size per dimension of "
-                           "the buffer, the largest being the buffer's");
+    return op->emitOpError("a run-time size or offset needs one size per "
+                           "dimension of the buffer, the largest being the "
+                           "buffer's");
   if (l3 && !put)
     return op->emitOpError("the host sets the length of an L3 put, not a get");
 
   OpBuilder lb(op);
-  Value length = cast<Value>(sizes[0]);
+  Value elems;
+  if (dynOffset) {
+    SmallVector<OpFoldResult> strides =
+        put ? put.getMixedSrcStrides() : get.getMixedDstStrides();
+    SmallVector<int64_t> staticOffsets(put ? put.getStaticSrcOffsets()
+                                           : get.getStaticDstOffsets());
+    for (auto [i, off] : llvm::enumerate(offsets)) {
+      if (!runTime(off))
+        continue;
+      std::optional<int64_t> stride = getConstantIntValue(strides[i]);
+      if (!stride)
+        return op->emitOpError("a run-time offset needs static strides");
+      Value term = arith::MulIOp::create(
+          lb, op->getLoc(), cast<Value>(off),
+          arith::ConstantIndexOp::create(lb, op->getLoc(), *stride));
+      elems =
+          elems
+              ? arith::AddIOp::create(lb, op->getLoc(), elems, term).getResult()
+              : term;
+      staticOffsets[i] = 0;
+    }
+    // The transfer keeps the rest of its offset.
+    SmallVector<Value> kept;
+    for (OpFoldResult off : offsets)
+      if (!getConstantIntValue(off) && !runTime(off))
+        kept.push_back(cast<Value>(off));
+    auto offAttr = DenseI64ArrayAttr::get(op->getContext(), staticOffsets);
+    if (put) {
+      put.getDynamicSrcOffsetsMutable().assign(kept);
+      put.setStaticSrcOffsetsAttr(offAttr);
+    } else {
+      get.getDynamicDstOffsetsMutable().assign(kept);
+      get.setStaticDstOffsetsAttr(offAttr);
+    }
+  }
+  // With only the offset run-time, the static outermost size becomes the
+  // issue's length too.
+  Value length =
+      dyn >= 0 ? cast<Value>(sizes[0])
+               : arith::ConstantIndexOp::create(lb, op->getLoc(),
+                                                *getConstantIntValue(sizes[0]))
+                     .getResult();
+  if (dyn < 0) {
+    auto dynSizes =
+        put ? put.getDynamicSrcSizesMutable() : get.getDynamicDstSizesMutable();
+    dynSizes.append(length);
+    SmallVector<int64_t> statics(put ? put.getStaticSrcSizes()
+                                     : get.getStaticDstSizes());
+    statics[0] = ShapedType::kDynamic;
+    auto staticAttr = DenseI64ArrayAttr::get(op->getContext(), statics);
+    if (put)
+      put.setStaticSrcSizesAttr(staticAttr);
+    else
+      get.setStaticDstSizesAttr(staticAttr);
+  }
   // The op keeps the largest size; the host sets the one it runs with.
   auto dynSizes =
       put ? put.getDynamicSrcSizesMutable() : get.getDynamicDstSizesMutable();
@@ -2644,6 +2726,10 @@ static LogicalResult splitHostIssued(air::ChannelInterface op,
       return op->emitOpError("a run-time size of a transfer in a loop of its "
                              "segment must be the same in every trip: it is "
                              "computed in the loop");
+    if (elems && failed(pull(elems)))
+      return op->emitOpError("a run-time offset of a transfer in a loop of "
+                             "its segment must be the same in every trip: it "
+                             "is computed in the loop");
     // Times the transfer runs per dispatch, if loops with run-time trip
     // counts decide it: the product of the trip counts of the loops around
     // it, computed before them (their bounds must not change from trip to
@@ -2684,13 +2770,20 @@ static LogicalResult splitHostIssued(air::ChannelInterface op,
     auto issue = air::ChannelIssueOp::create(
         pre, op->getLoc(), /*async_token=*/Type(), ValueRange{},
         FlatSymbolRefAttr::get(op->getContext(), op.getChanName()), indices,
-        /*offset=*/Value(), map.lookupOrDefault(length), count,
-        pre.getI64IntegerAttr(issueId));
+        elems ? map.lookupOrDefault(elems) : Value(),
+        map.lookupOrDefault(length), count, pre.getI64IntegerAttr(issueId));
     issue->setAttr("air.host_chain", pre.getUnitAttr());
+    // Keeps air-to-aie from folding this transfer's BD into another's.
+    if (elems)
+      op->setAttr("air.host_chain_offset", pre.getUnitAttr());
     issue->setAttr("air.length_bound",
                    pre.getI64IntegerAttr(memrefType.getDimSize(0)));
     return success();
   }
+  if (elems)
+    return op->emitOpError("a run-time offset of an L2 transfer is set by "
+                           "the host only in a host chain (a transfer in a "
+                           "loop of its segment, or sharing its channel)");
   op->setAttr("air.device_issue", lb.getI64IntegerAttr(issueId));
   auto issue = air::ChannelIssueOp::create(
       lb, op->getLoc(), /*async_token=*/Type(), ValueRange{},
