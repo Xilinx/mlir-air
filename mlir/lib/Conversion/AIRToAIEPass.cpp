@@ -2394,10 +2394,12 @@ static LogicalResult lowerCountingTokens(AIE::DeviceOp aie_device,
     };
     for (bool grew = true; grew;) {
       grew = false;
-      for (auto &[token, lock] : lockOf)
+      for (auto &entry : lockOf) {
+        Value token = entry.first;
         if (!fed.contains(token) &&
             llvm::any_of(fed, [&](Value to) { return feeds(token, to); }))
           grew = fed.insert(token).second;
+      }
     }
     auto t =
         bufferAccessOf(chan.getOperation(), aliases, sharedBuffer.getResult());
