@@ -10,9 +10,10 @@
 
 // A runtime number of 16x128 tiles, 8192 elements apart: the task repeats a
 // runtime number of times and the BD's iteration steps each run, wrapping at
-// the most runs the buffer holds (8). A full ELF takes the count from the
-// scratchpad, one less than the argument, bounded by the task's own count.
-// Either way the host keeps the count within the runs the iteration holds.
+// the most runs the buffer holds (8). A full ELF instead takes the runs as
+// the BD's length from the scratchpad, its outermost addressing dimension
+// stepping by the tiles' stride. Either way the host keeps the count within
+// the runs the buffer holds.
 
 // TXN: module attributes {air.ctrl_bounds = array<i64: 1, 1, 0, 8>}
 // TXN-LABEL: aie.runtime_sequence @steps
@@ -20,11 +21,13 @@
 // TXN: aie.dma_bd(%{{.*}} : memref<8x64x128xbf16> offset = 0 len = 2048 sizes = [8, 1, 16, 128] strides = [8192, 8192, 128, 1])
 
 // ELF: module attributes {air.ctrl_bounds = array<i64: 1, 1, 0, 8>}
-// ELF: aiex.scratchpad_parameter @__air_param_argrep_1_x1_m1 : i32
+// ELF: aiex.scratchpad_parameter @__air_param_arglen_1 : i32
 // ELF: aie.runtime_sequence @segment0_sequence
-// ELF: aie.dma_bd(%{{.*}} : memref<8x64x128xbf16> offset = 0 len = 2048 sizes = [8, 1, 16, 128] strides = [8192, 8192, 128, 1])
-// ELF: } {repeat_count = 7 : i32}
-// ELF: aiex.dma_start_task(%{{.*}}) {repeat_parameter = @__air_param_argrep_1_x1_m1}
+// ELF: aie.dma_bd(%{{.*}} : memref<8x64x128xbf16> offset = 0 len = 0 sizes = [8, 16, 128] strides = [8192, 128, 1]) {length_parameter = @__air_param_arglen_1, length_unit = 2048 : i32}
+// ELF-NEXT: aie.end
+// ELF-NEXT: }
+// ELF-NEXT: aiex.dma_start_task(%{{.*}})
+// ELF-NOT: repeat_parameter
 
 module {
   aie.device(npu2) {
@@ -84,7 +87,7 @@ module {
 // -----
 
 // The buffer holds 128 runs, more than a shim BD iterates: the iteration's
-// limit bounds the runtime count.
+// limit bounds the runtime count (also where a full ELF lengthens the BD).
 
 // TXN: module attributes {air.ctrl_bounds = array<i64: 1, 1, 0, 63>}
 // TXN-LABEL: aie.runtime_sequence @many
@@ -92,8 +95,7 @@ module {
 
 // ELF: module attributes {air.ctrl_bounds = array<i64: 1, 1, 0, 63>}
 // ELF: aie.runtime_sequence @segment0_sequence
-// ELF: aie.dma_bd(%{{.*}} : memref<128x64x128xbf16> offset = 0 len = 2048 sizes = [63, 1, 16, 128] strides = [8192, 8192, 128, 1])
-// ELF: } {repeat_count = 62 : i32}
+// ELF: aie.dma_bd(%{{.*}} : memref<128x64x128xbf16> offset = 0 len = 0 sizes = [63, 16, 128] strides = [8192, 128, 1]) {length_parameter = @__air_param_arglen_1, length_unit = 2048 : i32}
 
 module {
   aie.device(npu2) {
@@ -123,10 +125,9 @@ module {
 // TXN: aiex.dma_configure_task_for @airMemcpyId2 repeat
 // TXN: aie.dma_bd(%{{.*}} : memref<8x1x128xi32> offset = 0 len = 64 sizes = [8, 1, 1, 64] strides = [128, 0, 128, 1])
 
-// ELF: aiex.scratchpad_parameter @__air_param_argrep_1_x1_m1 : i32
+// ELF: aiex.scratchpad_parameter @__air_param_arglen_1 : i32
 // ELF: aie.runtime_sequence @segment0_sequence
-// ELF: } {repeat_count = 7 : i32}
-// ELF: aiex.dma_start_task(%{{.*}}) {repeat_parameter = @__air_param_argrep_1_x1_m1}
+// ELF: aie.dma_bd(%{{.*}} : memref<8x1x128xi32> offset = 0 len = 0 sizes = [8, 1, 64] strides = [128, 64, 1]) {length_parameter = @__air_param_arglen_1, length_unit = 64 : i32}
 
 module {
   aie.device(npu2) {
@@ -155,7 +156,7 @@ module {
 // TXN: aie.dma_bd(%{{.*}} : memref<1024xi32> offset = %{{.*}} len = 64 sizes = [7, 1, 1, 64] strides = [128, 128, 128, 1])
 
 // ELF: module attributes {air.ctrl_bounds = array<i64: 1, 1, 0, 7>}
-// ELF: } {repeat_count = 6 : i32}
+// ELF: aie.dma_bd(%{{.*}} : memref<1024xi32> offset = 128 len = 0 sizes = [7, 1, 64] strides = [128, 64, 1]) {length_parameter = @__air_param_arglen_1, length_unit = 64 : i32, offset_parameter = @__air_param_argoff_2}
 
 module {
   aie.device(npu2) {
@@ -212,6 +213,68 @@ module {
       %e = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c4_i64, %n, %c1024_i64], [%c0_i64, %c262144_i64, %c1024_i64, %c1_i64]) {metadata = @airMemcpyId2} : (i32, i64, i64, memref<1048576xbf16>) : !airrt.event
       airrt.wait_all %e
     }
+    return
+  }
+}
+
+// -----
+
+// Runtime-many rows of 9216 i8 at a 36864-byte stride. A row is 2304 words,
+// more than the innermost wrap holds, so a full ELF splits each row into 3 of
+// 768 words; the length parameter then counts whole rows.
+
+// TXN-LABEL: aie.runtime_sequence @long_rows
+// TXN: aiex.dma_configure_task_for @airMemcpyId2 repeat
+
+// ELF: aiex.scratchpad_parameter @__air_param_arglen_1 : i32
+// ELF: aie.runtime_sequence @segment0_sequence
+// ELF: aie.dma_bd(%{{.*}} : memref<589824xi8> offset = 0 len = 0 sizes = [16, 3, 3072] strides = [36864, 3072, 1]) {length_parameter = @__air_param_arglen_1, length_unit = 9216 : i32}
+// ELF-NOT: repeat_parameter
+
+module {
+  aie.device(npu2) {
+    %t = aie.tile(0, 0)
+    aie.shim_dma_allocation @airMemcpyId2(%t, MM2S, 0)
+  } {sym_name = "segment0"}
+  func.func @long_rows(%arg0: memref<589824xi8>, %n: i64) {
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c2_i32 = arith.constant 2 : i32
+    %c9216_i64 = arith.constant 9216 : i64
+    %c36864_i64 = arith.constant 36864 : i64
+    %p = airrt.segment_load "segment0" : i64
+    airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%n, %c1_i64, %c1_i64, %c9216_i64], [%c36864_i64, %c36864_i64, %c9216_i64, %c1_i64]) {metadata = @airMemcpyId2} : (i32, i64, i64, memref<589824xi8>)
+    return
+  }
+}
+
+// -----
+
+// Each run is two 16x128 tiles 8192 elements apart: with the runs' own step
+// that is one dimension more than a BD addresses beside the length, so a full
+// ELF keeps the repeat parameter.
+
+// ELF: aiex.scratchpad_parameter @__air_param_argrep_1_x1_m1 : i32
+// ELF: aie.runtime_sequence @segment0_sequence
+// ELF: aie.dma_bd(%{{.*}} : memref<16x64x128xbf16> offset = 0 len = 4096 sizes = [8, 2, 16, 128] strides = [16384, 8192, 128, 1])
+// ELF: aiex.dma_start_task(%{{.*}}) {repeat_parameter = @__air_param_argrep_1_x1_m1}
+
+module {
+  aie.device(npu2) {
+    %t = aie.tile(0, 0)
+    aie.shim_dma_allocation @airMemcpyId2(%t, MM2S, 0)
+  } {sym_name = "segment0"}
+  func.func @two_tiles(%arg0: memref<16x64x128xbf16>, %n: i64) {
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c2_i64 = arith.constant 2 : i64
+    %c2_i32 = arith.constant 2 : i32
+    %c16_i64 = arith.constant 16 : i64
+    %c128_i64 = arith.constant 128 : i64
+    %c8192_i64 = arith.constant 8192 : i64
+    %c16384_i64 = arith.constant 16384 : i64
+    %p = airrt.segment_load "segment0" : i64
+    airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%n, %c2_i64, %c16_i64, %c128_i64], [%c16384_i64, %c8192_i64, %c128_i64, %c1_i64]) {metadata = @airMemcpyId2} : (i32, i64, i64, memref<16x64x128xbf16>)
     return
   }
 }

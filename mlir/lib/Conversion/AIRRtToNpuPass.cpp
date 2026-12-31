@@ -1851,6 +1851,69 @@ struct DmaToNpuPattern : public OpConversionPattern<airrt::DmaMemcpyNdOp> {
     }
     Value dynOffsetI32 = narrowToI32(addStaticOffset(dynOffset));
 
+    // In a full ELF, a run-time outer size that steps through the buffer is a
+    // length parameter when the runs fit the BD's addressing dimensions: the
+    // outermost one runs as far as the length the host sets. A repeat
+    // parameter restricts which BD id may start the task, and a shim runs out
+    // of those ids with several such tasks in flight.
+    StringAttr stepLenParam, stepOffParam;
+    int64_t stepUnit = 0, stepBase = 0;
+    Value stepOffResidual;
+    SmallVector<AIE::BDDimLayoutAttr> stepDims;
+    if (outputElf && repeatCountVal && !issueBd && !dynLen &&
+        staticStrides[0] != 0 && staticSizes[1] == 1) {
+      ModuleOp module = op->getParentOfType<ModuleOp>();
+      bool ok = true;
+      if (dynOffset && reachesSequenceArg(dynOffset)) {
+        stepOffParam = declareBlockArgOffsetParameter(
+            module, dynOffset, rewriter, stepOffResidual);
+        ok = bool(stepOffParam);
+      }
+      if (ok)
+        stepLenParam = declareBlockArgLengthParameter(
+            module, dynOuterSize, rewriter, stepUnit, stepBase);
+      // The static length is 0; the parameter gives all of it.
+      if (stepLenParam && stepBase == 0) {
+        stepUnit *= transferLen;
+        stepDims.push_back(
+            AIE::BDDimLayoutAttr::get(ctx, staticSizes[0], staticStrides[0]));
+        if (staticSizes[2] > 1) {
+          for (int i = 2; i < 4; i++)
+            stepDims.push_back(AIE::BDDimLayoutAttr::get(ctx, staticSizes[i],
+                                                         staticStrides[i]));
+        } else if (staticStrides[3] == 1) {
+          // One contiguous run per step: split it into rows the innermost
+          // wrap holds.
+          air::DmaBdLimits lim = air::getDmaBdLimits(op, air::MemorySpace::L3);
+          int64_t bits = cast<MemRefType>(op.getMemref().getType())
+                             .getElementTypeBitWidth();
+          int64_t n = staticSizes[3], k = 1;
+          auto fits = [&](int64_t k) {
+            int64_t row = n / k;
+            return n % k == 0 && row * bits % lim.granuleBits == 0 &&
+                   row * bits / lim.granuleBits <= lim.maxWrap &&
+                   k <= lim.maxWrap;
+          };
+          while (k <= n && !fits(k))
+            k++;
+          if (k > n) {
+            stepLenParam = nullptr;
+          } else {
+            stepDims.push_back(AIE::BDDimLayoutAttr::get(ctx, k, n / k));
+            stepDims.push_back(AIE::BDDimLayoutAttr::get(ctx, n / k, 1));
+          }
+        } else {
+          stepLenParam = nullptr;
+        }
+      } else {
+        stepLenParam = nullptr;
+      }
+      if (stepLenParam) {
+        repeatCount = 0;
+        repeatCountVal = Value();
+      }
+    }
+
     // A full ELF has no queue word to compute the count into: the host writes
     // it to the scratchpad, and the task's own count is the most it may be.
     StringAttr repeatParam;
@@ -1930,7 +1993,43 @@ struct DmaToNpuPattern : public OpConversionPattern<airrt::DmaMemcpyNdOp> {
             op->getParentOfType<ModuleOp>(), dynLen, rewriter, lenUnit, lenBase,
             /*atLeastOne=*/iterSize > 1);
     }
-    if (lenParam) {
+    if (stepLenParam) {
+      Value offset = dynOffsetI32;
+      if (stepOffParam)
+        offset = stepOffResidual ? castToI32(rewriter, op.getLoc(),
+                                             addStaticOffset(stepOffResidual))
+                                 : Value();
+      AIE::DMABDOp::create(
+          rewriter, op.getLoc(), memref, offset, /*len=*/Value(),
+          /*static_offset=*/
+          offset ? nullptr : rewriter.getI32IntegerAttr(totalOffset),
+          /*static_len=*/rewriter.getI32IntegerAttr(0),
+          /*sizes=*/ValueRange{}, /*strides=*/ValueRange{},
+          /*static_sizes=*/
+          rewriter.getDenseI64ArrayAttr(llvm::to_vector(
+              llvm::map_range(stepDims,
+                              [](AIE::BDDimLayoutAttr d) {
+                                return static_cast<int64_t>(d.getSize());
+                              }))),
+          /*static_strides=*/
+          rewriter.getDenseI64ArrayAttr(llvm::to_vector(
+              llvm::map_range(stepDims,
+                              [](AIE::BDDimLayoutAttr d) {
+                                return static_cast<int64_t>(d.getStride());
+                              }))),
+          /*pad_dimensions=*/nullptr, /*bd_id_val=*/nullptr,
+          /*bd_id=*/nullptr, pktAttr,
+          /*out_of_order_id=*/nullptr, /*bd_tag=*/nullptr,
+          /*out_of_order_tag=*/nullptr,
+          /*burst_length=*/nullptr, /*axcache=*/nullptr,
+          /*iteration=*/nullptr,
+          stepOffParam ? FlatSymbolRefAttr::get(stepOffParam) : nullptr,
+          /*offset_state_table_idx=*/nullptr,
+          FlatSymbolRefAttr::get(stepLenParam),
+          rewriter.getI32IntegerAttr(stepUnit),
+          /*length_state_table_idx=*/nullptr,
+          /*length_core_encoded=*/nullptr, /*next_bd_id=*/nullptr);
+    } else if (lenParam) {
       Value offset = dynOffsetI32;
       if (offParam)
         offset = castToI32(rewriter, op.getLoc(), addStaticOffset(offResidual));
