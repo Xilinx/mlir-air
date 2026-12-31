@@ -143,6 +143,7 @@ GENERATED = {
     "q41_b8": ["q41_gen.py"],
     "mx_b8": ["mx_gen.py", "q41_gen.py"],
     "plan_b8": ["plan_gen.py", "q41_gen.py"],
+    "attn_b8": ["attn_gen.py", "plan_gen.py", "mx_gen.py", "q41_gen.py"],
 }
 
 

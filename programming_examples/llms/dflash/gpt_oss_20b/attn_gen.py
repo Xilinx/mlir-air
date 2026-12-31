@@ -75,7 +75,12 @@ def bf(a):
 
 
 def tile_bytes(e, m):
-    return np.concatenate([np.concatenate([e[i : i + 1], m[8 * i : 8 * i + 8].view(np.uint8)]) for i in range(8)])
+    return np.concatenate(
+        [
+            np.concatenate([e[i : i + 1], m[8 * i : 8 * i + 8].view(np.uint8)])
+            for i in range(8)
+        ]
+    )
 
 
 def to_bfp(a):
@@ -91,7 +96,9 @@ def split(a):
     """an accumulator (64 f32) as two bfp16 limbs: hi, then lo = bfp16 of mma(a, hi, -I) = a - hi"""
     hb, hv = to_bfp(a)
     he = hb.reshape(8, 9)[:, 0].astype(np.int64)
-    lo = mma(np.asarray(a, f32).reshape(8, 8), hv.reshape(8, 8), NEG_I, he, np.full(8, 133))
+    lo = mma(
+        np.asarray(a, f32).reshape(8, 8), hv.reshape(8, 8), NEG_I, he, np.full(8, 133)
+    )
     lb, lv = to_bfp(lo.reshape(-1))
     return hb, lb, hv, lv
 
@@ -100,7 +107,11 @@ def att_q(qr, rw):
     """qr [8 tok][8 heads][64] bf16, rw -> qb bytes [tok][8 dim tiles][2 limbs][72]"""
     qr = bytes_bf16(np.asarray(qr).view(np.uint8)).reshape(TOK, QH, DH)
     rw = bytes_bf16(np.asarray(rw).view(np.uint8))
-    cos, sin, bq = rw[: TOK * 32].reshape(TOK, 32), rw[TOK * 32 : 2 * TOK * 32].reshape(TOK, 32), rw[2 * TOK * 32 :].reshape(QH, DH)
+    cos, sin, bq = (
+        rw[: TOK * 32].reshape(TOK, 32),
+        rw[TOK * 32 : 2 * TOK * 32].reshape(TOK, 32),
+        rw[2 * TOK * 32 :].reshape(QH, DH),
+    )
     out = []
     for t in range(TOK):
         q = np.zeros((QH, DH), f32)
@@ -126,12 +137,16 @@ RB = f32(12582912.0)
 def mma(acc, a, b, ea=None, eb=None):
     """acc [8][8] f32 + a [8][8] . b [8][8]^T as the bfp16 MAC adds them: the exact product sum and acc each
     rounded (to nearest even) to the grid 24 bits below max(acc's exponent, eA + eB - 253), then the sum to f32.
-    ea, eb: the tiles' exponent bytes (rows of a, rows of b); from the values when not given."""
+    ea, eb: the tiles' exponent bytes (rows of a, rows of b); from the values when not given.
+    """
     a64, b64 = np.asarray(a, np.float64), np.asarray(b, np.float64)
     dot = a64 @ b64.T
     acc = np.asarray(acc, np.float64)
     e_acc = np.where(acc == 0, -(10**6), np.frexp(acc)[1])
-    E = np.maximum(e_acc, np.asarray(ea, np.int64)[:, None] + np.asarray(eb, np.int64)[None, :] - 253)
+    E = np.maximum(
+        e_acc,
+        np.asarray(ea, np.int64)[:, None] + np.asarray(eb, np.int64)[None, :] - 253,
+    )
     grid = np.ldexp(1.0, E - 24)
     s = np.rint(acc / grid) * grid + np.rint(dot / grid) * grid
     return s.astype(f32)
@@ -155,7 +170,9 @@ def exp_bf16(x):
     p = hw_mac(p, one, 1.0)
     p = hw_mac(p, r2, f32(0.2421875))
     p = hw_mac(p, r3, f32(0.054931640625), -1.0)
-    bits = (bf16_bytes(bf(p)).view(np.int16).astype(np.int32) + (n.astype(np.int32) << 7)).astype(np.int16)
+    bits = (
+        bf16_bytes(bf(p)).view(np.int16).astype(np.int32) + (n.astype(np.int32) << 7)
+    ).astype(np.int16)
     return bytes_bf16(bits.view(np.uint8))
 
 
@@ -217,7 +234,11 @@ def att_blk(qb, kv, m, y, block, pos, win):
     if hi7 < 0 or lo0 > 15:
         return m.reshape(-1), y.reshape(-1)
     kb, vb = kvv[: 16 * DH], kvv[16 * DH :]
-    K = {(d, h): split_t(kb[d * 128 + h * 64 :][:64]) for d in range(DT) for h in range(2)}
+    K = {
+        (d, h): split_t(kb[d * 128 + h * 64 :][:64])
+        for d in range(DT)
+        for h in range(2)
+    }
     V = {}
     for d in range(DT):
         for h in range(2):
@@ -232,7 +253,10 @@ def att_blk(qb, kv, m, y, block, pos, win):
             continue
         masked = not (lo <= 0 and hi >= 15)
         qt = qb[t * 2 * DT * 72 :][: 2 * DT * 72]
-        Q = [(T(qt[(2 * d) * 72 :][:72]), T(qt[(2 * d + 1) * 72 :][:72])) for d in range(DT)]
+        Q = [
+            (T(qt[(2 * d) * 72 :][:72]), T(qt[(2 * d + 1) * 72 :][:72]))
+            for d in range(DT)
+        ]
         acc = {k: np.zeros((8, 8), f32) for k in ("l0", "l1", "r0", "r1")}
         for d in range(DT):
             A, Al = Q[d]
@@ -275,7 +299,14 @@ def att_blk(qb, kv, m, y, block, pos, win):
         for d in range(DT):
             a = y[t, d].reshape(8, 8)
             (v0h, v0l), (v1h, v1l) = V[d, 0], V[d, 1]
-            for pa, vt in ((p0h, v0h), (p0h, v0l), (p0l, v0h), (p1h, v1h), (p1h, v1l), (p1l, v1h)):
+            for pa, vt in (
+                (p0h, v0h),
+                (p0h, v0l),
+                (p0l, v0h),
+                (p1h, v1h),
+                (p1h, v1l),
+                (p1l, v1h),
+            ):
                 a = mmaT(a, pa, vt)
             y[t, d] = a.reshape(-1)
         a = y[t, DT].reshape(8, 8)
@@ -324,20 +355,37 @@ class AttnSim(P.PlanSim, X.MxSim):
     def compute(self, op, v):
         k = op.sem[0]
         d = lambda n: op.it["ops"][n]  # noqa: E731
-        f = lambda b: np.frombuffer(np.ascontiguousarray(b).tobytes(), np.float32)  # noqa: E731
+        f = lambda b: np.frombuffer(
+            np.ascontiguousarray(b).tobytes(), np.float32
+        )  # noqa: E731
         bfv = lambda b: bytes_bf16(np.asarray(b, np.uint8))  # noqa: E731
         if k in ("macyy", "mscyy"):
-            r = hw_mac(f(v["acc1"]), bfv(v["s1"]), bfv(v["s2"]), 1.0 if k == "macyy" else -1.0)
+            r = hw_mac(
+                f(v["acc1"]), bfv(v["s1"]), bfv(v["s2"]), 1.0 if k == "macyy" else -1.0
+            )
             return [(op.sem[1], r.view(np.uint8), d("dst"))]
         if k in ("macxx", "mscxx"):
             acc = np.array(v["acc1"], np.uint8)
-            r = hw_mac(f(acc[:128]), bfv(v["s1"][:64]), bfv(v["s2"][:64]), 1.0 if k == "macxx" else -1.0)
+            r = hw_mac(
+                f(acc[:128]),
+                bfv(v["s1"][:64]),
+                bfv(v["s2"][:64]),
+                1.0 if k == "macxx" else -1.0,
+            )
             acc[:128] = r.view(np.uint8)
             return [(op.sem[1], acc, d("dst"))]
         if k == "vsel16":
-            a, b = (np.asarray(v[n][:64], np.uint8).view(np.uint16) for n in ("s1", "s2"))
+            a, b = (
+                np.asarray(v[n][:64], np.uint8).view(np.uint16) for n in ("s1", "s2")
+            )
             m = (int(v["sel"]) >> np.arange(32)) & 1
-            return [(op.sem[1], np.where(m == 1, b, a).astype(np.uint16).view(np.uint8), d("d"))]
+            return [
+                (
+                    op.sem[1],
+                    np.where(m == 1, b, a).astype(np.uint16).view(np.uint8),
+                    d("d"),
+                )
+            ]
         if k == "clr":
             return [(op.sem[1], np.zeros(256, np.uint8), d("dst"))]
         if k == "st128":
@@ -346,7 +394,9 @@ class AttnSim(P.PlanSim, X.MxSim):
             return []
         if k == "mulxx":
             acc = np.zeros(256, np.uint8)
-            acc[:128] = (bfv(v["s1"][:64]) * bfv(v["s2"][:64])).astype(f32).view(np.uint8)
+            acc[:128] = (
+                (bfv(v["s1"][:64]) * bfv(v["s2"][:64])).astype(f32).view(np.uint8)
+            )
             return [(op.sem[1], acc, d("dst"))]
         if k == "fadd":
             a, b = f(v["acc1"]), f(v["acc2"])
@@ -362,10 +412,19 @@ class AttnSim(P.PlanSim, X.MxSim):
         if k == "ldwm":
             p = int(v["ptr"])
             w = int(self.mem[p : p + 4].view(np.uint32)[0])
-            return [(op.sem[1], w, d("dst")), (op.sem[2], p + int(v["mod"]), d("ptr_out"))]
+            return [
+                (op.sem[1], w, d("dst")),
+                (op.sem[2], p + int(v["mod"]), d("ptr_out")),
+            ]
         if k == "eb128r":
             i = int(v["idx"]) & 3
-            return [(op.sem[1], np.tile(np.asarray(v["s1"][16 * i : 16 * i + 16], np.uint8), 4), d("dst"))]
+            return [
+                (
+                    op.sem[1],
+                    np.tile(np.asarray(v["s1"][16 * i : 16 * i + 16], np.uint8), 4),
+                    d("dst"),
+                )
+            ]
         return super().compute(op, v)
 
 
@@ -412,13 +471,22 @@ def init_items():
 
 def sim_init(seed=0):
     rng = np.random.default_rng(seed)
-    sk = np.concatenate([bf16_bytes(rng.standard_normal(8).astype(f32)).view(np.uint16), np.zeros(8, np.uint16)])
+    sk = np.concatenate(
+        [
+            bf16_bytes(rng.standard_normal(8).astype(f32)).view(np.uint16),
+            np.zeros(8, np.uint16),
+        ]
+    )
     mem = np.full(1 << 16, 0xAB, np.uint8)
     S, M, Y = 0x1000, 0x2000, 0x3000
     mem[S : S + 32] = sk.view(np.uint8)
     bundles = []
     for it in init_items():
-        bundles += it.body * (TOK * (DT + 1) * 64 * 4 // 512) if isinstance(it, Q.Loop) else [it]
+        bundles += (
+            it.body * (TOK * (DT + 1) * 64 * 4 // 512)
+            if isinstance(it, Q.Loop)
+            else [it]
+        )
     AttnSim(mem, dict(p0=S, p1=M, p2=Y)).run2(bundles)
     m, y = att_init(sk)
     bad_m = np.flatnonzero(mem[M : M + 256] != bf16_bytes(m))
@@ -525,13 +593,25 @@ def vmov_x(x, bm):
 
 itin.TABLE.setdefault(
     "VMOV_alu_mv_mv_x_eXe_eBM",
-    ("II_VMOV_alu_mv_mv_x_eXe_eBMLL", "mv", {"dst": 2, "src": 1}, {"dst": "MV_Bypass", "src": "NoBypass"}, [], None),
+    (
+        "II_VMOV_alu_mv_mv_x_eXe_eBMLL",
+        "mv",
+        {"dst": 2, "src": 1},
+        {"dst": "MV_Bypass", "src": "NoBypass"},
+        [],
+        None,
+    ),
 )
 
 
 def shift_ops(t0, t1):
     """s0 = 7, s1 = 0: exp_ops' upshift; t0, t1 scalar temps"""
-    return [movxm(t0, 7, True), movxm(t1, 0, True), P.mov_p("s0", t0), P.mov_p("s1", t1)]
+    return [
+        movxm(t0, 7, True),
+        movxm(t1, 0, True),
+        P.mov_p("s0", t0),
+        P.mov_p("s1", t1),
+    ]
 
 
 def exp_ops(offs, x, ones, k, n, r, r2, dmA, dmB, modes):
@@ -544,7 +624,10 @@ def exp_ops(offs, x, ones, k, n, r, r2, dmA, dmB, modes):
 
     def conv(y, dm):
         a, b = sm_gen.yx(y)
-        return [sm_gen.vconv_tox(a, "cml" + dm[2:]), sm_gen.vconv_tox(b, "cmh" + dm[2:])]
+        return [
+            sm_gen.vconv_tox(a, "cml" + dm[2:]),
+            sm_gen.vconv_tox(b, "cmh" + dm[2:]),
+        ]
 
     na, nb = sm_gen.yx(n)
     bm = Q.bm4(dmA)
@@ -575,8 +658,17 @@ def sim_exp(seed=0):
     rng = np.random.default_rng(seed)
     x = bf(rng.uniform(-87, 88, 64).astype(f32))
     offs, cst = exp_consts(-64)
-    ops = cst + shift_ops("r12", "r13") + [movxm(CFG_BF, 828), movxm("r6", 0x3F80), movxm("r7", 2, True)]
-    ops += [vbcst16("x10", "r6"), vbcst16("x11", "r6"), Q.ld_sp("x0", -1024), Q.ld_sp("x1", -960)]
+    ops = (
+        cst
+        + shift_ops("r12", "r13")
+        + [movxm(CFG_BF, 828), movxm("r6", 0x3F80), movxm("r7", 2, True)]
+    )
+    ops += [
+        vbcst16("x10", "r6"),
+        vbcst16("x11", "r6"),
+        Q.ld_sp("x0", -1024),
+        Q.ld_sp("x1", -960),
+    ]
     ops += exp_ops(offs, "y0", "y5", "y1", "y2", "y3", "y4", "dm1", "dm2", "r7")
     ops += [Q.st_sp("x6", -1024), Q.st_sp("x7", -960)]
     mem = np.zeros(1 << 16, np.uint8)
@@ -595,9 +687,25 @@ for _k, _v in {
         "lda",
         {"dst": 7, "ptr_out": 1, "ptr": 1, "mod": 1},
         {},
-        [("AGUA__AGI_I", 0), ("AGUA__AGU_C1", 0), ("AGUA__AG_P", 0), ("M_RA_PORT", 0), ("DM_ADA", 1)]
-        + [(port, 6) for port in ("DC_WM_PORT", "DJ_WM_PORT", "DN_WM_PORT", "M_WM_PORT", "P_WM_PORT", "QEY_WA_L0_PORT",
-                                  "R_WA_PORT")],
+        [
+            ("AGUA__AGI_I", 0),
+            ("AGUA__AGU_C1", 0),
+            ("AGUA__AG_P", 0),
+            ("M_RA_PORT", 0),
+            ("DM_ADA", 1),
+        ]
+        + [
+            (port, 6)
+            for port in (
+                "DC_WM_PORT",
+                "DJ_WM_PORT",
+                "DN_WM_PORT",
+                "M_WM_PORT",
+                "P_WM_PORT",
+                "QEY_WA_L0_PORT",
+                "R_WA_PORT",
+            )
+        ],
         5,
     ),
     "VEXTBCST_128_vec_extract_broadcast_r": (
@@ -807,14 +915,32 @@ def fin_d():
         P.padd_m("p7", "m5"),
         Q.vlda_xp("x5", "p7"),
         a2("mul", "r29", "r25", "r18"),
-        Q.Op("MOV_alu_mv_mv_mv_e_mv_r_to_el", "mov el5, r29", [("r29", "src"), ("e5", "old")], [("e5", "dst")], ("eseth", 5, "l")),
-        Q.Op("MOV_alu_mv_mv_mv_e_mv_r_to_eh", "mov eh5, r29", [("r29", "src"), ("e5", "old")], [("e5", "dst")], ("eseth", 5, "h")),
+        Q.Op(
+            "MOV_alu_mv_mv_mv_e_mv_r_to_el",
+            "mov el5, r29",
+            [("r29", "src"), ("e5", "old")],
+            [("e5", "dst")],
+            ("eseth", 5, "l"),
+        ),
+        Q.Op(
+            "MOV_alu_mv_mv_mv_e_mv_r_to_eh",
+            "mov eh5, r29",
+            [("r29", "src"), ("e5", "old")],
+            [("e5", "dst")],
+            ("eseth", 5, "h"),
+        ),
         P.addi("r12", "r12", 1),
     ]
     for op in body[-3:-1]:
         op.it = dict(op.it, ops=dict(op.it["ops"], old=1))
     for hh, idx in ((0, "r23"), (1, "r24")):
-        body += [Q.vlda_xi("x2", "p4", 0) if hasattr(Q, "vlda_xi") else _vlda_xi("x2", "p4", 0)]
+        body += [
+            (
+                Q.vlda_xi("x2", "p4", 0)
+                if hasattr(Q, "vlda_xi")
+                else _vlda_xi("x2", "p4", 0)
+            )
+        ]
         body += [vextbcst128_r("x0", "x2", idx), vextbcst128_r("x1", "x2", idx)]
         body += [vshuffle("x8", "x0", "x1", "r2"), vshuffle("x9", "x0", "x1", "r3")]
         body += [_vlda_xi("x2", "p4", -128)]
@@ -830,8 +956,15 @@ def fin_d():
             body += [sm_gen.vconv_tox("x2", "cml1"), sm_gen.vconv_tox("x3", "cmh1")]
             body += [msc("dm2", "dm1", "y1", "y5")]
             body += [sm_gen.vconv_tox("x0", "cml2"), sm_gen.vconv_tox("x1", "cmh2")]
-            body += [yy("dm3", "y1", "y4"), mac("dm3", "dm3", "y0", "y4"), mac("dm3", "dm3", "y1", "y3")]
-            body += [sm_gen.vconv_bfp("ex4", "dm3"), sm_gen.vmac_bfp("dm4", "dm3", "ex4", "ex5", "r11")]
+            body += [
+                yy("dm3", "y1", "y4"),
+                mac("dm3", "dm3", "y0", "y4"),
+                mac("dm3", "dm3", "y1", "y3"),
+            ]
+            body += [
+                sm_gen.vconv_bfp("ex4", "dm3"),
+                sm_gen.vmac_bfp("dm4", "dm3", "ex4", "ex5", "r11"),
+            ]
             body += [P.push_conv("dm4"), P.flush_conv()]
     setup = [
         movxm(CFG_BF, 828),
@@ -898,8 +1031,15 @@ def fin_inputs(seed=0):
     y = (rng.standard_normal((TOK, DT + 1, 64)) * 3).astype(f32)
     den = np.abs(rng.standard_normal((TOK, QH)) * 4 + 1).astype(f32)
     y[:, DT] = np.repeat(den, 8, axis=1)
-    sk = np.concatenate([bf16_bytes(rng.normal(0, 2, 8).astype(f32)).view(np.uint16), np.zeros(8, np.uint16)])
-    m = np.tile(np.concatenate([bf(rng.normal(0, 3, 8).astype(f32)), np.zeros(8, f32)]), TOK).astype(f32)
+    sk = np.concatenate(
+        [
+            bf16_bytes(rng.normal(0, 2, 8).astype(f32)).view(np.uint16),
+            np.zeros(8, np.uint16),
+        ]
+    )
+    m = np.tile(
+        np.concatenate([bf(rng.normal(0, 3, 8).astype(f32)), np.zeros(8, f32)]), TOK
+    ).astype(f32)
     return y.reshape(-1), m, sk
 
 
@@ -930,8 +1070,22 @@ for _k, _v in {
     "VMSC_f_vmac_bf_vmul_bf_core_X_X": (
         "II_VMSC_f_vmac_bf_vmul_bf_core_X_X",
         "vec",
-        {"dst": 6, "acc1": 4, "s1": 1, "s2": 1, "acc": 1, "srFPFlags": 7, "crFPMask": 7},
-        {"dst": "NoBypass", "acc1": "VEC_Bypass", "s1": "NoBypass", "s2": "NoBypass", "acc": "NoBypass"},
+        {
+            "dst": 6,
+            "acc1": 4,
+            "s1": 1,
+            "s2": 1,
+            "acc": 1,
+            "srFPFlags": 7,
+            "crFPMask": 7,
+        },
+        {
+            "dst": "NoBypass",
+            "acc1": "VEC_Bypass",
+            "s1": "NoBypass",
+            "s2": "NoBypass",
+            "acc": "NoBypass",
+        },
         [],
         None,
     ),
@@ -949,17 +1103,51 @@ for _k, _v in {
 
 def xx(kind, d, s1, s2, acc=None):
     """32-lane bf16 mul / mac / msc into d's low half"""
-    name = {"mul": "VMUL_f_vmul_bf_vmul_bf_core_X_X", "mac": "VMAC_f_vmac_bf_vmul_bf_core_X_X",
-            "msc": "VMSC_f_vmac_bf_vmul_bf_core_X_X"}[kind]
+    name = {
+        "mul": "VMUL_f_vmul_bf_vmul_bf_core_X_X",
+        "mac": "VMAC_f_vmac_bf_vmul_bf_core_X_X",
+        "msc": "VMSC_f_vmac_bf_vmul_bf_core_X_X",
+    }[kind]
     if kind == "mul":
-        return Op(name, f"vmul.f {d}, {s1}, {s2}, {CFG_Q}", [(s1, "s1"), (s2, "s2"), (CFG_Q, "acc")], [(d, "dst")],
-                  ("mulxx", d, s1, s2))
-    return Op(name, f"v{kind}.f {d}, {acc}, {s1}, {s2}, {CFG_Q}",
-              [(acc, "acc1"), (s1, "s1"), (s2, "s2"), (CFG_Q, "acc")], [(d, "dst")], (kind + "xx", d, acc, s1, s2))
+        return Op(
+            name,
+            f"vmul.f {d}, {s1}, {s2}, {CFG_Q}",
+            [(s1, "s1"), (s2, "s2"), (CFG_Q, "acc")],
+            [(d, "dst")],
+            ("mulxx", d, s1, s2),
+        )
+    return Op(
+        name,
+        f"v{kind}.f {d}, {acc}, {s1}, {s2}, {CFG_Q}",
+        [(acc, "acc1"), (s1, "s1"), (s2, "s2"), (CFG_Q, "acc")],
+        [(d, "dst")],
+        (kind + "xx", d, acc, s1, s2),
+    )
 
 
 def ldb_w_i(w, p, imm):
-    return Op("VLDB_dmw_ldb_idx_imm", f"vldb {w}, [{p}, #{imm}]", [(p, "ptr")], [(w, "dst")], ("ldw32i", w, p, imm))
+    return Op(
+        "VLDB_dmw_ldb_idx_imm",
+        f"vldb {w}, [{p}, #{imm}]",
+        [(p, "ptr")],
+        [(w, "dst")],
+        ("ldw32i", w, p, imm),
+    )
+
+
+CFG_B = "r5"  # 780: bfp16 MAC
+
+
+def split_push(ex, dm, dlo):
+    """dm's f32 tile as two bfp16 limbs into the push stream (hi = bfp16(dm), lo = bfp16(dm - hi))"""
+    return [
+        sm_gen.vconv_bfp(ex, dm),
+        sm_gen.vmac_bfp(dlo, dm, ex, "ex4", CFG_B),
+        sm_gen.push(ex),
+        sm_gen.flush(),
+        P.push_conv(dlo),
+        P.flush_conv(),
+    ]
 
 
 Q_SPILL = -64  # h' spills, 8 x below it
@@ -1000,17 +1188,19 @@ def q_body():
         D.put(dm)
         return x, [sm_gen.vconv_tox(x, "cml" + dm[2:])]
 
-    def tiles(src, stores):
+    def tiles(src):
         out = []
         for mode in ("r8", "r9"):
             dt = D.get()
             for half, (a, b) in (("l", src[:2]), ("h", src[2:])):
                 x = X_.get()
-                out += [vshuffle(x, a, b, mode), sm_gen.vconv_toacc("cm%s%s" % (half, dt[2:]), x)]
+                out += [
+                    vshuffle(x, a, b, mode),
+                    sm_gen.vconv_toacc("cm%s%s" % (half, dt[2:]), x),
+                ]
                 X_.put(x)
             ex, du = X_.get(), D.get()
-            out += [sm_gen.vconv_bfp("ex" + ex[1:], dt), sm_gen.vmac_bfp(du, dt, "ex" + ex[1:], "ex4", "r5")]
-            out += [sm_gen.push("ex" + ex[1:]), sm_gen.flush(), P.push_conv(du), P.flush_conv()]
+            out += split_push("ex" + ex[1:], dt, du)
             X_.put(ex)
             D.put(dt, du)
         X_.put(*src)
@@ -1018,10 +1208,15 @@ def q_body():
 
     spills = {}
     for k in range(2):
-        ops += [ld("wl10", "p4", 32 * k), ld("wh10", "p4", 32 * k), ld("wl11", "p5", 32 * k), ld("wh11", "p5", 32 * k)]
+        ops += [
+            ld("wl10", "p4", 32 * k),
+            ld("wh10", "p4", 32 * k),
+            ld("wl11", "p5", 32 * k),
+            ld("wh11", "p5", 32 * k),
+        ]
         lp = []
         for hp in range(4):
-            pq, pb, off = ("p0", "p6", 0) if hp < 2 else ("p3", "p7", 0)
+            pq, pb = ("p0", "p6") if hp < 2 else ("p3", "p7")
             off = (2 * (hp % 2) - 2) * 128
             vals = []
             for kk in (k, k + 2):
@@ -1035,8 +1230,12 @@ def q_body():
                 vals.append(v)
             a, c = vals
             dl, dh = D.get(), D.get()
-            ops += [xx("mul", dl, a, "x10"), xx("msc", dl, c, "x11", dl), xx("mul", dh, c, "x10"),
-                    xx("mac", dh, a, "x11", dh)]
+            ops += [
+                xx("mul", dl, a, "x10"),
+                xx("msc", dl, c, "x11", dl),
+                xx("mul", dh, c, "x10"),
+                xx("mac", dh, a, "x11", dh),
+            ]
             X_.put(a, c)
             l, o1 = rnd(dl)
             h, o2 = rnd(dh)
@@ -1052,7 +1251,7 @@ def q_body():
             ops += [st]
             X_.put(h2)
             lp.append(l2)
-        ops += tiles(lp, None)
+        ops += tiles(lp)
     for k in range(2):
         hs = []
         for hp in range(4):
@@ -1061,8 +1260,13 @@ def q_body():
             mem_after([spills[(k, hp)]], [ldo], "mem_q%d%d" % (k, hp))
             ops += [ldo]
             hs.append(x)
-        ops += tiles(hs, None)
-    ops += [P.padd_m("p0", "m1"), P.padd_m("p3", "m1"), P.padd_m("p4", "m2"), P.padd_m("p5", "m2")]
+        ops += tiles(hs)
+    ops += [
+        P.padd_m("p0", "m1"),
+        P.padd_m("p3", "m1"),
+        P.padd_m("p4", "m2"),
+        P.padd_m("p5", "m2"),
+    ]
     return ops
 
 
@@ -1084,7 +1288,7 @@ def q_items():
         movxm("r18", 0x85858585),
         X.eset_half(4, "l", "r18"),
         X.eset_half(4, "h", "r18"),
-        movxm("r5", 780),
+        movxm(CFG_B, 780),
         movxm("r8", 8, True),
         movxm("r9", 9, True),
         movxm("r26", 0, True),
@@ -1112,7 +1316,11 @@ def q_items():
 def sim_q(seed=0):
     rng = np.random.default_rng(seed)
     qr = bf(rng.normal(0, 2, TOK * QH * DH).astype(f32))
-    rw = bf(np.concatenate([rng.uniform(-1, 1, 2 * TOK * 32), rng.normal(0, 0.5, QH * DH)]).astype(f32))
+    rw = bf(
+        np.concatenate(
+            [rng.uniform(-1, 1, 2 * TOK * 32), rng.normal(0, 0.5, QH * DH)]
+        ).astype(f32)
+    )
     mem = np.zeros(1 << 16, np.uint8)
     QR, RW, QB, SP = 0x1000, 0x3000, 0x4000, 0xE000
     mem[QR : QR + qr.size * 2] = bf16_bytes(qr)
@@ -1130,7 +1338,9 @@ def sim_q(seed=0):
 
 # ---------------------------------------------------------------- att_blk
 
-itin.TABLE.setdefault("VCLR", ("II_VCLR", "vec", {"dst": 6}, {"dst": "VEC_Bypass"}, [], None))
+itin.TABLE.setdefault(
+    "VCLR", ("II_VCLR", "vec", {"dst": 6}, {"dst": "VEC_Bypass"}, [], None)
+)
 itin.TABLE.setdefault(
     "VST_128_dmv_sts_w_idx_imm",
     (
@@ -1160,7 +1370,6 @@ def st128(w, p, imm=0):
 
 
 CFG_F = "r1"  # 60: f32 accumulator add / sub
-CFG_B = "r5"  # 780: bfp16 MAC
 # shuffle modes: the 8 x 8 transpose of 16-bit lanes (low / high half), 128-bit pieces [0 1 0 1], [2 3 2 3],
 # [0 2 0 2], [1 3 1 3]; exp_ops' mode
 M_TL, M_TH, M_P01, M_P23, M_P02, M_P13, M_EXP = "r2", "r3", "r8", "r9", "r4", "r6", "r7"
@@ -1168,24 +1377,13 @@ BLK_NI = -512  # the -I tile's mantissas; the exp constants from -64 down
 BLK_FRAME = 640
 QT = 2 * DT * 72
 YT_B = YT * 4  # a token's y, bytes
-TILE_X = ["x0", "x1", "x2", "x3", "x6", "x7", "x8", "x9", "x10", "x11"]  # never ex4 (-I) or ex5 (ones): their e
+# bfp16 tiles never go to ex4 (-I) or ex5 (ones): their exponents are set once
+TILE_X = ["x0", "x1", "x2", "x3", "x6", "x7", "x8", "x9", "x10", "x11"]
 
 
 def bcst(x, t, v):
     """x = 32 lanes of the bf16 bits v, through scalar t"""
     return [movxm(t, v, -32768 <= v < 32768), vbcst16(x, t)]
-
-
-def split_push(ex, dm, dlo):
-    """dm's f32 tile as two bfp16 limbs into the push stream (hi = bfp16(dm), lo = bfp16(dm - hi))"""
-    return [
-        sm_gen.vconv_bfp(ex, dm),
-        sm_gen.vmac_bfp(dlo, dm, ex, "ex4", CFG_B),
-        sm_gen.push(ex),
-        sm_gen.flush(),
-        P.push_conv(dlo),
-        P.flush_conv(),
-    ]
 
 
 def lane_mask(dst, n, t):
@@ -1236,7 +1434,8 @@ def blk_prep_ops():
         P.a2("add", "r15", "r11", "r13"),
         P.addi("r21", "r2", -1),
         P.a2("or", "r22", "r2", "r2"),
-        P.addi("r19", "r11", 8),  # V's live keys: D + 8 of the first half, D of the second
+        # V's live keys: D + 8 of the first half, D of the second
+        P.addi("r19", "r11", 8),
         P.a2("or", "r18", "r11", "r11"),
         movxm("r12", QT, True),
         P.a2("mul", "r14", "r13", "r12"),
@@ -1297,23 +1496,42 @@ def blk_tiles_ops(offs, cst):
     ops += [P.mov_p("p5", "p1"), movxm("r26", 0, True)]
     for i in range(2 * DT):
         dm, dlo, ex = D_.get(), D_.get(), "ex" + X_.get()[1:]
-        ops += [sm_gen.vlda_conv("cml" + dm[2:], "p5"), sm_gen.vlda_conv("cmh" + dm[2:], "p5")]
+        ops += [
+            sm_gen.vlda_conv("cml" + dm[2:], "p5"),
+            sm_gen.vlda_conv("cmh" + dm[2:], "p5"),
+        ]
         ops += split_push(ex, dm, dlo)
         D_.put(dm, dlo)
         X_.put("x" + ex[2:])
     # V: tile (d, h) from [8 keys][8 dims] at 2048 + 128 (8 h + d), keys masked, then [dims][keys]
-    ops += [P.mov_p("p2", "p3"), movxm("r26", 0, True), P.mov_p("p5", "p1"), P.mov_p("p3", "p1")]
-    ops += [movxm("m0", 2048), P.padd_m("p5", "m0"), movxm("m0", 3072), P.padd_m("p3", "m0")]
+    ops += [
+        P.mov_p("p2", "p3"),
+        movxm("r26", 0, True),
+        P.mov_p("p5", "p1"),
+        P.mov_p("p3", "p1"),
+    ]
+    ops += [
+        movxm("m0", 2048),
+        P.padd_m("p5", "m0"),
+        movxm("m0", 3072),
+        P.padd_m("p3", "m0"),
+    ]
     for d in range(DT):
         for h, pv in ((0, "p5"), (1, "p3")):
             zero = X_.get()
             lo, hi, tl, th = X_.get(), X_.get(), X_.get(), X_.get()
             ops += [movxm("r10", 0, True), vbcst16(zero, "r10")]
             ops += [sm_gen.vlda_x(lo, pv), sm_gen.vlda_x(hi, pv)]
-            ops += [vsel16(lo, zero, lo, masks[2 * h]), vsel16(hi, zero, hi, masks[2 * h + 1])]
+            ops += [
+                vsel16(lo, zero, lo, masks[2 * h]),
+                vsel16(hi, zero, hi, masks[2 * h + 1]),
+            ]
             ops += [vshuffle(tl, lo, hi, M_TL), vshuffle(th, lo, hi, M_TH)]
             dm, dlo, ex = D_.get(), D_.get(), "ex" + X_.get()[1:]
-            ops += [sm_gen.vconv_toacc("cml" + dm[2:], tl), sm_gen.vconv_toacc("cmh" + dm[2:], th)]
+            ops += [
+                sm_gen.vconv_toacc("cml" + dm[2:], tl),
+                sm_gen.vconv_toacc("cmh" + dm[2:], th),
+            ]
             ops += split_push(ex, dm, dlo)
             X_.put(zero, lo, hi, tl, th, "x" + ex[2:])
             D_.put(dm, dlo)
@@ -1386,7 +1604,10 @@ def blk_a1_ops():
                 src = "dm4" if d < 2 and (a, b) == (A, bh) else acc
                 ops += [sm_gen.vmac_bfp(acc, src, "ex" + a[1:], "ex" + b[1:], CFG_B)]
         X_.put(A, Al, *K_)
-    ops += [P.vfadd("add", "dm0", "dm0", "dm1", CFG_F), P.vfadd("add", "dm2", "dm2", "dm3", CFG_F)]
+    ops += [
+        P.vfadd("add", "dm0", "dm0", "dm1", CFG_F),
+        P.vfadd("add", "dm2", "dm2", "dm3", CFG_F),
+    ]
     ops += [
         sm_gen.vconv_tox("x0", "cml0"),
         sm_gen.vconv_tox("x1", "cmh0"),
@@ -1443,7 +1664,8 @@ def blk_b_ops(offs):
         vbcst16("x11", "r12"),
     ]
     ops += exp_ops(offs, "y0", "y5", "y1", "y2", "y0", "y3", "dm1", "dm3", M_EXP)
-    ops += [vshuffle("x2", "x0", "x1", M_TL), vshuffle("x3", "x0", "x1", M_TH)]  # e^corr, lane h 8 + k head h's
+    # lane h 8 + k: head h's correction
+    ops += [vshuffle("x2", "x0", "x1", M_TL), vshuffle("x3", "x0", "x1", M_TH)]
     ops += [P.mov_p("p5", "p6"), P.mov_p("p2", "p6"), movxm("m0", 512)]
     Y_ = Ring(["y0", "y2", "y3"])
     D_ = Ring(["dm1", "dm3", "dm4"])
@@ -1457,9 +1679,15 @@ def blk_b_ops(offs):
         ops += [Q.ld_bm(bm, "p5", at + 64 * q) for q, bm in enumerate(Q.bm4(dy))]
         ha, hb = sm_gen.yx(hv)
         la, lb = sm_gen.yx(lv)
-        ops += [sm_gen.vconv_tox(ha, "cml" + dy[2:]), sm_gen.vconv_tox(hb, "cmh" + dy[2:])]
+        ops += [
+            sm_gen.vconv_tox(ha, "cml" + dy[2:]),
+            sm_gen.vconv_tox(hb, "cmh" + dy[2:]),
+        ]
         ops += [msc(dl, dy, hv, "y5")]
-        ops += [sm_gen.vconv_tox(la, "cml" + dl[2:]), sm_gen.vconv_tox(lb, "cmh" + dl[2:])]
+        ops += [
+            sm_gen.vconv_tox(la, "cml" + dl[2:]),
+            sm_gen.vconv_tox(lb, "cmh" + dl[2:]),
+        ]
         ops += [yy(dn, hv, "y1"), mac(dn, dn, lv, "y1")]
         ops += [Q.st_bm(bm, "p2", at + 64 * q) for q, bm in enumerate(Q.bm4(dn))]
         if d % 2:
@@ -1469,7 +1697,7 @@ def blk_b_ops(offs):
     return ops
 
 
-def blk_p_ops(offs, half, dm_da, mask, ph, pl):
+def blk_p_ops(offs, dm_da, mask, ph, pl):
     """P's key half from its d = acc - max (f32 in dm_da): e^clamp(d), dead keys 0, as two bfp16 limbs ph / pl"""
     ops = [
         sm_gen.vconv_tox("x0", "cml" + dm_da[2:]),
@@ -1481,8 +1709,7 @@ def blk_p_ops(offs, half, dm_da, mask, ph, pl):
         X.vmin_bf16("x0", "x0", "x3"),
         X.vmin_bf16("x1", "x1", "x3"),
     ]
-    tmp = ("dm0", "dm2") if half == 0 else ("dm0", "dm2")
-    ops += exp_ops(offs, "y0", "y5", "y1", "y2", "y0", "y3", tmp[0], tmp[1], M_EXP)
+    ops += exp_ops(offs, "y0", "y5", "y1", "y2", "y0", "y3", "dm0", "dm2", M_EXP)
     ops += [
         *bcst("x2", "r12", 0),
         vsel16("x0", "x2", "x0", mask),
@@ -1508,8 +1735,8 @@ def blk_a2_ops(offs):
         msc("dm1", "dm0", "y0", "y5"),
         msc("dm3", "dm2", "y0", "y5"),
     ]
-    ops += blk_p_ops(offs, 0, "dm1", "r18", "ex8", "ex9")
-    ops += blk_p_ops(offs, 1, "dm3", "r19", "ex6", "ex7")
+    ops += blk_p_ops(offs, "dm1", "r18", "ex8", "ex9")
+    ops += blk_p_ops(offs, "dm3", "r19", "ex6", "ex7")
     return ops
 
 
@@ -1530,7 +1757,9 @@ def blk_c_ops():
     for j in range(DT // 2):
         pair = [D_.get(), D_.get()]
         for i, dm in enumerate(pair):
-            ops += [Q.ld_bm(bm, "p5", 256 * i + 64 * q) for q, bm in enumerate(Q.bm4(dm))]
+            ops += [
+                Q.ld_bm(bm, "p5", 256 * i + 64 * q) for q, bm in enumerate(Q.bm4(dm))
+            ]
         ops += [P.padd_m("p5", "m0")]
         for i, dm in enumerate(pair):
             if i == 0:
@@ -1538,11 +1767,20 @@ def blk_c_ops():
             v = [V_.get() for _ in range(4)]
             ops += [Q.pop("ex" + x[1:], "b") for x in v]
             Bl, Bll, Br, Brl = ("ex" + x[1:] for x in v)
-            for a, b in ((P0h, Bl), (P0h, Bll), (P0l, Bl), (P1h, Br), (P1h, Brl), (P1l, Br)):
+            for a, b in (
+                (P0h, Bl),
+                (P0h, Bll),
+                (P0l, Bl),
+                (P1h, Br),
+                (P1h, Brl),
+                (P1l, Br),
+            ):
                 ops += [sm_gen.vmac_bfp(dm, dm, a, b, CFG_B)]
             V_.put(*v)
         for i, dm in enumerate(pair):
-            ops += [Q.st_bm(bm, "p2", 256 * i + 64 * q) for q, bm in enumerate(Q.bm4(dm))]
+            ops += [
+                Q.st_bm(bm, "p2", 256 * i + 64 * q) for q, bm in enumerate(Q.bm4(dm))
+            ]
         ops += [P.padd_m("p2", "m0")]
         D_.put(*pair)
     dm = D_.get()
@@ -1584,7 +1822,11 @@ def blk_items():
 
 def blk_run(sim, items):
     """runs items on sim, taking the branches"""
-    labels = {it[:-1]: i for i, it in enumerate(items) if isinstance(it, str) and it.endswith(":")}
+    labels = {
+        it[:-1]: i
+        for i, it in enumerate(items)
+        if isinstance(it, str) and it.endswith(":")
+    }
     i, seg = 0, []
     while i < len(items):
         it = items[i]
@@ -1624,9 +1866,15 @@ def check_blk(seed=0, pos=40, win=0, blocks=None):
     """sim_blk against att_blk over a case's blocks; the mismatching bytes of m and y"""
     rng = np.random.default_rng(seed)
     qr = bf(rng.normal(0, 2, TOK * QH * DH).astype(f32))
-    rw = bf(np.concatenate([rng.uniform(-1, 1, 2 * TOK * 32), rng.normal(0, 0.5, QH * DH)]).astype(f32))
+    rw = bf(
+        np.concatenate(
+            [rng.uniform(-1, 1, 2 * TOK * 32), rng.normal(0, 0.5, QH * DH)]
+        ).astype(f32)
+    )
     qb = att_q(bf16_bytes(qr), bf16_bytes(rw))
-    sk = bf16_bytes(np.concatenate([bf(rng.normal(0, 2, 8).astype(f32)), np.zeros(8, f32)])).view(np.uint16)
+    sk = bf16_bytes(
+        np.concatenate([bf(rng.normal(0, 2, 8).astype(f32)), np.zeros(8, f32)])
+    ).view(np.uint16)
     L = pos + TOK
     nb = (L + 15) // 16 + 1
     kc = bf(rng.normal(0, 1.5, (16 * nb, DH)).astype(f32))
@@ -1642,7 +1890,13 @@ def check_blk(seed=0, pos=40, win=0, blocks=None):
     for b in blocks if blocks is not None else range(nb):
         m, y = att_blk(qb, kv[b], m, y, b, pos, win)
         sm, sy = sim_blk(qb, kv[b], sm, sy, sk, b, pos, win)
-        bad.append((b, int((bf16_bytes(sm) != bf16_bytes(m)).sum()), int((sy.view(np.uint32) != y.view(np.uint32)).sum())))
+        bad.append(
+            (
+                b,
+                int((bf16_bytes(sm) != bf16_bytes(m)).sum()),
+                int((sy.view(np.uint32) != y.view(np.uint32)).sum()),
+            )
+        )
     return bad
 
 
@@ -1654,7 +1908,12 @@ ARGS = {
     # att_blk(qb, kvb, kf, vf, m, s, y, block, pos, win): y, the 7th pointer, on the stack
     "att_blk": (
         10,
-        ["mov p6, sp", "movxm m0, #-%d" % (BLK_FRAME + 4), "padda [p6], m0", "lda p6, [p6, #0]"]
+        [
+            "mov p6, sp",
+            "movxm m0, #-%d" % (BLK_FRAME + 4),
+            "padda [p6], m0",
+            "lda p6, [p6, #0]",
+        ]
         + ["nop"] * 7
         + ["mov crupsmode, #0", "mov crsrsmode, #0"],
         BLK_FRAME,
@@ -1666,16 +1925,70 @@ ARGS = {
 }
 
 
-def kernel_object(directory, name="attn_b8", funcs=("att_init", "att_fin")):
+FUNCS = ("att_q", "att_init", "att_blk", "att_fin")
+
+
+def kernel_object(directory, name="attn_b8", funcs=FUNCS):
     """Writes directory/<name>.o (needs Peano) and returns its path."""
     import subprocess
 
-    items = {"att_q": q_items, "att_init": init_items, "att_blk": blk_items, "att_fin": fin_items}
+    items = {
+        "att_q": q_items,
+        "att_init": init_items,
+        "att_blk": blk_items,
+        "att_fin": fin_items,
+    }
     text = "".join(Q.function(f, items[f](), args=ARGS, key=KEY) for f in funcs)
     src = os.path.join(directory, name + ".s")
     obj = os.path.join(directory, name + ".o")
     with open(src, "w") as f:
         f.write(text)
     clang = os.path.join(os.environ["PEANO_INSTALL_DIR"], "bin", "clang")
-    subprocess.check_call([clang, "--target=aie2p-none-unknown-elf", "-c", src, "-o", obj])
+    subprocess.check_call(
+        [clang, "--target=aie2p-none-unknown-elf", "-c", src, "-o", obj]
+    )
     return obj
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sim", action="store_true")
+    ap.add_argument("--object", default=None, help="write DIR/attn_b8.o")
+    a = ap.parse_args()
+    for f, items in (
+        ("att_q", q_items),
+        ("att_init", init_items),
+        ("att_blk", blk_items),
+        ("att_fin", fin_items),
+    ):
+        segs = [
+            len(it.body) if isinstance(it, Q.Loop) else 1
+            for it in items()
+            if not isinstance(it, str)
+        ]
+        print(f"{f}: {sum(segs)} bundles")
+    if a.sim:
+        checks = [
+            ("att_q", sim_q),
+            ("att_init", sim_init),
+            ("exp", sim_exp),
+            ("att_fin", sim_fin),
+        ]
+        for f, run in checks:
+            bad = run()
+            print("sim", f, "OK" if not len(bad) else f"{len(bad)} differ")
+            if len(bad):
+                sys.exit(1)
+        for case in ((0, 40, 0), (1, 200, 128), (4, 37, 5)):
+            bad = [b for b in check_blk(*case) if b[1] or b[2]]
+            print(
+                "sim att_blk", case, "OK" if not bad else f"blocks (m, y bytes) {bad}"
+            )
+            if bad:
+                sys.exit(1)
+    if a.object:
+        print(kernel_object(a.object))
+
+
+if __name__ == "__main__":
+    main()
