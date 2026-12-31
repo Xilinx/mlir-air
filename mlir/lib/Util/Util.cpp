@@ -2395,6 +2395,26 @@ void air::collectBufferAliases(Value buffer,
   }
 }
 
+// The value `v` stands for one level up: an air.execute result's yielded
+// value, or the operand a hierarchy argument is tied to. Null when `v` is
+// neither, or is an execute's token or an argument with no tied operand.
+static Value throughExecuteOrHierarchy(Value v) {
+  if (auto exec = dyn_cast_if_present<air::ExecuteOp>(v.getDefiningOp())) {
+    // air.execute yields (token, results...); result i of the op is operand i
+    // of the terminator, which has no token.
+    unsigned idx = cast<OpResult>(v).getResultNumber();
+    Operation *term = exec.getRegion().front().getTerminator();
+    if (idx == 0 || idx - 1 >= term->getNumOperands())
+      return {};
+    return term->getOperand(idx - 1);
+  }
+  if (auto bbArg = dyn_cast<BlockArgument>(v))
+    if (auto hier = dyn_cast_if_present<air::HierarchyInterface>(
+            bbArg.getOwner()->getParentOp()))
+      return hier.getTiedKernelOperand(bbArg);
+  return {};
+}
+
 Value air::resolveBufferRoot(Value v) {
   // Bounded rather than while(true): the walk is up an SSA def chain, which is
   // acyclic, but a malformed hierarchy arg mapping could still cycle. Prefer a
@@ -2405,34 +2425,57 @@ Value air::resolveBufferRoot(Value v) {
       v = view.getViewSource();
       continue;
     }
-    if (auto exec = dyn_cast_if_present<air::ExecuteOp>(v.getDefiningOp())) {
-      // air.execute yields (token, results...); result i of the op is operand i
-      // of the terminator, which has no token.
-      auto res = cast<OpResult>(v);
-      unsigned idx = res.getResultNumber();
-      if (idx == 0)
-        return v; // the async token names no buffer
-      Operation *term = exec.getRegion().front().getTerminator();
-      if (idx - 1 < term->getNumOperands()) {
-        v = term->getOperand(idx - 1);
-        continue;
-      }
+    Value up = throughExecuteOrHierarchy(v);
+    if (!up)
       return v;
-    }
-    if (auto bbArg = dyn_cast<BlockArgument>(v)) {
-      auto hier = dyn_cast_if_present<air::HierarchyInterface>(
-          bbArg.getOwner()->getParentOp());
-      if (hier) {
-        if (Value tied = hier.getTiedKernelOperand(bbArg)) {
-          v = tied;
-          continue;
-        }
-      }
-      return v;
-    }
-    return v;
+    v = up;
   }
   return v;
+}
+
+BlockArgument air::getScalarSourceArg(Value v,
+                                      SmallVectorImpl<Operation *> *chain) {
+  SmallVector<Operation *> ops;
+  // Bounded for the same reason as resolveBufferRoot.
+  for (unsigned step = 0; v && step < 64; ++step) {
+    if (Value up = throughExecuteOrHierarchy(v)) {
+      v = up;
+      continue;
+    }
+    Operation *def = v.getDefiningOp();
+    if (!def) {
+      auto arg = cast<BlockArgument>(v);
+      Operation *owner = arg.getOwner()->getParentOp();
+      bool sequence = isa<func::FuncOp>(owner);
+#ifdef AIR_ENABLE_AIE
+      // (a runtime sequence holds the function's body after airrt-to-npu)
+      sequence |= isa<AIE::RuntimeSequenceOp>(owner);
+#endif
+      if (!sequence) // an induction variable, or a region we cannot see through
+        return {};
+      if (chain)
+        chain->append(ops.rbegin(), ops.rend());
+      return arg;
+    }
+    if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::TruncIOp,
+            arith::ExtUIOp, arith::ExtSIOp, arith::BitcastOp>(def)) {
+      ops.push_back(def);
+      v = def->getOperand(0);
+      continue;
+    }
+    if (!isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::DivUIOp,
+             arith::DivSIOp, arith::ShRUIOp, arith::ShRSIOp, arith::ShLIOp,
+             arith::AndIOp>(def))
+      return {};
+    Value lhs = def->getOperand(0), rhs = def->getOperand(1);
+    bool lhsConst = matchPattern(lhs, m_Constant());
+    bool rhsConst = matchPattern(rhs, m_Constant());
+    if (lhsConst == rhsConst)
+      return {};
+    ops.push_back(def);
+    v = lhsConst ? rhs : lhs;
+  }
+  return {};
 }
 
 static bool opAccess(Operation *op, const llvm::SmallDenseSet<Value> &aliases,

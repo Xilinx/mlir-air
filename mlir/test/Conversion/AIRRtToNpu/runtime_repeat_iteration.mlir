@@ -51,9 +51,10 @@ module {
 
 // A runtime-length run of 2048-element blocks in each of 8 rows 8192 apart:
 // one linear BD whose iteration steps the rows, repeated 8 times. A full ELF
-// keeps one block of the length static (a BD that iterates takes no zero
-// length), so its parameter holds the argument less one. The host keeps the
-// last row's run inside the buffer.
+// takes the whole length from its parameter, the argument itself (each
+// iteration moves it, none included), as rows of 1024 elements (the shim DMA
+// takes no iteration over a dimensionless BD). The host keeps the last row's
+// run inside the buffer.
 
 // TXN: module attributes {air.ctrl_bounds = array<i64: 1, 2048, 0, 8192>}
 // TXN-LABEL: aie.runtime_sequence @rows
@@ -61,9 +62,9 @@ module {
 // TXN: } {repeat_count = 7 : i32}
 
 // ELF: module attributes {air.ctrl_bounds = array<i64: 1, 2048, 0, 8192>}
-// ELF: aiex.scratchpad_parameter @__air_param_arglen_1_x1_m1 : i32
+// ELF: aiex.scratchpad_parameter @__air_param_arglen_1 : i32
 // ELF: aie.runtime_sequence @segment0_sequence
-// ELF: aie.dma_bd(%{{.*}} : memref<8x64x128xbf16> offset = 0 len = 2048) {iteration = #aie.bd_iteration<size = 8, stride = 8192, current = 0>, length_parameter = @__air_param_arglen_1_x1_m1, length_unit = 2048 : i32}
+// ELF: aie.dma_bd(%{{.*}} : memref<8x64x128xbf16> offset = 0 len = 0 sizes = [8, 1024] strides = [1024, 1]) {iteration = #aie.bd_iteration<size = 8, stride = 8192, current = 0>, length_parameter = @__air_param_arglen_1, length_unit = 2048 : i32}
 // ELF: } {repeat_count = 7 : i32}
 
 module {
@@ -178,17 +179,17 @@ module {
 // -----
 
 // In a rolled loop, a runtime-length run of each of 4 rows that picks between
-// two arguments by the iteration: one task per choice, each BD keeping one
-// block of its length static, and the host bounding both arguments.
+// two arguments by the iteration: one task per choice, each BD's length its
+// argument's, and the host bounding both arguments.
 
 // TXN: module attributes {air.ctrl_bounds = array<i64: 1, 1024, 0, 262144, 2, 1024, 0, 262144>}
 // TXN-LABEL: aie.runtime_sequence @seli
 
 // ELF: module attributes {air.ctrl_bounds = array<i64: 1, 1024, 0, 262144, 2, 1024, 0, 262144>}
 // ELF: scf.if
-// ELF: aie.dma_bd({{.*}} offset = 0 len = 1024) {iteration = #aie.bd_iteration<size = 4, stride = 262144, current = 0>, length_parameter = @__air_param_arglen_1_x1_m1, length_unit = 1024 : i32}
+// ELF: aie.dma_bd({{.*}} offset = 0 len = 0 sizes = [256, 1024] strides = [1024, 1]) {iteration = #aie.bd_iteration<size = 4, stride = 262144, current = 0>, length_parameter = @__air_param_arglen_1, length_unit = 1024 : i32}
 // ELF: } else {
-// ELF: aie.dma_bd({{.*}} offset = 0 len = 1024) {iteration = #aie.bd_iteration<size = 4, stride = 262144, current = 0>, length_parameter = @__air_param_arglen_2_x1_m1, length_unit = 1024 : i32}
+// ELF: aie.dma_bd({{.*}} offset = 0 len = 0 sizes = [256, 1024] strides = [1024, 1]) {iteration = #aie.bd_iteration<size = 4, stride = 262144, current = 0>, length_parameter = @__air_param_arglen_2, length_unit = 1024 : i32}
 
 module {
   aie.device(npu2) {

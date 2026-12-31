@@ -21,7 +21,6 @@ from spensor.utils.spensor_util import getConstantOpByIndex
 from spensor.passes.append_constant import AppendConstant
 
 
-
 def getModule(ctx: Context) -> ModuleOp:
     l3_memory = spensor.MemoryType("L3", [])
     spensor_input_type = spensor.SpensorType(TensorType(f32, [16, 32]), l3_memory)
@@ -49,6 +48,7 @@ def getModule(ctx: Context) -> ModuleOp:
     )
     module_op = ModuleOp([func_op])
     return module_op
+
 
 ctx = Context()
 module_op = getModule(ctx)

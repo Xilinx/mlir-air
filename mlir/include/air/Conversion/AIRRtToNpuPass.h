@@ -22,6 +22,10 @@ std::unique_ptr<mlir::Pass> createAIRRtToNpuPass();
 std::unique_ptr<mlir::Pass> createAIRCtrlPktShimSharingPass();
 std::unique_ptr<mlir::Pass> createAIRL1BankPlacementPass();
 
+// Give the main device cfg_ / td_ / run_ sequences that keep the configuration
+// of each device several funcs drive (see AIRCtrlPktShimSharing).
+void addResidentSequences(ModuleOp module);
+
 } // namespace airrt
 } // namespace xilinx
 

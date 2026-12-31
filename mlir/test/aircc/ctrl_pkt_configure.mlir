@@ -20,6 +20,7 @@
 
 // CHECK: Running aiecc with options: {{.*}} --load-pdi-to-ctrl-pkt --ctrlpkt-optimize --ctrlpkt-multicast-span=8
 // CHECK-NOT: --expand-load-pdis
+// CHECK-NOT: --reconfig-teardown
 // IR: aie.route_endpoint
 // IR: aie.route from
 // IR: aie.device(npu2) @ctrl_pkt_overlay
