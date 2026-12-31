@@ -2287,11 +2287,11 @@ static LogicalResult lowerCountingTokens(AIE::DeviceOp aie_device,
     // into a token that feeds it, and what it does to them after it must
     // acquire the token it releases.
     //
-    // A token feeds another when both start with no count and each release
-    // of the other that a core runs follows, in its block, an acquire of the
-    // same amount of it, with no other such release between: a relay through
-    // another core, which takes what this core released and only then
-    // releases, unit for unit, what the transfer acquires.
+    // Token A feeds token B if both start at 0 and every release of B that a
+    // core runs comes after an acquire of A of the same amount in its block,
+    // with no other release of B in between. Then each count of B is given
+    // only after a count of A was taken, so a write released into A comes
+    // before a transfer that acquires B (a relay through other cores).
     llvm::SmallDenseSet<Value> fed{tokenOf(acq)};
     auto feeds = [&](Value from, Value to) {
       if (lockOf[from].getInit().value_or(0) != 0 ||
@@ -2416,10 +2416,10 @@ checkUntokenedSharedL1(AIE::BufferOp sharedBuffer,
   air::collectBufferAliases(sharedBuffer->getResult(0), aliases);
   SmallVector<AIE::CoreOp> participants;
   for (auto coreOp : coreOps) {
-    // Any op the core runs that takes the buffer or a view of it: an access,
-    // a channel transfer its tile's DMA runs, or an op that hands the buffer
-    // on (an arith.select, an scf.yield, a loop's iter_args) to accesses the
-    // aliases do not follow. Ops in a per-core branch not taken on this core
+    // A core takes part if any op it runs has the buffer or a view of it as
+    // an operand: an access, a channel transfer, or an op that passes the
+    // buffer on (arith.select, scf.yield, a loop's iter_args), whose results
+    // the aliases do not include. Ops in a per-core branch this core skips
     // do not count.
     bool touches = coreOp
                        .walk([&](Operation *op) {
@@ -9720,13 +9720,10 @@ public:
     if (failed(bufferOp)) {
       return memcpyOpIf->emitOpError("failed to get buffer.");
     }
-    // A channel put/get on a buffer with counting tokens: the acquire and
-    // release around it became the DMA's (lowerCountingTokens), which
-    // stamped the op with the tokens' locks. Another core-side lock here
-    // would acquire the producer lock twice and deadlock; the op carries the
-    // shared prod/cons symbol-refs, so the core-side lock is skipped. The
-    // DMA-side BD picks up the pair via getLockForDMA in
-    // generateDmaBdProgram.
+    // A put or get of a buffer with counting tokens already names its locks
+    // (air.shared_prod_lock / air.shared_cons_lock), which its BD takes and
+    // gives. A core-side lock here as well would take the producer lock
+    // twice and deadlock.
     //
     // An L1 buffer the core only relays (a get fills it, a later put sends
     // it, nothing else here touches it; possibly several times in a row) is
@@ -11091,12 +11088,10 @@ public:
     b.setInsertionPointToStart(bd);
     int64_t lockAqValue = -1;
     int64_t lockRelValue = -1;
-    // A shared L1 transfer (counting tokens, or an L1 relay): the channel
-    // put/get op carries the shared prod/cons identity. The DMA acquires and
-    // releases N against the shared pair (init=N / 0) so it drains all N
-    // releases of the other side per cycle. N is the prod lock's init;
-    // getLockForDMA returns (cons, prod) for the shared case, so N =
-    // locks.second.getInit().
+    // A shared L1 transfer (counting tokens, or an L1 relay) takes and gives
+    // the producer lock's initial count at once: the other side releases
+    // that many between two transfers. Here locks.second is the producer
+    // lock.
     std::optional<int> sharedLockCount;
     if (memcpyOp->hasAttr("air.shared_prod_lock"))
       sharedLockCount = locks.second.getInit();

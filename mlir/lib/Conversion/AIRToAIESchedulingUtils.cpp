@@ -2096,13 +2096,10 @@ FailureOr<std::pair<AIE::LockOp, AIE::LockOp>> air::DMAAllocator::getLockForDMA(
   bool UsesSemaphoreLocks =
       target_model.hasProperty(AIE::AIETargetModel::UsesSemaphoreLocks);
 
-  // Shared L1 branch (compute tile only). The channel put/get op is stamped
-  // with prod/cons lock symbol-refs (by lowerCountingTokens for a buffer with
-  // counting tokens, or for an L1 relay): the DMA is one participant of a
-  // buffer others hand over on the same locks. Resolve and reuse that exact
-  // pair instead of allocating a private channel-put pair, which would break
-  // the handover silently. Keyed on the op's attribute, so it takes
-  // precedence for those ops and leaves all other callers unaffected.
+  // A compute-tile transfer of a shared L1 buffer (counting tokens, or an L1
+  // relay) names its lock pair in air.shared_prod_lock / air.shared_cons_lock.
+  // The other side of the hand-over uses the same two locks, so the BD must
+  // use them too; a pair of its own would leave the DMA unsynchronized.
   if (!tileIsMemTile && UsesSemaphoreLocks) {
     Operation *op = memcpyOp.getOperation();
     auto prodRef = op->getAttrOfType<FlatSymbolRefAttr>("air.shared_prod_lock");

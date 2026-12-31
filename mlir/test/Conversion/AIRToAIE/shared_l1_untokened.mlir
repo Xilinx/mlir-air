@@ -275,3 +275,76 @@ module {
     return
   }
 }
+
+// -----
+
+// The reader takes the buffer through a loop's iter_args: it takes part all
+// the same.
+
+module {
+  func.func @read_through_iter_args() {
+    %c1 = arith.constant 1 : index
+    air.launch (%arg2) in (%arg4=%c1) {
+      air.segment @segment_0 {
+        // expected-error @below {{L1 buffer is shared by 2 cores with no counting tokens}}
+        %alloc_shared = memref.alloc() : memref<16xi32, 2>
+        %c1_1 = arith.constant 1 : index
+        // expected-note @below {{accessed by the core at (0, 2)}}
+        air.herd @herd_writer tile (%tx, %ty) in (%sx=%c1_1, %sy=%c1_1) args(%shared_buf=%alloc_shared) : memref<16xi32, 2> attributes {x_loc=0, y_loc=2} {
+          %c0 = arith.constant 0 : index
+          %v = arith.constant 7 : i32
+          memref.store %v, %shared_buf[%c0] : memref<16xi32, 2>
+        }
+        // expected-note @below {{accessed by the core at (0, 3)}}
+        air.herd @herd_reader tile (%tx, %ty) in (%sx=%c1_1, %sy=%c1_1) args(%shared_buf=%alloc_shared) : memref<16xi32, 2> attributes {x_loc=0, y_loc=3} {
+          %c0 = arith.constant 0 : index
+          %c1_2 = arith.constant 1 : index
+          %c4 = arith.constant 4 : index
+          %own = memref.alloc() : memref<16xi32, 2>
+          %r = scf.for %i = %c0 to %c4 step %c1_2 iter_args(%m = %shared_buf) -> (memref<16xi32, 2>) {
+            %v = memref.load %m[%i] : memref<16xi32, 2>
+            memref.store %v, %own[%i] : memref<16xi32, 2>
+            scf.yield %m : memref<16xi32, 2>
+          }
+          memref.dealloc %own : memref<16xi32, 2>
+        }
+        memref.dealloc %alloc_shared : memref<16xi32, 2>
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// Only the core at ty == 0 touches the buffer; the other core's copy of that
+// branch never runs there. One core takes part: no tokens are needed, and no
+// locks are made.
+
+// CHECK-LABEL: aie.device
+// CHECK-NOT: aie.lock
+// CHECK-NOT: aie.use_lock
+// CHECK: airrt.segment_metadata
+
+module {
+  func.func @one_core_by_tile_index() {
+    %c1 = arith.constant 1 : index
+    air.launch (%arg2) in (%arg4=%c1) {
+      air.segment @segment_0 {
+        %alloc_shared = memref.alloc() : memref<16xi32, 2>
+        %c1_1 = arith.constant 1 : index
+        %c2 = arith.constant 2 : index
+        air.herd @herd_h tile (%tx, %ty) in (%sx=%c1_1, %sy=%c2) args(%shared_buf=%alloc_shared) : memref<16xi32, 2> attributes {x_loc=0, y_loc=2} {
+          %c0 = arith.constant 0 : index
+          %v = arith.constant 7 : i32
+          %first = arith.cmpi eq, %ty, %c0 : index
+          scf.if %first {
+            memref.store %v, %shared_buf[%c0] : memref<16xi32, 2>
+          }
+        }
+        memref.dealloc %alloc_shared : memref<16xi32, 2>
+      }
+    }
+    return
+  }
+}
