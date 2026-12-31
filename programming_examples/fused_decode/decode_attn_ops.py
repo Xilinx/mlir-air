@@ -561,10 +561,11 @@ _FUNCTIONS = {}
 def _outlined(name, fn, sc, *args):
     """fn(*args, sc') through an air.function over sc's buffers, sc' being sc
     on them, emitted once per configuration of sc."""
+    views = getattr(sc, "view_names", ("sl", "c2"))
     names = [
         n
         for n, b in sorted(vars(sc).items())
-        if isinstance(b, air.Buffer) and n not in ("sl", "c2")
+        if isinstance(b, air.Buffer) and n not in views
     ]
     key = tuple(
         (n, repr(v))

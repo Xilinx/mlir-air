@@ -260,3 +260,75 @@ def transposed_b_blocks():
             acc_shape=(128,),
         )
     )
+
+
+def build_beta(body):
+    out = air.tensor([128], f32)
+
+    with air.launch(name="dot", target="npu2") as launch:
+
+        @launch.body
+        def _():
+            with air.herd([range(1)], name="h") as h:
+
+                @h.body
+                def _(tx):
+                    p = h.private()
+                    a = air.alloc([128], bf16, scope=p, vector=32)
+                    b = air.alloc([256], bf16, scope=p, vector=32)
+                    acc = air.alloc([128], f32, scope=p, vector=32)
+                    beta = air.alloc([64], f32, scope=p, vector=32)
+                    body(a, b, acc, beta)
+                    air.ops.store(acc, out)
+
+    return launch.mlir(target="npu2")
+
+
+# CHECK-LABEL: TEST: acc_scaled_by_beta
+# Every K step's operands are read first; each accumulator part is then read
+# and scaled by beta's matching part, before the contractions.
+# CHECK-COUNT-6: vector.transfer_read {{.*}} vector<64xbf16>
+# CHECK: vector.transfer_read {{.*}} vector<32xf32>
+# CHECK: vector.transfer_read {{.*}} vector<32xf32>
+# CHECK: arith.mulf {{.*}} : vector<32xf32>
+# CHECK-NOT: vector.transfer_read {{.*}}bf16
+# CHECK-COUNT-4: vector.contract
+@run
+def acc_scaled_by_beta():
+    print(
+        build_beta(
+            lambda a, b, acc, beta: ops.dot(
+                a.reshape(2, 1, 8, 8),
+                b.reshape(2, 2, 8, 8).transpose(1, 0, 2, 3),
+                acc=acc.reshape(2, 1, 8, 8),
+                beta=beta.reshape(1, 1, 8, 8).broadcast_to(2, 1, 8, 8),
+                inline=True,
+            )
+        )
+    )
+
+
+# CHECK-LABEL: TEST: beta_wrong_shape
+# CHECK: ValueError: air.api.ops.dot: beta is acc's shape and type
+@run
+def beta_wrong_shape():
+    build_beta(
+        lambda a, b, acc, beta: ops.dot(
+            a.reshape(2, 1, 8, 8),
+            b.reshape(2, 2, 8, 8).transpose(1, 0, 2, 3),
+            acc=acc.reshape(2, 1, 8, 8),
+            beta=beta.reshape(1, 1, 8, 8),
+            inline=True,
+        )
+    )
+
+
+# CHECK-LABEL: TEST: beta_not_inline
+# CHECK: NotImplementedError: air.api.ops.dot: beta= needs inline=True
+@run
+def beta_not_inline():
+    build_beta(
+        lambda a, b, acc, beta: ops.dot(
+            a.reshape(16, 8), b.reshape(8, 32), acc=acc.reshape(16, 8), beta=beta
+        )
+    )

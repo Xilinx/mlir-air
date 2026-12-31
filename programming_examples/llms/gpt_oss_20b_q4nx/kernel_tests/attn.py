@@ -13,8 +13,10 @@ from ml_dtypes import bfloat16
 
 import common  # noqa: F401  (sets sys.path)
 from air import api as air
-from air.api import bf16, f32, i32
+from air.api import bf16, f32
 from air.backend.xrt_runner import XRTRunner
+
+import attn_core as AC
 
 DH = 64
 QN = 16 * DH + 16  # 16 heads, then their sinks
@@ -23,9 +25,6 @@ BLK = 2 * 16 * DH  # 2 KV heads x 16 keys
 
 def build_module(L):
     nb = (L + 15) // 16
-    qk = air.extern("gpt_attn_qk_blk", link_with="attn_qk.o", scalars=[i32, i32, i32])
-    kv = air.extern("gpt_attn_kv_blk", link_with="attn.o", scalars=[i32])
-    fin = air.extern("gpt_attn_kv_fin", link_with="attn.o")
     Q = air.tensor([QN], bf16)
     K = air.tensor([nb, BLK], bf16)
     V = air.tensor([nb, BLK], bf16)
@@ -48,38 +47,44 @@ def build_module(L):
                     for b in air.sequential(0, nb):
                         qk_in.put(K[b, :])
                         kv_in.put(V[b, :])
-                    with air.herd([range(1)], name="qk", shape=(1,)) as h:
+                    # the kernels never set a rounding mode
+                    with air.herd(
+                        [range(1)], name="qk", shape=(1,), rounding_mode="downward"
+                    ) as h:
 
                         @h.body
                         def _(tx):
-                            q = air.alloc([QN], bf16, scope=h.private())
-                            k = air.alloc([BLK], bf16, scope=h.private())
-                            s = air.alloc([16 * 16 + 64], bf16, scope=h.private())
-                            m = air.alloc([16], f32, scope=h.private())
-                            c = air.alloc([16], f32, scope=h.private())
+                            p = h.private()
+                            q = air.alloc([QN], bf16, scope=p, vector=32)
+                            k = air.alloc([BLK], bf16, scope=p, vector=32)
+                            s = air.alloc([AC.S_BLK], bf16, scope=p, vector=32)
+                            m = air.alloc([16], f32, scope=p, vector=16)
+                            sc = AC.Scratch(p, "qk")
                             qk_in.get(q)
                             for b in air.sequential(0, nb):
                                 qk_in.get(k)
-                                qk(q, k, m, c, s, b, L, 0)
+                                AC.qk_blk(q, k, m, s, b, L, 0, sc)
                                 s_ch.put(s)
 
-                    with air.herd([range(1)], name="kv", shape=(1,)) as h2:
+                    with air.herd(
+                        [range(1)], name="kv", shape=(1,), rounding_mode="downward"
+                    ) as h2:
 
                         @h2.body
                         def _(tx):
-                            sink = air.alloc([16], bf16, scope=h2.private())
-                            s = air.alloc([16 * 16 + 64], bf16, scope=h2.private())
-                            v = air.alloc([BLK], bf16, scope=h2.private())
-                            y = air.alloc([16 * DH], f32, scope=h2.private())
-                            l = air.alloc([16], f32, scope=h2.private())
-                            ml = air.alloc([16], f32, scope=h2.private())
-                            o = air.alloc([16 * DH], bf16, scope=h2.private())
+                            p = h2.private()
+                            sink = air.alloc([16], bf16, scope=p, vector=16)
+                            s = air.alloc([AC.S_BLK], bf16, scope=p, vector=32)
+                            v = air.alloc([BLK], bf16, scope=p, vector=32)
+                            y = air.alloc([16 * DH], f32, scope=p, vector=32)
+                            o = air.alloc([16 * DH], bf16, scope=p, vector=32)
+                            sc = AC.Scratch(p, "kv")
                             kv_in.get(sink)
                             for b in air.sequential(0, nb):
                                 s_ch.get(s)
                                 kv_in.get(v)
-                                kv(s, v, y, l, ml, b)
-                            fin(y, l, sink, ml, o)
+                                AC.kv_blk(s, v, y, b, sc)
+                            AC.kv_fin(y, sink, o, sc)
                             air.ops.store(o, O[:])
 
     return launch.build(target="npu2")
@@ -136,8 +141,6 @@ if __name__ == "__main__":
     if a.print_module_only:
         print(module)
         raise SystemExit(0)
-    common.compile_kernel("attn")
-    common.compile_kernel("attn_qk")
     rng = np.random.default_rng(a.seed)
 
     def bfr(*shape, scale=1.0):

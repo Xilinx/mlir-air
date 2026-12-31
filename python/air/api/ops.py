@@ -1886,6 +1886,7 @@ def dot(
     *,
     kernel=None,
     inline=False,
+    beta=None,
 ):
     """``acc += a @ b`` over L1 tiles. Returns a :class:`Token`.
 
@@ -1976,6 +1977,10 @@ def dot(
     loaded as it is instead of being read as bf16 and converted, and each b
     block is converted once per K step; the products are the ones the bf16
     contraction computes, which converts both operands the same way.
+
+    ``beta=``, with ``inline=True``, is a buffer or view of ``acc``'s shape and
+    type: ``acc = beta * acc + a @ b``, each accumulator block scaled as it is
+    read, before the first product joins it.
     """
     from air.dialects import linalg
 
@@ -1986,8 +1991,10 @@ def dot(
                 "air.api.ops.dot(inline=True) takes no alpha, transpose_b or "
                 "kernel: lay b out as [.., N/n, K/k, k, n] with a view instead"
             )
-        _dot_inline(a, b, acc)
+        _dot_inline(a, b, acc, beta)
         return Token()
+    if beta is not None:
+        raise NotImplementedError("air.api.ops.dot: beta= needs inline=True")
     for name, buf in (("a", a), ("b", b), ("acc", acc)):
         if buf is None:
             raise TypeError(f"air.api.ops.dot requires {name}=")
@@ -2128,9 +2135,10 @@ def _flat_memref(buf):
     return memref.collapse_shape(flat, buf.value, [list(range(len(t.shape)))])
 
 
-def _dot_inline(a, b, acc):
-    """``acc += a @ b`` over blocked operands with leading batch axes, as
-    ``vector.contract``s in one ``scf.for`` over K/k per batch index."""
+def _dot_inline(a, b, acc, beta=None):
+    """``acc = beta * acc + a @ b`` (no beta: 1) over blocked operands with
+    leading batch axes, as ``vector.contract``s in one ``scf.for`` over K/k per
+    batch index."""
     import contextlib
 
     from air.dialects import arith, vector
@@ -2198,6 +2206,15 @@ def _dot_inline(a, b, acc):
                 "operand that does not vary"
             )
     _check_blocked_operands(*(_Shaped(o[2]) for o in ops_.values()))
+    bop = None
+    if beta is not None:
+        bop = _dot_operand("beta", storage_of(beta))
+        if bop[0].dtype is not ops_["acc"][0].dtype or bop[2] != ops_["acc"][2]:
+            raise ValueError(
+                "air.api.ops.dot: beta is acc's shape and type; got "
+                f"{bop[0].dtype.name} {tuple(bop[2])}, acc "
+                f"{ops_['acc'][0].dtype.name} {tuple(ops_['acc'][2])}"
+            )
     kt, mt, m, k = ops_["a"][2][-4:]
     nt, n = ops_["b"][2][-4], ops_["b"][2][-1]
 
@@ -2209,6 +2226,13 @@ def _dot_inline(a, b, acc):
     if bfp and (m, k, n) != (8, 8, 8):
         raise NotImplementedError(
             f"air.api.ops.dot: bfp16 blocks contract 8x8x8, got m, k, n = {m, k, n}"
+        )
+    if bop is not None and [
+        i * bop[3][-2] + j * bop[3][-1] for i in range(m) for j in range(n)
+    ] != list(range(m * n)):
+        raise NotImplementedError(
+            "air.api.ops.dot(inline=True): beta's blocks are not contiguous "
+            f"(strides {tuple(bop[3])})"
         )
     if block("acc", m, n) != list(range(m * n)):
         raise NotImplementedError(
@@ -2256,6 +2280,8 @@ def _dot_inline(a, b, acc):
 
     idx = IndexType.get()
     mem = {name: _flat_memref(o[0]) for name, o in ops_.items()}
+    if bop is not None:
+        mem["beta"] = _flat_memref(bop[0])
     etype = {name: MemRefType(v.type).element_type for name, v in mem.items()}
 
     def const(v):
@@ -2271,6 +2297,8 @@ def _dot_inline(a, b, acc):
         return arith.ConstantOp(t, attr).result
 
     pad = {name: zero(name) for name in ops_}
+    if bop is not None:
+        pad["beta"] = pad["acc"]
 
     def address(base, terms, extra):
         """base + sum(iv * stride) + extra, as an index value."""
@@ -2313,10 +2341,16 @@ def _dot_inline(a, b, acc):
     def at_plus(at, j):
         return arith.addi(at, const(j)) if j else at
 
-    def read_acc(at):
+    def read_acc(at, bat=None):
         parts = [
             read("acc", at_plus(at, j), chunk, None) for j in range(0, m * n, chunk)
         ]
+        if bat is not None:
+            # scaled at the width read: a part, not the joined block
+            parts = [
+                arith.mulf(p, read("beta", at_plus(bat, j), chunk, None))
+                for p, j in zip(parts, range(0, m * n, chunk))
+            ]
         while len(parts) > 1:
             parts = [
                 vector.shuffle(a, b, list(range(2 * VectorType(a.type).shape[0])))
@@ -2367,18 +2401,30 @@ def _dot_inline(a, b, acc):
         def batch_terms(name):
             return list(zip(ivs, ops_[name][3]))
 
-        def offset(name, index):
-            s = ops_[name][3][len(batch) :]
+        def offset_of(op, index):
+            s = op[3][len(batch) :]
             return sum(i * st for i, st in zip(index, s))
+
+        def offset(name, index):
+            return offset_of(ops_[name], index)
 
         cs = [
             address(ops_["acc"][1], batch_terms("acc"), offset("acc", (t, i)))
             for t in range(nt)
             for i in range(mt)
         ]
-        accs = [read_acc(at) for at in cs]
 
-        def step(kb, accs):
+        def make_accs():
+            if bop is None:
+                return [read_acc(at) for at in cs]
+            bs = [
+                address(bop[1], list(zip(ivs, bop[3])), offset_of(bop, (t, i)))
+                for t in range(nt)
+                for i in range(mt)
+            ]
+            return [read_acc(at, bat) for at, bat in zip(cs, bs)]
+
+        def operands(kb):
             av = []
             for i in range(mt):
                 at = address(
@@ -2439,7 +2485,13 @@ def _dot_inline(a, b, acc):
                 # A bfp16 row shares one exponent, so b's rows must run along
                 # k: an [k, n] block is converted transposed, a block read as
                 # [n, k] as it is.
-                bq = [_to_bfp16(v, transpose=not b_t) for v in bv]
+                bv = [_to_bfp16(v, transpose=not b_t) for v in bv]
+            return av, bv
+
+        def contract(opnds, accs):
+            av, bv = opnds
+            if bfp:
+                bq = bv
                 return [
                     _matmul_bfp16(av[i], bq[t], accs[t * mt + i])
                     for t in range(nt)
@@ -2462,11 +2514,22 @@ def _dot_inline(a, b, acc):
         # A K loop of two trips is unrolled: it has no steady state to
         # pipeline, and as a loop it keeps the loop around it from being the
         # innermost one.
-        if kt <= 2:
-            results = accs
+        def step(kb, accs):
+            return contract(operands(kb), accs)
+
+        if kt <= 2 and bop is not None:
+            # every step's operands first, as a scaled accumulator's chain
+            # is long: their loads and conversions fill its gaps
+            pre = [operands(const(kk)) for kk in range(kt)]
+            results = make_accs()
+            for opnds in pre:
+                results = contract(opnds, results)
+        elif kt <= 2:
+            results = make_accs()
             for kk in range(kt):
                 results = step(const(kk), results)
         else:
+            accs = make_accs()
             loop = ForOp(const(0), const(kt), const(1), iter_args=accs)
             with InsertionPoint(loop.body):
                 yield_(step(loop.induction_variable, loop.inner_iter_args))
