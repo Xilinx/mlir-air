@@ -4117,14 +4117,16 @@ static bool isInterleavedHostTransferLoop(scf::ForOp for_op) {
   Operation *scope = for_op->getParentOfType<air::LaunchOp>();
   if (!scope)
     scope = for_op->getParentOfType<func::FuncOp>();
-  if (!scope)
-    return true;
-  std::set<std::string> all = hostSendSlots(scope);
+  SmallVector<Operation *> outer;
   for (Operation *p = for_op->getParentOp(); p && p != scope;
        p = p->getParentOp())
-    if (isa<scf::ForOp>(p) && hostSendSlots(p) != all)
-      return false;
-  return true;
+    if (isa<scf::ForOp>(p))
+      outer.push_back(p);
+  if (!scope || outer.empty())
+    return true;
+  std::set<std::string> all = hostSendSlots(scope);
+  return llvm::all_of(outer,
+                      [&](Operation *p) { return hostSendSlots(p) == all; });
 }
 
 struct AIRUnrollScfForIntoBDChain : public OpRewritePattern<scf::ForOp> {
@@ -11115,14 +11117,16 @@ private:
     // its trips, and the cores may need several of them at once. Apart, the
     // host would issue every task of one loop before the next loop's, and
     // the first would wait for data the host has not sent.
-    auto holdsInterleaved = [&](Operation *op) {
-      return keepInterleavedHostTransfers &&
-             op->walk([](scf::ForOp loop) {
-                 return isInterleavedHostTransferLoop(loop)
-                            ? WalkResult::interrupt()
-                            : WalkResult::advance();
-               }).wasInterrupted();
-    };
+    // (once per candidate: the pairs below ask again and again)
+    llvm::DenseMap<Operation *, bool> holds;
+    if (keepInterleavedHostTransfers)
+      for (Operation *op : candidate_ops)
+        holds[op] = op->walk([](scf::ForOp loop) {
+                        return isInterleavedHostTransferLoop(loop)
+                                   ? WalkResult::interrupt()
+                                   : WalkResult::advance();
+                      }).wasInterrupted();
+    auto holdsInterleaved = [&](Operation *op) { return holds.lookup(op); };
     llvm::MapVector<Operation *, SmallVector<Operation *>> depGraph;
     for (auto op : candidate_ops)
       depGraph[op] = SmallVector<Operation *>{};
