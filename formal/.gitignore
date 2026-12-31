@@ -1,4 +1,4 @@
-.lake/
+.lake
 test/Output/
 __pycache__/
 *.pyc
