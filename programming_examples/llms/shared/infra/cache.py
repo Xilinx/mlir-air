@@ -481,6 +481,20 @@ class KernelCache:
         self._shared_bos.clear()
         self.unload()
 
+    def adopt(self, name, device, kernel):
+        """Run kernel `name` as `kernel`, an ELF kernel of a hardware context the caller holds (an ELF of several
+        designs), instead of loading its cached ELF: load_and_run then allocates and reuses its buffers as for a loaded
+        kernel, and the caller's context is the only one open. unload() drops it."""
+        import types
+
+        self._loaded[name] = types.SimpleNamespace(
+            device=device,
+            kernel=kernel,
+            bo_instr=None,
+            instr_v=None,
+            unload=lambda: None,
+        )
+
     def unload(self):
         """Release this cache's hardware contexts; its buffers stay, and its next call of a kernel reloads it
         without rewriting the kernel's static inputs."""
@@ -867,7 +881,8 @@ class KernelCache:
 
         # Level 1: Load backend on first call (XRT context reuse)
         if name in self._loaded:
-            KernelCache._contexts.move_to_end((self._uid, name))
+            if (self._uid, name) in KernelCache._contexts:  # not an adopted one
+                KernelCache._contexts.move_to_end((self._uid, name))
         else:
             self._load_backend(name, backend_kwargs)
 
@@ -1019,7 +1034,8 @@ class KernelCache:
                 f"Available: {list(self.artifacts.keys())}"
             )
         if name in self._loaded:
-            KernelCache._contexts.move_to_end((self._uid, name))
+            if (self._uid, name) in KernelCache._contexts:  # not an adopted one
+                KernelCache._contexts.move_to_end((self._uid, name))
         else:
             self._load_backend(name, backend_kwargs)
         backend = self._loaded[name]

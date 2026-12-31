@@ -58,20 +58,18 @@ def build_lib(src, so, threads, deps=()):
 def build(out, threads):
     """kernels/hostops.c into out/libhostops.so with `threads` row threads,
     unless out already holds that build: the device build makes its own at
-    the default count. A stamp next to the library records its flags."""
+    the default count. A stamp next to the library records its flags and a
+    hash of its source (modification times say nothing when the source comes
+    from an archive, or the build sits on another machine)."""
+    import hashlib
     import subprocess
 
     flags = _flags(threads)
     so = os.path.join(out, "libhostops.so")
     stamp = os.path.join(out, "libhostops.flags")
-    want = " ".join(flags)
-    if (
-        os.path.exists(so)
-        and os.path.exists(stamp)
-        and open(stamp).read() == want
-        and os.path.getmtime(stamp) >= os.path.getmtime(so)
-        and os.path.getmtime(so) >= os.path.getmtime(_SRC)
-    ):
+    with open(_SRC, "rb") as f:
+        want = " ".join(flags) + " " + hashlib.sha256(f.read()).hexdigest()
+    if os.path.exists(so) and os.path.exists(stamp) and open(stamp).read() == want:
         return
     subprocess.run(["gcc", *flags, _SRC, "-o", so, "-lm"], check=True)
     with open(stamp, "w") as f:
@@ -97,7 +95,7 @@ def load(build_dir):
     _lib.glu_tile_a.argtypes = [_p, _i, _i, _i, _i, _i, _p, _l, _l]
     _lib.tile_a_rows_n.argtypes = [_p, _i, _i, _i, _i, _i, _p, _p, _p, _p, _p, _p]
     _lib.glu_tile_a_n.argtypes = [_i, _i, _i, _i, _i, _p, _p, _p, _p, _p]
-    _lib.rs_scatter_n.argtypes = [_p, _i, _i, _i, _p, _i, _i, _i, _i] + [_p] * 6
+    _lib.rs_scatter_n.argtypes = [_p, _i, _i, _i, _p, _i, _i, _i, _i] + [_p] * 7
     _lib.scatter_add_rows_n.argtypes = [_p, _i, _i, _p, _i, _i, _p, _p, _p, _p, _p]
     _lib.bf16_to_f32.argtypes = [_p, _i, _i, _i, _p]
     _lib.rs_untile.argtypes = [_p] + [_i] * 8 + [_p, _i]
@@ -260,17 +258,19 @@ def scatter_add_rows_n(out, jobs, b, n):
     )  # fmt: skip
 
 
-def rs_scatter_n(out, c, gnc, rounds, jobs, n):
+def rs_scatter_n(out, c, gnc, rounds, jobs, n, slot_mg=None):
     """out[rows] += w y for each job (coff, mg, rows, w) in turn, y the
     row-split GEMM's tile-ordered output (rs_untile's) at element coff of c
-    (bf16, the C buffer), its first n columns; one parallel region over out's
-    rows, each adding its jobs in job order."""
+    (bf16, the C buffer), its first n columns, laid out for slot_mg groups
+    (a run of mixed mg's slots) or else its own mg; one parallel region over
+    out's rows, each adding its jobs in job order."""
     from . import device as D
 
     if not jobs:
         return
     coff = np.asarray([j[0] for j in jobs], np.int64)
     mg = np.asarray([j[1] for j in jobs], np.int32)
+    mgl = mg if slot_mg is None else np.full(len(jobs), slot_mg, np.int32)
     t = np.asarray([len(j[2]) for j in jobs], np.int32)
     r0 = np.concatenate([[0], np.cumsum(t[:-1], dtype=np.int64)])
     rows = np.ascontiguousarray(np.concatenate([j[2] for j in jobs]), np.int64)
@@ -279,7 +279,8 @@ def rs_scatter_n(out, c, gnc, rounds, jobs, n):
     _lib.rs_scatter_n(
         out.ctypes.data, out.shape[1], out.shape[0], n, c.ctypes.data, gnc,
         rounds, D.HR, len(jobs), coff.ctypes.data, mg.ctypes.data,
-        t.ctypes.data, r0.ctypes.data, rows.ctypes.data, w.ctypes.data,
+        mgl.ctypes.data, t.ctypes.data, r0.ctypes.data, rows.ctypes.data,
+        w.ctypes.data,
     )  # fmt: skip
 
 

@@ -22,7 +22,8 @@ from pathlib import Path
 from ..fused_prefill import device as D
 from ..fused_prefill import hostops as H
 from ..fused_prefill import packing as PK
-from ..fused_prefill.engine import RSEngine, built_max_len
+from ..fused_prefill import rs_slots as RX
+from ..fused_prefill.engine import RSEngine, built_max_len, expert_slack
 
 GU, DN = "gu", "down"
 GROUP = 4 * D.Q4K_PF_BYTES  # one column block of a 128-row group, laid out
@@ -74,18 +75,33 @@ def build(spec_name, d_model, inter, argv=None):
     )
 
 
+def elf_modules(d_model, inter, layers, experts):
+    """The experts' funcs of a model's prefill ELF (rs_slots.modules), for a weight buffer of `layers` layers of
+    `experts` experts (Experts.hold)."""
+    sp = spec(d_model, inter)
+    rg_gu, ncb_x, rg_dn, ncb_h = groups(d_model, inter)
+    rows = (
+        layers * experts * (rg_gu * ncb_x + rg_dn * ncb_h) * GROUP
+        + expert_slack(sp.SHAPES[DN])
+    ) // GROUP
+    return RX.modules(sp.CFG, sp.SHAPES[GU], sp.SHAPES[DN], rows)
+
+
 class Experts(RSEngine):
     """The experts device of BUILD_DIR (build.main("experts:<d_model>:<inter>", ...)) on its own hw_context."""
 
-    def __init__(self, build_dir, d_model, inter, threads=8):
+    def __init__(self, build_dir, d_model, inter, threads=8, elf=None):
+        """elf: the model's prefill ELF (elf_ctx.ElfCtx, elf_modules' funcs in it): the experts run there, a part's
+        jobs of any mg in one call (rs_slots.SlotExperts)."""
         H.build(build_dir, threads)
         sp = spec(d_model, inter)
         max_len = built_max_len(build_dir, sp.max_len)
-        super().__init__(build_dir, sp.config(max_len), max_len)
+        super().__init__(build_dir, sp.config(max_len), max_len, elf=elf)
         self.gu, self.dn = sp.SHAPES[GU], sp.SHAPES[DN]
         self.rg_gu, self.ncb_x, rg_dn, ncb_h = groups(d_model, inter)
         self.dn_off = self.rg_gu * self.ncb_x * GROUP  # the down's bytes into an expert
         self.expert_bytes = self.dn_off + rg_dn * ncb_h * GROUP
+        self.slots = RX.SlotExperts(self, elf) if elf is not None else None
 
     def hold(self, layers, experts):
         """The uint8 map of a buffer of `layers` layers of `experts` experts each (hold_experts); pack them in."""
@@ -98,4 +114,38 @@ class Experts(RSEngine):
 
     def run(self, h, top_i, top_v, j, **kw):
         """The routed experts' weighted sum of h [n, d_model] for held layer j (RSEngine.experts)."""
-        return self.experts(h, top_i, top_v, j, self.dn_off, self.gu, self.dn, **kw)
+        run = self.slots.experts if self.slots is not None else self.experts
+        return run(h, top_i, top_v, j, self.dn_off, self.gu, self.dn, **kw)
+
+
+def prefill_elf(build_dir, spec_name, d_model, inter, layers, experts, extra=()):
+    """The prefill ELF of a MoE model built into build_dir by build(spec_name, d_model, inter, ...): its fused prefill
+    device's funcs, the experts' (elf_modules, for `layers` layers of `experts` experts held) and the modules `extra`
+    ((text, object directory, aircc options), as AttnO.module gives), in one full ELF on one hw_context
+    (elf_ctx.ElfCtx). Built on first use into build_dir/elf, again when any module changes.
+    """
+    import hashlib
+    import json
+
+    import pyxrt as xrt
+
+    from ..fused_prefill import build as FB
+    from ..fused_prefill.elf_ctx import ElfCtx
+
+    build_dir = Path(build_dir)
+    texts = [FB.fused_module(FB.load_spec(spec_name))]
+    texts += elf_modules(d_model, inter, layers, experts)
+    objs, opts = [build_dir, build_dir / "experts"], {}
+    for text, obj_dir, o in extra:
+        texts.append(text)
+        objs.append(Path(obj_dir))
+        opts.update(o)
+    digest = hashlib.sha256(
+        "\n".join(texts + [json.dumps(opts, sort_keys=True)]).encode()
+    ).hexdigest()[:16]
+    out = build_dir / "elf"
+    stamp = out / "digest"
+    if not stamp.exists() or stamp.read_text() != digest:
+        FB.build_elf(out, texts, objs, opts)
+        stamp.write_text(digest)
+    return ElfCtx(xrt.device(0), out)

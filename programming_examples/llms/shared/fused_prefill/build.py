@@ -333,6 +333,81 @@ def _compile(args):
     return name, hashlib.sha256(cdo).hexdigest()
 
 
+def _elf_sequences(npu_mlir):
+    """The main device's sequences of a lowered module: (device of each func's
+    sequence, buffer arguments of each sequence)."""
+    from aie.ir import Context, Module
+
+    from aie.dialects import aie, aiex  # noqa: F401  (registers the dialects)
+
+    device, buffers = {}, {}
+    with Context():
+        mod = Module.parse(Path(npu_mlir).read_text())
+        for dev in mod.body.operations:
+            if str(dev.attributes["sym_name"]).strip('"') != "main":
+                continue
+            for seq in dev.regions[0].blocks[0].operations:
+                if seq.operation.name != "aie.runtime_sequence":
+                    continue
+                name = str(seq.attributes["sym_name"]).strip('"')
+                block = seq.regions[0].blocks[0]
+                buffers[name] = sum("memref" in str(a.type) for a in block.arguments)
+                ops = list(block.operations)
+                if len(ops) == 1 and ops[0].operation.name == "aiex.configure":
+                    sym = str(ops[0].attributes["symbol"]).lstrip("@")
+                    device[name.removeprefix("run_")] = sym
+    return device, buffers
+
+
+def build_elf(out, texts, objs, options=None):
+    """One full ELF of every func of the modules `texts` (linked as _link
+    does), its devices configured by control packets, into out: the ELF, its
+    scratchpad parameters, aircc's host rules, and elf.json, which names the
+    device each func drives and the buffer arguments of each main sequence
+    (elf_ctx.ElfCtx runs it). objs: directories of the objects the cores link.
+    options: aircc options of the module beyond those (XRTBackend keyword
+    arguments)."""
+    from air.backend.xrt import XRTBackend
+    from air.ir import Context, Module
+
+    out = Path(out)
+    work = out / "work"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    for d in objs:
+        for o in Path(d).glob("*.o"):
+            dst = work / o.name
+            if not dst.exists():
+                os.symlink(o.resolve(), dst)
+            elif dst.read_bytes() != o.read_bytes():
+                raise ValueError(f"two objects named {o.name}: {dst.resolve()}, {o}")
+    text = _link(texts)
+    cwd = os.getcwd()
+    os.chdir(work)
+    try:
+        be = XRTBackend(
+            verbose=False,
+            omit_while_true_loop=False,
+            output_format="elf",
+            ctrl_pkt_configure=True,
+            **(options or {}),
+        )
+        with Context():
+            art = be.compile(Module.parse(text), output_binary_name="prefill")
+        be.unload()
+    finally:
+        os.chdir(cwd)
+    device, buffers = _elf_sequences(work / "air_project" / "npu.air.mlir")
+    shutil.copy(work / art.output_binary, out / "prefill.elf")
+    shutil.copy(work / "params.txt", out / "params.txt")
+    shutil.rmtree(out / "host", ignore_errors=True)
+    shutil.copytree(work / "air_project" / "host", out / "host")
+    (out / "elf.json").write_text(
+        json.dumps(dict(elf="prefill.elf", device=device, buffers=buffers), indent=1)
+    )
+    shutil.rmtree(work)
+
+
 def main(spec_name, argv=None):
     """python3 build.py BUILD_DIR [-j N] [--max-len N], for the spec spec_name
     (load_spec). Returns the parsed arguments."""
