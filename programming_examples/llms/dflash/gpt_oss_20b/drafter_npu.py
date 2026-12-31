@@ -8,7 +8,7 @@ Per layer three dispatches of persistent, bound runs (verify_b8's way):
               core (kernels/draft_pre.cc: + bias, q_norm / k_norm per head,
               RoPE at P + t, 1/8) -> the 8 rows' K/V into the drafter's
               device cache at P .. P + 7 -> NON-causal attention over keys 0
-              .. P + 7, no sinks (kernels/draft_attn.cc) -> O (no bias)
+              .. P + 7, no sinks (attn_gen.py's draft_attn.o) -> O (no bias)
   draft_gu    dense16 over gate then up (120 row groups x 23 column blocks)
   draft_dn    dense16 over down (24 row groups x 60 column blocks)
 The host does the embedding, the RMSNorms, o's bias, SiLU(gate) up and the

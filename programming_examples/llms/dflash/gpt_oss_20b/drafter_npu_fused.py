@@ -19,7 +19,7 @@ Tile map (layers24's)
                 path lh (15 chunks)]: unit 1 = x1 (QKV), h path 7 dummies + the
                 pair's 8 o chunks; unit 2 = x2 (FFN), h path the 15 h chunks
   pair p        pre core (p, 4) (kernels/draft_pre.cc: bias, q/k norm, RoPE)
-                and attention cores (p, 2|3) (kernels/draft_attn.cc:
+                and attention cores (p, 2|3) (attn_gen.py's draft_attn.o:
                 non-causal, no sinks), the new rows into the cache tail
   (0, 5) (1, 5) residual cores (layers24_res.cc, unchanged): h float32 across
                 waves, RMSNorm 1 and 2 rows, + bo, + the 4 columns' partials
