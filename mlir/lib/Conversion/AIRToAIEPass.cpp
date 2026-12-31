@@ -1486,7 +1486,40 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
         if (air::isL1(memrefTy)) {
           // fused herds sometimes have L1 memref allocation outside of herds.
           // mapping them back
-          remap.map(karg, h.getKernelOperand(ki));
+          Value operand = h.getKernelOperand(ki);
+          // Rebuild a view of an L1 buffer in the core, on the buffer
+          // itself, so that the buffer and all its views end up as one
+          // buffer.
+          SmallVector<Operation *> views;
+          for (Value v = operand;
+               auto view = v.getDefiningOp<ViewLikeOpInterface>();
+               v = view.getViewSource())
+            views.push_back(view);
+          for (Operation *view : llvm::reverse(views)) {
+            IRMapping viewMap;
+            for (Value o : view->getOperands()) {
+              if (o == cast<ViewLikeOpInterface>(view).getViewSource())
+                continue;
+              if (remap.contains(o)) {
+                viewMap.map(o, remap.lookup(o));
+              } else if (Operation *def = o.getDefiningOp();
+                         def && def->hasTrait<OpTrait::ConstantLike>()) {
+                viewMap.map(o, core_builder.clone(*def)->getResult(0));
+              } else {
+                return view->emitOpError(
+                    "views an L1 buffer a herd takes with an offset, size or "
+                    "stride the core cannot compute; pass the buffer and take "
+                    "the view in the herd");
+              }
+            }
+            if (view != views.back())
+              viewMap.map(cast<ViewLikeOpInterface>(view).getViewSource(),
+                          remap.lookup(
+                              cast<ViewLikeOpInterface>(view).getViewSource()));
+            remap.map(view->getResult(0),
+                      core_builder.clone(*view, viewMap)->getResult(0));
+          }
+          remap.map(karg, remap.lookupOrDefault(operand));
           continue;
         }
 
@@ -2439,6 +2472,10 @@ checkUntokenedSharedL1(AIE::BufferOp sharedBuffer,
     // do not count.
     bool touches = coreOp
                        .walk([&](Operation *op) {
+                         // A view does not access the buffer; the uses of
+                         // its result are checked as aliases.
+                         if (isa<ViewLikeOpInterface>(op))
+                           return WalkResult::advance();
                          if (accessReachableInCore(op) &&
                              llvm::any_of(op->getOperands(), [&](Value v) {
                                return aliases.contains(v);
@@ -2982,6 +3019,14 @@ LogicalResult createAIEModulesAndOutlineCores(
   // This includes both local L1 buffers (used by single herd) and shared L1
   // buffers (used by multiple herds for inter-herd communication).
   std::vector<Value> sharedL1Memrefs;
+  // The buffer an L1 operand is a view of, or the operand itself. The cores
+  // use that buffer directly (each rebuilt the view on it), so it is what
+  // gets placed.
+  auto viewedBuffer = [](Value operand) {
+    while (auto view = operand.getDefiningOp<ViewLikeOpInterface>())
+      operand = view.getViewSource();
+    return operand;
+  };
   // The buffer a herd's token operand is bound to, under any views of it.
   auto tokenBuffer = [](Value operand) -> Value {
     auto t = operand.getDefiningOp<air::TokenAllocOp>();
@@ -3004,6 +3049,9 @@ LogicalResult createAIEModulesAndOutlineCores(
       if (!memrefTy)
         continue;
       if (!air::isL1(memrefTy))
+        continue;
+      oper = viewedBuffer(oper);
+      if (!oper.getDefiningOp())
         continue;
       push_back_if_unique<Value>(sharedL1Memrefs, oper);
     }
@@ -3047,6 +3095,9 @@ LogicalResult createAIEModulesAndOutlineCores(
       if (!memrefTy)
         continue;
       if (!air::isL1(memrefTy))
+        continue;
+      oper = viewedBuffer(oper);
+      if (!oper.getDefiningOp())
         continue;
       sharedL1AllocsToHerdMap[oper.getDefiningOp()].insert(h);
     }
