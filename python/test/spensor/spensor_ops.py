@@ -18,6 +18,7 @@ from xdsl.context import Context
 from xdsl.dialects import func, arith
 import spensor.dialects.spensor_dialect as spensor
 
+
 def getConsantIndex(val: int):
     return arith.ConstantOp.from_int_and_width(val, IndexType())
 
@@ -57,7 +58,9 @@ def getReduceCascade(ctx: Context) -> ModuleOp:
     arg0_l1 = spensor.MoveOp(arg0_l2, L1_memory)
     reduce_res = spensor.ReduceSumOp(arg0_l1)
 
-    combine_res = spensor.NDCombineOp(reduce_res, nd_dim=const_0, dim=const_1, memory=L2_memory)
+    combine_res = spensor.NDCombineOp(
+        reduce_res, nd_dim=const_0, dim=const_1, memory=L2_memory
+    )
     combine_res_l1 = spensor.MoveOp(combine_res, L1_memory)
     combine_reduce_res = spensor.ReduceSumOp(combine_res_l1)
 
@@ -87,6 +90,7 @@ def getReduceCascade(ctx: Context) -> ModuleOp:
     )
     module_op = ModuleOp([declare_l1, declare_l2, declare_l3, func_op])
     return module_op
+
 
 ctx = Context()
 module_op = getReduceCascade(ctx)

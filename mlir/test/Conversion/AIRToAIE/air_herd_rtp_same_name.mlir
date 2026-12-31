@@ -28,13 +28,13 @@
 // NPU: aiex.npu.rtp_write(@__air_herd_rtp1_0_2, 0, %arg1)
 
 // Under output-elf the scalars go through scratchpad parameters instead, one
-// for each herd of the name too (see herd_rtp_scratchpad_skip.mlir for the
-// runtime sequence's side).
-// ELF-DAG: aiex.scratchpad_parameter @__air_param_h_0 : i32
-// ELF-DAG: aiex.scratchpad_parameter @__air_param_h_rtp1_0 : i32
+// per function argument, so one for each herd here (see
+// herd_rtp_scratchpad_skip.mlir for the runtime sequence's side).
+// ELF-DAG: aiex.scratchpad_parameter @__air_param_argrtp_0 : i32
+// ELF-DAG: aiex.scratchpad_parameter @__air_param_argrtp_1 : i32
 // ELF: aie.core
-// ELF: aiex.read_scratchpad_parameter @__air_param_h_0 : i32
-// ELF: aiex.read_scratchpad_parameter @__air_param_h_rtp1_0 : i32
+// ELF: aiex.read_scratchpad_parameter @__air_param_argrtp_0 : i32
+// ELF: aiex.read_scratchpad_parameter @__air_param_argrtp_1 : i32
 
 module {
   func.func @two_herds(%arg0: i32, %arg1: i32) {

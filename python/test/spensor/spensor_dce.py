@@ -20,7 +20,6 @@ import spensor.dialects.spensor_dialect as spensor
 from spensor.passes.spensor_dce import SpensorDeadCodeElimination
 
 
-
 def getModule(ctx: Context) -> ModuleOp:
     L1_memory = spensor.MemoryType("L1", [6])
     L2_memory = spensor.MemoryType("L2", [])
@@ -54,6 +53,7 @@ def getModule(ctx: Context) -> ModuleOp:
     )
     module_op = ModuleOp([declare_l1, declare_l2, declare_l3, func_op])
     return module_op
+
 
 ctx = Context()
 module_op = getModule(ctx)

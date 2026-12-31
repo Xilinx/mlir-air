@@ -332,3 +332,43 @@ module {
     return
   }
 }
+
+// -----
+
+// A runtime count of steps of a strided pattern -- per step 3 rows of 64
+// elements, 128 apart, the steps 1024 apart -- with a runtime start row. A full
+// ELF has a BD dimension to spare for the steps: the BD keeps the pattern as
+// its two inner dimensions, the steps as the third, and its length parameter
+// counts the steps, so the count may be zero (the BD moves nothing; a repeat
+// count would run at least once). The third dimension is sized for the most
+// steps the buffer holds after the static offset. One parameter per argument
+// serves every unit.
+
+// ELF-DAG:   aiex.scratchpad_parameter @__air_param_arglen_1 : i32
+// ELF-DAG:   aiex.scratchpad_parameter @__air_param_argoff_2_x128_p0 : i32
+// ELF-LABEL: aie.runtime_sequence @seg_steps_sequence
+// ELF:         aie.dma_bd(%{{.*}} : memref<65536xi8> offset = 64 len = 0 sizes = [64, 3, 64] strides = [1024, 128, 1]) {length_parameter = @__air_param_arglen_1, length_unit = 192 : i32, offset_parameter = @__air_param_argoff_2_x128_p0}
+// ELF:       aiex.dma_start_task
+// ELF-NOT:     repeat_parameter
+
+// SSA-LABEL: aie.runtime_sequence @steps
+// SSA-NOT:     length_parameter
+// SSA:         aiex.dma_configure_task_for @airMemcpyId2 repeat %{{.*}} : i32
+module {
+  aie.device(npu2) {
+    %shim_noc_tile_0_0 = aie.tile(0, 0)
+    aie.shim_dma_allocation @airMemcpyId2(%shim_noc_tile_0_0, MM2S, 0)
+  } {sym_name = "seg_steps"}
+  func.func @steps(%arg0: memref<65536xi8>, %n: i64, %row: i64) {
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c2_i32 = arith.constant 2 : i32
+    %c3_i64 = arith.constant 3 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %c128_i64 = arith.constant 128 : i64
+    %c1024_i64 = arith.constant 1024 : i64
+    %p = airrt.segment_load "seg_steps" : i64
+    airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %row, %c64_i64], [%c1_i64, %n, %c3_i64, %c64_i64], [%c0_i64, %c1024_i64, %c128_i64, %c1_i64]) {metadata = @airMemcpyId2} : (i32, i64, i64, memref<65536xi8>)
+    return
+  }
+}

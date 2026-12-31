@@ -60,3 +60,46 @@ func.func @herd_in_launch_loop(%arg0: memref<4xi32>) {
   }
   return
 }
+
+
+// Two funcs drive segments of one name, so one device: AIRToAIE lowered the
+// first func's herd to the cores and recorded the scratchpad parameter each of
+// its slots reads (air.herd_params). The second func's herd of the same name
+// runs on those cores, so its herd_load takes the same record, and each
+// herd_load carries its herd's record for airrt-to-npu.
+// CHECK-LABEL: func.func @shared_first
+// CHECK: airrt.herd_load "shh" {{.*}}air.herd_params = ["__air_param_argrtp_0"]
+// CHECK-LABEL: func.func @shared_second
+// CHECK: airrt.herd_load "shh" {{.*}}air.herd_params = ["__air_param_argrtp_0"]
+func.func @shared_first(%arg0: i32) {
+  air.launch () in () args(%l=%arg0) : i32 {
+    air.segment @shseg args(%s=%l) : i32 {
+      %c1 = arith.constant 1 : index
+      air.herd @shh tile(%tx, %ty) in (%sx = %c1, %sy = %c1) args(%a = %s) : i32 attributes {air.herd_params = ["__air_param_argrtp_0"]} {
+        %zero = arith.constant 0 : index
+        %dst = memref.alloc() : memref<1xi32, 2>
+        memref.store %a, %dst[%zero] : memref<1xi32, 2>
+        air.herd_terminator
+      }
+      air.segment_terminator
+    }
+    air.launch_terminator
+  }
+  return
+}
+func.func @shared_second(%arg0: i32) {
+  air.launch () in () args(%l=%arg0) : i32 {
+    air.segment @shseg args(%s=%l) : i32 {
+      %c1 = arith.constant 1 : index
+      air.herd @shh tile(%tx, %ty) in (%sx = %c1, %sy = %c1) args(%a = %s) : i32 {
+        %zero = arith.constant 0 : index
+        %dst = memref.alloc() : memref<1xi32, 2>
+        memref.store %a, %dst[%zero] : memref<1xi32, 2>
+        air.herd_terminator
+      }
+      air.segment_terminator
+    }
+    air.launch_terminator
+  }
+  return
+}

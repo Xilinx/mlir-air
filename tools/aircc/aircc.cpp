@@ -1517,6 +1517,10 @@ static LogicalResult runAieCompilation() {
     return failure();
   if (failed(saveModule(npuModule.get(), npuFile)))
     return failure();
+  bool keptConfiguration = false;
+  npuModule->walk([&](xilinx::AIEX::ConfigureOp configure) {
+    keptConfiguration |= configure->hasAttr("keep");
+  });
   if (failed(writeHostSidecars(npuModule.get())))
     return failure();
 
@@ -1605,6 +1609,15 @@ static LogicalResult runAieCompilation() {
       aieccCmd.push_back("--ctrlpkt-optimize");
       aieccCmd.push_back("--ctrlpkt-multicast-span=" +
                          std::to_string(resolvedNumCols));
+      // A kept configuration (aiex.configure {keep}, in the cfg_ sequences
+      // airrt-to-npu adds for a device several funcs drive) needs
+      // control-packet teardown: devices then switch by teardown instead of a
+      // PDI load, and the overlay's PDI load moves to the ELF's reconfig_init
+      // entry.
+      if (keptConfiguration) {
+        aieccCmd.push_back("--reconfig-teardown");
+        aieccCmd.push_back("--reconfig-init-entry");
+      }
     } else if (!isAIE4) {
       aieccCmd.push_back("--expand-load-pdis");
     }

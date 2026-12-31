@@ -135,16 +135,24 @@ static int64_t enclosingLoopTrips(mlir::Operation *op) {
 // multi-trip loop. Returns {count, anyMultiTrip}. Both
 // deviceHasSingleTripCascade and markDevicesNeedingLockReset need this
 // information; centralizing it here avoids duplicating the walk.
+// Per control func: a device driven by several funcs (segments of one name)
+// runs each as a dispatch of its own, so the count is the most any one has.
 static std::pair<int64_t, bool> countLaunchEnds(xilinx::AIE::DeviceOp device) {
-  int64_t n = 0;
+  llvm::DenseMap<Operation *, int64_t> perFunc;
   bool anyMultiTrip = false;
   device.walk([&](xilinx::airrt::WaitAllOp wa) {
     if (!wa->hasAttr("air.launch_end"))
       return;
-    ++n;
+    Operation *f = wa->getParentOfType<mlir::func::FuncOp>();
+    if (!f)
+      f = wa->getParentOfType<xilinx::AIE::RuntimeSequenceOp>();
+    ++perFunc[f];
     if (enclosingLoopTrips(wa) != 1)
       anyMultiTrip = true;
   });
+  int64_t n = 0;
+  for (auto &[f, c] : perFunc)
+    n = std::max(n, c);
   return {n, anyMultiTrip};
 }
 
@@ -278,14 +286,21 @@ static void markDevicesNeedingLockReset(mlir::ModuleOp module) {
 namespace {
 
 // True when AIRToAIE routed this herd slot through the scratchpad rather than
-// the RTP buffer. The declaration it emits at module scope is the contract
-// between the two passes; see the comment on isRuntimeHerdOperand in
-// AIRToAIEPass.cpp for why the decision is recorded rather than recomputed.
-// The name AIRToAIE gives the slot's parameter (getHerdParamName there): the
-// n-th herd of a name (air.herd_rtp_index on its herd_load) has its own.
+// the RTP buffer. The name it records on the herd (air.herd_params, carried
+// to the herd_load) is the contract between the two passes; see "Runtime herd
+// parameters via the scratchpad" in AIRToAIEPass.cpp for why the decision is
+// recorded rather than recomputed. A herd_load without the record names the
+// parameter by the herd: `__air_param_<herd>[_rtp<n>]_<slot>`, the n-th herd of
+// a name (air.herd_rtp_index on its herd_load) having its own.
 static std::string scratchpadParameterName(xilinx::AIE::CoreOp coreOp,
                                            xilinx::airrt::HerdLoadOp herdLoad,
                                            unsigned slot) {
+  if (auto names =
+          herdLoad->getAttrOfType<ArrayAttr>(xilinx::air::attrs::HerdParams)) {
+    if (slot >= names.size())
+      return "";
+    return cast<StringAttr>(names[slot]).getValue().str();
+  }
   auto herdName = coreOp->getAttrOfType<StringAttr>("air.herd_name");
   if (!herdName)
     return "";
@@ -347,13 +362,19 @@ static Value expandAffineOffset(OpBuilder &builder, Location loc, Value v) {
   Operation *def = v.getDefiningOp();
   if (!def)
     return v;
+  // (through casts, and through the adds and multiplies an offset folded
+  // from several dimensions is made of)
   if (llvm::isa<arith::IndexCastOp, arith::TruncIOp, arith::ExtUIOp,
-                arith::ExtSIOp>(def)) {
-    Value src = expandAffineOffset(builder, loc, def->getOperand(0));
-    if (src == def->getOperand(0))
-      return v;
+                arith::ExtSIOp, arith::AddIOp, arith::MulIOp>(def)) {
     IRMapping map;
-    map.map(def->getOperand(0), src);
+    bool changed = false;
+    for (Value o : def->getOperands()) {
+      Value e = expandAffineOffset(builder, loc, o);
+      changed |= e != o;
+      map.map(o, e);
+    }
+    if (!changed)
+      return v;
     return builder.clone(*def, map)->getResult(0);
   }
   auto apply = llvm::dyn_cast<affine::AffineApplyOp>(def);
@@ -390,6 +411,47 @@ static Value peelStaticAddends(Value v, OpBuilder &builder, Location loc,
     if (llvm::isa<arith::IndexCastOp, arith::TruncIOp, arith::ExtUIOp,
                   arith::ExtSIOp, arith::BitcastOp>(def)) {
       v = def->getOperand(0);
+      continue;
+    }
+    // A sum scaled by a constant -- a runtime index plus a static one on the
+    // same axis, times the axis's stride -- scales each addend: the static
+    // one stays on the BD like any other, so BDs that differ only in it
+    // share the runtime part's one parameter.
+    if (auto mul = llvm::dyn_cast<arith::MulIOp>(def)) {
+      Value k = mul.getRhs(), x = mul.getLhs();
+      if (!matchPattern(k, m_Constant()))
+        std::swap(k, x);
+      // (the sum may sit under the width adjustments too)
+      while (Operation *c = x.getDefiningOp())
+        if (llvm::isa<arith::IndexCastOp, arith::ExtUIOp, arith::ExtSIOp>(c))
+          x = c->getOperand(0);
+        else
+          break;
+      auto inner = x.getDefiningOp<arith::AddIOp>();
+      if (!matchPattern(k, m_Constant()) || !inner)
+        break;
+      bool lhsRuntime = reachesSequenceArg(inner.getLhs());
+      if (lhsRuntime == reachesSequenceArg(inner.getRhs()))
+        break;
+      auto widen = [&](Value a) -> Value {
+        if (a.getType() == k.getType())
+          return a;
+        if (a.getType().isIndex() || k.getType().isIndex())
+          return arith::IndexCastOp::create(builder, loc, k.getType(), a);
+        return arith::ExtSIOp::create(builder, loc, k.getType(), a);
+      };
+      Value rt = widen(lhsRuntime ? inner.getLhs() : inner.getRhs());
+      Value rawSt = lhsRuntime ? inner.getRhs() : inner.getLhs();
+      std::optional<int64_t> sc = getConstantIntValue(rawSt);
+      Value st = widen(rawSt);
+      // a constant addend stays one, for the sign check below
+      staticSides.push_back(
+          sc ? Value(arith::ConstantOp::create(
+                   builder, loc,
+                   builder.getIntegerAttr(k.getType(),
+                                          *sc * *getConstantIntValue(k))))
+             : Value(arith::MulIOp::create(builder, loc, st, k)));
+      v = arith::MulIOp::create(builder, loc, rt, k);
       continue;
     }
     auto add = llvm::dyn_cast<arith::AddIOp>(def);
@@ -501,6 +563,25 @@ static BlockArgument affineInSequenceArg(Value v, int64_t &scale,
   return blockArg;
 }
 
+// The parameters of a DMA's runtime offset, length or repeat are named by the
+// sequence argument they come from, so the BDs of a sequence that need the
+// same value share one. A device with several runtime sequences (one per func
+// driving it) names them by the sequence too: each sequence's argument numbers
+// mean its own operands, and a parameter's bounds are its own tasks'.
+static std::string sequenceParamPrefix(BlockArgument arg) {
+  auto seq =
+      dyn_cast<xilinx::AIE::RuntimeSequenceOp>(arg.getOwner()->getParentOp());
+  if (!seq)
+    return "";
+  auto device = seq->getParentOfType<xilinx::AIE::DeviceOp>();
+  unsigned n = 0;
+  if (device)
+    device.walk([&](xilinx::AIE::RuntimeSequenceOp) { n++; });
+  if (n < 2)
+    return "";
+  return seq.getSymName().str() + "_";
+}
+
 // A BD offset that traces back to the runtime sequence's own operand is
 // unknowable at compile time and belongs in the scratchpad. Anything else --
 // a constant, or an offset computed from constants -- stays on the normal
@@ -531,7 +612,8 @@ static StringAttr declareBlockArgOffsetParameter(ModuleOp module, Value offset,
               std::to_string(addend < 0 ? -addend : addend);
   }
   auto name = builder.getStringAttr(
-      "__air_param_argoff_" + std::to_string(blockArg.getArgNumber()) + suffix);
+      "__air_param_" + sequenceParamPrefix(blockArg) + "argoff_" +
+      std::to_string(blockArg.getArgNumber()) + suffix);
   if (!module.lookupSymbol(name)) {
     OpBuilder::InsertionGuard g(builder);
     builder.setInsertionPointToStart(module.getBody());
@@ -549,25 +631,20 @@ static StringAttr declareBlockArgOffsetParameter(ModuleOp module, Value offset,
 // `length_parameter` adds `arg * unit` elements at dispatch: the host writes
 // the argument itself, so one parameter per argument serves every unit.
 // Returns the parameter's name, or null if the length is not of that form.
-// With `atLeastOne`, a length of no base keeps one unit static instead, the
-// parameter holding `arg - 1`: a BD with an iteration takes no zero length.
+// A BD with an iteration takes the added length on every iteration, none
+// included (the shim DMA runs a zero-length iteration as an empty one).
 static StringAttr declareBlockArgLengthParameter(ModuleOp module, Value length,
                                                  OpBuilder &builder,
-                                                 int64_t &unit, int64_t &base,
-                                                 bool atLeastOne = false) {
+                                                 int64_t &unit, int64_t &base) {
   if (!module)
     return nullptr;
   BlockArgument blockArg =
       affineInSequenceArg(length, unit, base, /*widenOnly=*/true);
   if (!blockArg || unit <= 0 || base < 0)
     return nullptr;
-  std::string suffix;
-  if (atLeastOne && base == 0) {
-    base = unit;
-    suffix = "_x1_m1";
-  }
-  auto name = builder.getStringAttr(
-      "__air_param_arglen_" + std::to_string(blockArg.getArgNumber()) + suffix);
+  auto name = builder.getStringAttr("__air_param_" +
+                                    sequenceParamPrefix(blockArg) + "arglen_" +
+                                    std::to_string(blockArg.getArgNumber()));
   if (!module.lookupSymbol(name)) {
     OpBuilder::InsertionGuard g(builder);
     builder.setInsertionPointToStart(module.getBody());
@@ -613,7 +690,8 @@ static StringAttr declareBlockArgRepeatParameter(ModuleOp module, Value runs,
                        (addend < 0 ? "_m" : "_p") +
                        std::to_string(addend < 0 ? -addend : addend);
   auto name = builder.getStringAttr(
-      "__air_param_argrep_" + std::to_string(blockArg.getArgNumber()) + suffix);
+      "__air_param_" + sequenceParamPrefix(blockArg) + "argrep_" +
+      std::to_string(blockArg.getArgNumber()) + suffix);
   if (!module.lookupSymbol(name)) {
     OpBuilder::InsertionGuard g(builder);
     builder.setInsertionPointToStart(module.getBody());
@@ -736,6 +814,32 @@ static Value resolveSelect(Value v, Value cond, bool arm, OpBuilder &b,
   return clone->getResult(0);
 }
 
+// A runtime length under a BD iteration, as rows: a divisor of its unit (and
+// of its static part) that fits a BD's innermost wrap in whole address
+// granules, and how many such rows fit the buffer past `offset` and the
+// iteration's span. The shim DMA takes no iteration over a BD of no dimensions
+// whose length may be zero. Returns {0, 0} when no row fits twice.
+static std::pair<int64_t, int64_t>
+iterationRows(MemRefType memTy, const xilinx::air::DmaBdLimits &limits,
+              int64_t unit, int64_t base, int64_t offset, int64_t iterSize,
+              int64_t iterStride) {
+  int64_t elemBits = memTy.getElementTypeBitWidth();
+  int64_t maxRow = limits.maxWrap < 0
+                       ? unit
+                       : limits.maxWrap * limits.granuleBits / elemBits;
+  int64_t row = 0;
+  for (int64_t d = std::min(unit, maxRow); d > 0 && !row; d--)
+    if (unit % d == 0 && base % d == 0 &&
+        (d * elemBits) % limits.granuleBits == 0)
+      row = d;
+  if (!row)
+    return {0, 0};
+  int64_t most =
+      (memTy.getNumElements() - offset - (iterSize - 1) * iterStride) / row;
+  return most < 2 ? std::make_pair<int64_t, int64_t>(0, 0)
+                  : std::make_pair(most, row);
+}
+
 // Move a runtime BD length and an offset taken from a sequence argument into
 // scratchpad parameters, as the DMA lowering does when it can see them.
 static void parameterizeRuntimeBD(ModuleOp module, xilinx::AIE::DMABDOp bd) {
@@ -755,13 +859,29 @@ static void parameterizeRuntimeBD(ModuleOp module, xilinx::AIE::DMABDOp bd) {
       return;
   }
   if (len) {
-    StringAttr lenParam = declareBlockArgLengthParameter(
-        module, len, b, unit, base,
-        /*atLeastOne=*/bd.getIteration().has_value());
+    StringAttr lenParam =
+        declareBlockArgLengthParameter(module, len, b, unit, base);
     if (!lenParam)
       return;
     bd.getLenMutable().clear();
     bd.setStaticLenAttr(b.getI32IntegerAttr(base));
+    if (auto it = bd.getIteration()) {
+      auto memTy = dyn_cast<MemRefType>(bd.getBuffer().getType());
+      auto [most, row] =
+          memTy && memTy.hasStaticShape()
+              ? iterationRows(memTy,
+                              xilinx::air::getDmaBdLimits(
+                                  bd, xilinx::air::MemorySpace::L3),
+                              unit, base, bd.getConstantOffset().value_or(0),
+                              it->getSize(), it->getStride())
+              : std::make_pair<int64_t, int64_t>(0, 0);
+      if (!row)
+        return;
+      bd->setAttr(bd.getStaticSizesAttrName(),
+                  b.getDenseI64ArrayAttr({most, row}));
+      bd->setAttr(bd.getStaticStridesAttrName(),
+                  b.getDenseI64ArrayAttr({row, 1}));
+    }
     bd.setLengthParameterAttr(FlatSymbolRefAttr::get(lenParam));
     bd.setLengthUnitAttr(b.getI32IntegerAttr(unit));
   }
@@ -1581,6 +1701,13 @@ struct DmaToNpuPattern : public OpConversionPattern<airrt::DmaMemcpyNdOp> {
     Value dynLen;       // runtime transfer length, in elements (i64)
     Value dynOuterSize; // runtime repeat count (zero outer stride)
     Value dynOffset;    // runtime start offset, in elements (i64)
+    // Full ELF only: a runtime number of steps of a strided pattern. It becomes
+    // the outermost of the BD's dimensions, counted by a `length_parameter`,
+    // so the count may be zero (the BD moves nothing). wrapStride is the step
+    // in elements, wrapUnit the elements one step moves.
+    Value dynWrapLen;
+    int64_t wrapStride = 0, wrapUnit = 0;
+    unsigned wrapDim = 0;
     {
       for (auto ofr : mixedStrides)
         if (!getConstantIntValue(ofr))
@@ -1604,7 +1731,10 @@ struct DmaToNpuPattern : public OpConversionPattern<airrt::DmaMemcpyNdOp> {
                         list->begin() + dim + 1);
           dim = 0;
         }
-        Value dynVal = cast<Value>(mixedLengths[dim]);
+        // read as adds and multiplies of the sequence's argument, as an
+        // offset is (a DSL's slice bound may be an affine.apply)
+        Value dynVal = expandAffineOffset(rewriter, op.getLoc(),
+                                          cast<Value>(mixedLengths[dim]));
         int64_t below = 1;
         bool contiguous = true;
         for (int i = mixedLengths.size() - 1; i > (int)dim; i--) {
@@ -1640,6 +1770,42 @@ struct DmaToNpuPattern : public OpConversionPattern<airrt::DmaMemcpyNdOp> {
                                         rewriter, op.getLoc(),
                                         rewriter.getI64IntegerAttr(below)))
                                     .getResult();
+        } else if (int64_t unit, base;
+                   outputElf && thisStride != 0 &&
+                   (iterSize == 1 ||
+                    llvm::all_of(
+                        llvm::seq<unsigned>(0, dim),
+                        [&](unsigned i) {
+                          return i == iterDim ||
+                                 isConstantIntValue(mixedLengths[i], 1) ||
+                                 (i < iterDim &&
+                                  isConstantIntValue(mixedStrides[i], 0));
+                        })) &&
+                   (dim > 0 || !contiguous) &&
+                   llvm::count_if(
+                       llvm::seq<size_t>(dim + 1, mixedLengths.size()),
+                       [&](size_t i) {
+                         return i + 1 == mixedLengths.size() ||
+                                !isConstantIntValue(mixedLengths[i], 1);
+                       }) <= 2 &&
+                   llvm::all_of(
+                       llvm::seq<size_t>(dim + 1, mixedLengths.size()),
+                       [&](size_t i) {
+                         return isConstantIntValue(mixedLengths[i], 1) ||
+                                !isConstantIntValue(mixedStrides[i], 0);
+                       }) &&
+                   affineInSequenceArg(dynVal, unit, base,
+                                       /*widenOnly=*/true) &&
+                   unit > 0 && base == 0) {
+          // The runtime size becomes a BD dimension whose steps the BD's
+          // length counts: unlike a repeat count, which runs at least once,
+          // the count may be zero. Outer dimensions of stride 0 repeat the BD;
+          // one outer stepping dimension becomes its iteration. (An outermost
+          // runtime size over a contiguous step keeps the repeat count path.)
+          dynWrapLen = dynVal;
+          wrapDim = dim;
+          wrapStride = thisStride;
+          wrapUnit = unit * below;
         } else if (dim == 0) {
           // The outermost dim re-runs the descriptor, which the task's
           // repeat_count takes as an operand; a nonzero stride steps its
@@ -1775,6 +1941,38 @@ struct DmaToNpuPattern : public OpConversionPattern<airrt::DmaMemcpyNdOp> {
         auto dimLayout = AIE::BDDimLayoutAttr::get(ctx, size, stride);
         dimLayouts.push_back(dimLayout);
       }
+    }
+    // A runtime number of steps: the BD's outermost dimension is sized for
+    // the most steps the buffer holds (the length parameter decides how many
+    // run), the pattern's other dimensions below it.
+    if (dynWrapLen) {
+      auto memTy = dyn_cast<MemRefType>(op.getMemref().getType());
+      if (!memTy || !memTy.hasStaticShape())
+        return op->emitOpError("a runtime count of strided steps needs a "
+                               "static buffer");
+      int64_t span = 1;
+      for (int i = wrapDim + 1; i < 4; i++)
+        span += (staticSizes[i] - 1) * staticStrides[i];
+      if (iterSize > 1)
+        span += (iterSize - 1) * iterStride;
+      int64_t most =
+          (memTy.getNumElements() - totalOffset - span) / wrapStride + 1;
+      if (most < 2)
+        return op->emitOpError("runtime count of strided steps: the buffer "
+                               "holds fewer than two");
+      dimLayouts.clear();
+      dimLayouts.push_back(AIE::BDDimLayoutAttr::get(ctx, most, wrapStride));
+      for (int i = wrapDim + 1; i < 4; i++)
+        if (staticSizes[i] > 1 || i == 3)
+          dimLayouts.push_back(
+              AIE::BDDimLayoutAttr::get(ctx, staticSizes[i], staticStrides[i]));
+      transferLen = 0;
+      // the dimensions outside it (stride 0 or extent 1, or the one that
+      // steps) repeat it
+      int64_t runs = 1;
+      for (unsigned i = 0; i < wrapDim; i++)
+        runs *= staticSizes[i];
+      repeatCount = runs - 1;
     }
     // A runtime-length BD has no dimensions: an inner stepping dimension runs
     // as repeats of its iteration.
@@ -1926,21 +2124,34 @@ struct DmaToNpuPattern : public OpConversionPattern<airrt::DmaMemcpyNdOp> {
             op->getParentOfType<ModuleOp>(), dynOffset, rewriter, offResidual);
       }
       if (!seqOffset || offParam)
-        lenParam = declareBlockArgLengthParameter(
-            op->getParentOfType<ModuleOp>(), dynLen, rewriter, lenUnit, lenBase,
-            /*atLeastOne=*/iterSize > 1);
+        lenParam =
+            declareBlockArgLengthParameter(op->getParentOfType<ModuleOp>(),
+                                           dynLen, rewriter, lenUnit, lenBase);
     }
     if (lenParam) {
       Value offset = dynOffsetI32;
       if (offParam)
         offset = castToI32(rewriter, op.getLoc(), addStaticOffset(offResidual));
+      // Under an iteration the length is counted in rows (iterationRows).
+      DenseI64ArrayAttr rowSizes, rowStrides;
+      if (iteration) {
+        auto [most, row] = iterationRows(
+            cast<MemRefType>(op.getMemref().getType()),
+            xilinx::air::getDmaBdLimits(op, xilinx::air::MemorySpace::L3),
+            lenUnit, lenBase, totalOffset, iterSize, iterStride);
+        if (!row)
+          return op->emitOpError("runtime length under an iteration: no row "
+                                 "of its unit fits a BD dimension twice");
+        rowSizes = rewriter.getDenseI64ArrayAttr({most, row});
+        rowStrides = rewriter.getDenseI64ArrayAttr({row, 1});
+      }
       AIE::DMABDOp::create(
           rewriter, op.getLoc(), memref, offset, /*len=*/Value(),
           /*static_offset=*/
           offset ? nullptr : rewriter.getI32IntegerAttr(totalOffset),
           /*static_len=*/rewriter.getI32IntegerAttr(lenBase),
           /*sizes=*/ValueRange{}, /*strides=*/ValueRange{},
-          /*static_sizes=*/nullptr, /*static_strides=*/nullptr,
+          /*static_sizes=*/rowSizes, /*static_strides=*/rowStrides,
           /*pad_dimensions=*/nullptr, /*bd_id_val=*/nullptr,
           /*bd_id=*/nullptr, pktAttr,
           /*out_of_order_id=*/nullptr, /*bd_tag=*/nullptr,
@@ -2039,6 +2250,22 @@ struct DmaToNpuPattern : public OpConversionPattern<airrt::DmaMemcpyNdOp> {
       AIE::DMABDOp::create(rewriter, op.getLoc(), memref,
                            static_cast<int>(totalOffset),
                            static_cast<int>(transferLen), dimsAttr, pktAttr);
+    }
+
+    if (dynWrapLen) {
+      int64_t unit = 0, base = 0;
+      StringAttr lenParam = declareBlockArgLengthParameter(
+          op->getParentOfType<ModuleOp>(), dynWrapLen, rewriter, unit, base);
+      if (!lenParam)
+        return op->emitOpError("runtime count of strided steps: no length "
+                               "parameter");
+      AIE::DMABDOp bd;
+      bodyBlock->walk([&](AIE::DMABDOp b) { bd = b; });
+      if (iterSize > 1)
+        bd.setIterationAttr(
+            AIE::BDIterationAttr::get(ctx, iterSize, iterStride, 0));
+      bd.setLengthParameterAttr(FlatSymbolRefAttr::get(lenParam));
+      bd.setLengthUnitAttr(rewriter.getI32IntegerAttr(wrapUnit));
     }
 
     // Create aie.end to terminate the block
@@ -2400,13 +2627,14 @@ struct HerdLoadToNpuPattern : public OpConversionPattern<airrt::HerdLoadOp> {
             }
             // AIRToAIE routes a herd's *runtime* scalars through the
             // scratchpad instead of this buffer, so that the value never has
-            // to be encoded into a static instruction stream (see
-            // isRuntimeHerdOperand there). It signals that by declaring
-            // `__air_param_<herd>_<slot>` at module scope; the host writes
-            // that parameter per dispatch and the core reads it directly, so
-            // there is nothing to write here. The symbol is the contract
-            // between the two passes -- re-deciding "is this constant?" here
-            // would risk the two disagreeing after canonicalization.
+            // to be encoded into a static instruction stream (see "Runtime
+            // herd parameters via the scratchpad" there). It records the
+            // slot's parameter on the herd (air.herd_params) and declares it
+            // at module scope; the host writes that parameter per dispatch and
+            // the core reads it directly, so there is nothing to write here.
+            // The record is the contract between the two passes: re-deciding
+            // "is this constant?" here could disagree with AIRToAIE after
+            // canonicalization.
             if (isScratchpadParameterSlot(module, coreOp, op, rtp_slot)) {
               // Which sequence argument the host writes it from, for hosts
               // that cannot tell by its name.
@@ -2415,10 +2643,31 @@ struct HerdLoadToNpuPattern : public OpConversionPattern<airrt::HerdLoadOp> {
               auto decl =
                   module.lookupSymbol<xilinx::AIEX::ScratchpadParameterOp>(
                       pname);
-              if (BlockArgument arg = affineInSequenceArg(oper, scale, addend))
-                decl->setAttr("air.source",
-                              rewriter.getDenseI64ArrayAttr(
-                                  {arg.getArgNumber(), scale, addend}));
+              // A slot AIRToAIE recorded (air.herd_params) reads the
+              // argument itself: its core recomputes the operand from it
+              // (air::getScalarSourceArg there).
+              BlockArgument arg;
+              if (op->hasAttr(xilinx::air::attrs::HerdParams)) {
+                arg = xilinx::air::getScalarSourceArg(oper);
+                scale = 1;
+                addend = 0;
+              } else {
+                arg = affineInSequenceArg(oper, scale, addend);
+              }
+              if (arg) {
+                auto src = rewriter.getDenseI64ArrayAttr(
+                    {arg.getArgNumber(), scale, addend});
+                // Several runtime sequences of one device may read it; the
+                // host writes it from one argument in each.
+                auto prev =
+                    decl->getAttrOfType<DenseI64ArrayAttr>("air.source");
+                if (prev && prev != src)
+                  return op->emitOpError("scratchpad parameter ")
+                         << pname << " is read from argument " << prev[0]
+                         << " by another runtime sequence and from argument "
+                         << arg.getArgNumber() << " by this one";
+                decl->setAttr("air.source", src);
+              }
               rtp_slot++;
               continue;
             }
@@ -2816,6 +3065,71 @@ struct PendingMainDevice {
   SmallVector<std::string> deviceNames;
   SmallVector<std::string> sequenceNames;
 };
+
+// A device that several funcs drive (one runtime sequence each on a shared
+// configuration, see moveFuncOpToEndOfDeviceOp) can stay configured across
+// their dispatches. For each such device the main device gets:
+//   cfg_<device>  configure the device and keep the configuration
+//   td_<device>   tear the kept configuration down
+//   run_<seq>     beside each of the device's main sequences <seq>: run it on
+//                 the kept configuration
+// A host running the device's funcs back to back then configures it once, and
+// switches to another device of the ELF with td_ of the one and cfg_ of the
+// other. Only main sequences consisting of a single configure take part.
+static void addResidentSequences(ModuleOp module) {
+  AIE::DeviceOp mainDevice;
+  for (auto d : module.getOps<AIE::DeviceOp>())
+    if (d.getSymName() == "main")
+      mainDevice = d;
+  if (!mainDevice)
+    return;
+  llvm::MapVector<StringRef, SmallVector<AIE::RuntimeSequenceOp>> byDevice;
+  for (auto seq : mainDevice.getOps<AIE::RuntimeSequenceOp>()) {
+    Block &body = seq.getBody().front();
+    if (!llvm::hasSingleElement(body))
+      continue;
+    if (auto configure = dyn_cast<AIEX::ConfigureOp>(body.front()))
+      byDevice[configure.getSymbol()].push_back(seq);
+  }
+  MLIRContext *ctx = module.getContext();
+  OpBuilder b(ctx);
+  b.setInsertionPoint(mainDevice.getBody()->getTerminator());
+  auto rename = [&](AIE::RuntimeSequenceOp seq, const Twine &name) {
+    seq.setSymNameAttr(StringAttr::get(ctx, name));
+  };
+  auto configureOf = [](AIE::RuntimeSequenceOp seq) {
+    return cast<AIEX::ConfigureOp>(seq.getBody().front().front());
+  };
+  for (auto &[device, seqs] : byDevice) {
+    if (seqs.size() < 2)
+      continue;
+    // The configuration alone, with the first sequence's arguments (the host
+    // binds its buffers; it moves no data).
+    auto cfg = cast<AIE::RuntimeSequenceOp>(b.clone(*seqs.front()));
+    rename(cfg, "cfg_" + device);
+    AIEX::ConfigureOp keep = configureOf(cfg);
+    for (Operation &op : llvm::make_early_inc_range(keep.getBody().front()))
+      op.erase();
+    keep->setAttr("keep", UnitAttr::get(ctx));
+    auto td = AIE::RuntimeSequenceOp::create(
+        b, keep.getLoc(), StringAttr::get(ctx, "td_" + device),
+        /*emit_parameter_sync_preamble=*/nullptr, /*trace_buffer=*/nullptr,
+        /*trace_slices=*/nullptr, /*scratchpad_parameters=*/nullptr);
+    td.getBody().push_back(new Block);
+    {
+      OpBuilder::InsertionGuard guard(b);
+      b.setInsertionPointToStart(&td.getBody().front());
+      AIEX::NpuWriteTeardownOp::create(b, keep.getLoc(),
+                                       FlatSymbolRefAttr::get(ctx, device),
+                                       UnitAttr::get(ctx));
+    }
+    for (AIE::RuntimeSequenceOp seq : seqs) {
+      auto run = cast<AIE::RuntimeSequenceOp>(b.clone(*seq));
+      rename(run, "run_" + seq.getSymName());
+      configureOf(run)->setAttr("resident", UnitAttr::get(ctx));
+    }
+  }
+}
 
 // Helper to create a main device with orchestration runtime_sequence.
 // This is used both for multi-device func lowering and for wrapping
@@ -4657,6 +4971,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       signalPassFailure();
       return;
     }
+    module.walk([&](AIE::RuntimeSequenceOp seq) {
+      if (auto device = seq->getParentOfType<AIE::DeviceOp>())
+        capShimDrains(seq, device);
+    });
     awaitInChannelOrder(module);
     // A loop body cloned whole must be in order: a use the hoists above put
     // ahead of its definition would keep the first trip's value.
@@ -6624,9 +6942,12 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         funcOps.push_back(f);
     });
 
-    // With output-elf, each device's sequence is named after the device, so
-    // one func per device.
+    // With output-elf, each device's sequence is named after the device; a
+    // second func driving the same device (a segment of one name in several
+    // funcs: one configuration, several runtime sequences) names its own after
+    // the func as well, @<device>_<func>_sequence.
     llvm::DenseMap<Operation *, std::string> elfDeviceFunc;
+    std::map<std::pair<Operation *, std::string>, std::string> seqNames;
     for (auto funcOp : funcOps) {
       // Identify launch regions (affine.for with affine_opt_label containing
       // segment_load/herd_load)
@@ -6650,16 +6971,21 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       for (auto &region : regions) {
         deviceToRegions[region.device].push_back(&region);
       }
+      auto sequenceName = [&](AIE::DeviceOp device) {
+        auto it =
+            seqNames.find({device.getOperation(), funcOp.getName().str()});
+        if (it != seqNames.end())
+          return it->second;
+        return device.getSymName().str() + "_sequence";
+      };
       if (clOutputElf)
         for (auto &[device, _] : deviceToRegions) {
           auto [it, fresh] =
               elfDeviceFunc.try_emplace(device, funcOp.getName().str());
-          if (fresh)
-            continue;
-          funcOp.emitError("drives device @")
-              << device.getSymName() << ", as @" << it->second
-              << " does; output-elf supports one func per device";
-          return failure();
+          if (!fresh)
+            seqNames[{device.getOperation(), funcOp.getName().str()}] =
+                device.getSymName().str() + "_" + funcOp.getName().str() +
+                "_sequence";
         }
 
       // If all regions target the same device and we're not forcing main
@@ -6692,7 +7018,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
 
         // Create new function with device-specific name (e.g.,
         // add_two_sequence)
-        std::string newFuncName = device.getSymName().str() + "_sequence";
+        std::string newFuncName = sequenceName(device);
         auto newFuncOp = func::FuncOp::create(
             builder, funcOp.getLoc(), newFuncName, funcOp.getFunctionType());
         newFuncOp.setVisibility(funcOp.getVisibility());
@@ -6729,7 +7055,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       pending.mainSeqName = funcOp.getName().str();
       for (auto &region : regions) {
         pending.deviceNames.push_back(region.deviceName.str());
-        pending.sequenceNames.push_back(region.deviceName.str() + "_sequence");
+        pending.sequenceNames.push_back(sequenceName(region.device));
       }
       pendingMainDevices.push_back(std::move(pending));
 
@@ -6918,6 +7244,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                               pending.mainSeqName, deviceSequences);
     }
     pendingMainDevices.clear();
+    addResidentSequences(module);
   }
 
   // Clone each device that is reset after a launch, without its runtime
@@ -8095,6 +8422,52 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           synthesizeDoubleBufferedAwaits(f, device, /*depth=*/2);
   }
 
+  // A shim channel's task queue holds getDmaTaskQueueDepth() tasks, and a
+  // push to a full queue is dropped. For drains kept in order with their feeds
+  // (air.preserve_shim_dma_order, which boundShimFeedBursts leaves alone),
+  // air-to-std arms at most that many of a channel's drains ahead and leaves
+  // the rest where the program put them. Here, before configuring drain i of a
+  // block, await drain i - depth of its channel unless it is already awaited;
+  // that also frees its descriptor.
+  void capShimDrains(Operation *f, AIE::DeviceOp device) {
+    unsigned depth = device.getTargetModel().getDmaTaskQueueDepth();
+    if (!depth)
+      return;
+    SmallVector<Block *> blocks;
+    f->walk([&](Block *b) { blocks.push_back(b); });
+    for (Block *blk : blocks) {
+      llvm::MapVector<std::pair<Operation *, int64_t>,
+                      SmallVector<AIEX::DMAConfigureTaskForOp>>
+          byChannel;
+      for (Operation &o : *blk) {
+        auto cfg = dyn_cast<AIEX::DMAConfigureTaskForOp>(&o);
+        if (!cfg || !cfg->hasAttr(air::attrs::PreserveShimDmaOrder))
+          continue;
+        auto alloc = AIE::ShimDMAAllocationOp::getForSymbol(
+            device, cfg.getAlloc().getLeafReference().getValue());
+        if (!alloc || alloc.getChannelDir() != AIE::DMAChannelDir::S2MM)
+          continue;
+        auto &chan = byChannel[{alloc.getTile().getDefiningOp(),
+                                (int64_t)alloc.getChannelIndex()}];
+        chan.push_back(cfg);
+        if (chan.size() <= depth)
+          continue;
+        AIEX::DMAConfigureTaskForOp older = chan[chan.size() - 1 - depth];
+        // An await of it, or of a later drain of the channel (drains retire in
+        // order), before this one already frees the slot.
+        bool awaited = false;
+        for (size_t j = chan.size() - 1 - depth; j + 1 < chan.size(); j++)
+          for (Operation *u : chan[j].getResult().getUsers())
+            awaited |= isa<AIEX::DMAAwaitTaskOp>(u) && u->getBlock() == blk &&
+                       u->isBeforeInBlock(cfg);
+        if (awaited)
+          continue;
+        OpBuilder b(cfg);
+        AIEX::DMAAwaitTaskOp::create(b, cfg.getLoc(), older.getResult());
+      }
+    }
+  }
+
   // For shim feeds marked `air.preserve_shim_dma_order`, replace fire-and-free
   // with bounded double-buffered completion-token awaits. Such feeds are
   // coupled by a downstream broadcast/multicast consumer that advances all its
@@ -8302,6 +8675,24 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       auto drainAt = pacedDrainAt.lookup(segmentOf(lastStart, tasks[0]));
       if (drainAt && anchor->isBeforeInBlock(drainAt))
         anchor = drainAt;
+      // Move past the drains started right after the last feed: a channel
+      // arms only as many drains ahead as its queue holds, the rest after the
+      // feeds of the work they drain. Awaiting the feeds before those drains
+      // start would wait on work whose output has nowhere to go.
+      for (Operation *o = anchor->getNextNode(); o; o = o->getNextNode()) {
+        auto st = dyn_cast<AIEX::DMAStartTaskOp>(o);
+        if (!st)
+          continue;
+        auto cfg = st.getTask().getDefiningOp<AIEX::DMAConfigureTaskForOp>();
+        auto alloc =
+            cfg ? AIE::ShimDMAAllocationOp::getForSymbol(
+                      device, cfg.getAlloc().getLeafReference().getValue())
+                : AIE::ShimDMAAllocationOp();
+        if (!alloc || alloc.getChannelDir() != AIE::DMAChannelDir::S2MM ||
+            waveOf(cfg) != waveOf(tasks[0]))
+          break;
+        anchor = st;
+      }
       OpBuilder b(anchor);
       b.setInsertionPointAfter(anchor);
       unsigned drainStart = (n > depth) ? n - depth : 0;

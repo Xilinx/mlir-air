@@ -277,46 +277,55 @@ static FailureOr<int64_t> getViewStartInBuffer(Value view, Operation *buffer) {
 //
 // Herd operands normally arrive through air.launch/segment/herd nesting rather
 // than directly, so the walk resolves each hierarchy block argument to the
-// operand it is tied to and keeps going.
-static bool isRuntimeHerdOperand(Value koperand) {
-  Value v = koperand;
-  while (true) {
-    // Look through the width/type adjustments AIR inserts around scalars.
-    while (Operation *def = v.getDefiningOp()) {
-      if (!llvm::isa<arith::IndexCastOp, arith::TruncIOp, arith::ExtUIOp,
-                     arith::ExtSIOp, arith::BitcastOp>(def))
-        return false;
-      v = def->getOperand(0);
-    }
-    auto blockArg = llvm::dyn_cast<BlockArgument>(v);
-    if (!blockArg)
-      return false;
-    Operation *owner = blockArg.getOwner()->getParentOp();
-    if (llvm::isa<func::FuncOp>(owner))
-      return true;
-    auto hier = llvm::dyn_cast<air::HierarchyInterface>(owner);
-    if (!hier)
-      return false; // a loop IV, or any other region we cannot see through
-    Value tied = hier.getTiedKernelOperand(blockArg);
-    if (!tied) // an induction variable of the hierarchy op itself
-      return false;
-    v = tied;
-  }
+// operand it is tied to and keeps going (air::getScalarSourceArg). An operand
+// computed from the argument alone, by casts and arithmetic with constants,
+// qualifies too: the parameter holds the argument and the core recomputes the
+// operand from it (replayScalarChain), so all herds the argument reaches read
+// the same parameter.
+
+// `v` as an integer or index value of type `ty`.
+static Value castScalarTo(OpBuilder &b, Location loc, Value v, Type ty) {
+  Type from = v.getType();
+  if (from == ty)
+    return v;
+  if (from.isIndex() || ty.isIndex())
+    return arith::IndexCastOp::create(b, loc, ty, v);
+  unsigned fw = from.getIntOrFloatBitWidth(), tw = ty.getIntOrFloatBitWidth();
+  if (fw < tw)
+    return arith::ExtUIOp::create(b, loc, ty, v);
+  return arith::TruncIOp::create(b, loc, ty, v);
 }
 
-// The name both halves of the lowering agree on. AIRRtToNpu re-derives it to
-// decide whether to skip a write, so this must stay a pure function of the
-// herd's symbol, its instance number among herds of that name
-// (air.herd_rtp_index) and the slot. Herds without a symbol keep the RTP path:
-// there would be no stable name to agree on.
-static std::string getHerdParamName(air::HerdOp h, unsigned slot) {
-  auto sym = h->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
-  if (!sym)
-    return "";
-  std::string name = "__air_param_" + sym.getValue().str();
-  if (auto n = h->getAttrOfType<IntegerAttr>(air::attrs::HerdRtpIndex))
-    name += "_rtp" + std::to_string(n.getInt());
-  return name + "_" + std::to_string(slot);
+// Recompute a herd operand in the core from `arg`, the i32 the core read for
+// the function argument it derives from. `chain` holds the arithmetic between
+// the two (getScalarSourceArg, nearest the argument first); each op is cloned
+// with its constant operand, its other operand being the value so far cast to
+// that operand's type. Returns the operand as the i32 an RTP slot holds.
+static Value replayScalarChain(OpBuilder &b, Location loc, Value arg,
+                               ArrayRef<Operation *> chain) {
+  Value cur = arg;
+  for (Operation *op : chain) {
+    IRMapping map;
+    for (Value o : op->getOperands()) {
+      if (Operation *c = o.getDefiningOp(); c && matchPattern(o, m_Constant()))
+        map.map(o, b.clone(*c)->getResult(0));
+      else
+        map.map(o, castScalarTo(b, loc, cur, o.getType()));
+    }
+    cur = b.clone(*op, map)->getResult(0);
+  }
+  return castScalarTo(b, loc, cur, b.getI32Type());
+}
+
+// The parameter of a herd slot that takes the function's argument `arg`. It
+// is named by the argument, not by the herd: every herd (and every core) the
+// argument reaches reads the one value the host writes for it, so a design of
+// many single-core herds costs one entry of the small per-command state table
+// per argument rather than one per herd. AIRToAIE records the name of each
+// slot's parameter on its herd (air.herd_params), which AIRRtToNpu reads to
+// skip that slot's RTP write.
+static std::string getHerdParamName(BlockArgument arg) {
+  return "__air_param_argrtp_" + std::to_string(arg.getArgNumber());
 }
 
 // Declare the parameter at module scope, once. The scratchpad is one hardware
@@ -338,6 +347,20 @@ static void declareHerdScratchpadParameter(air::HerdOp h, StringRef name,
                                       /*max_value=*/nullptr,
                                       /*joint_bounds=*/nullptr,
                                       /*offset_multiple=*/nullptr);
+}
+
+// Note on the herd that its RTP slot `slot` reads the scratchpad parameter
+// `name` (air.herd_params: one name per slot, "" for one read from the RTP
+// buffer). Every core of the herd records the same.
+static void recordHerdParam(air::HerdOp h, unsigned slot, StringRef name) {
+  MLIRContext *ctx = h->getContext();
+  SmallVector<Attribute> names;
+  if (auto prev = h->getAttrOfType<ArrayAttr>(air::attrs::HerdParams))
+    names.append(prev.begin(), prev.end());
+  if (names.size() <= slot)
+    names.resize(slot + 1, StringAttr::get(ctx, ""));
+  names[slot] = StringAttr::get(ctx, name);
+  h->setAttr(air::attrs::HerdParams, ArrayAttr::get(ctx, names));
 }
 
 // Breakpoint stages for debugging with --test-patterns
@@ -1398,16 +1421,20 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
           // buffer, so that nothing downstream has to encode its value into a
           // static instruction stream. Both reads produce an i32 that the
           // conversion below treats identically.
-          std::string paramName = getHerdParamName(h, rtp_slot);
+          SmallVector<Operation *> chain;
+          BlockArgument runtimeArg = air::getScalarSourceArg(koperand, &chain);
+          std::string paramName =
+              runtimeArg ? getHerdParamName(runtimeArg) : std::string();
           Value load;
-          if (options.output_elf && !paramName.empty() &&
-              isRuntimeHerdOperand(koperand)) {
+          if (options.output_elf && !paramName.empty()) {
+            recordHerdParam(h, rtp_slot, paramName);
             declareHerdScratchpadParameter(h, paramName,
                                            IntegerType::get(ctx, 32));
             load = AIEX::ReadScratchpadParameterOp::create(
                 core_builder, hloc, IntegerType::get(ctx, 32),
                 FlatSymbolRefAttr::get(ctx, paramName),
                 /*buffer=*/nullptr);
+            load = replayScalarChain(core_builder, hloc, load, chain);
             // AIR already gates the core on its herd lock, which the runtime
             // sequence releases only after the parameters are synced. Letting
             // --aie-lower-scratchpad-parameters add its own lock as well would

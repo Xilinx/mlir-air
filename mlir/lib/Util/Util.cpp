@@ -2435,6 +2435,56 @@ Value air::resolveBufferRoot(Value v) {
   return v;
 }
 
+BlockArgument air::getScalarSourceArg(Value v,
+                                      SmallVectorImpl<Operation *> *chain) {
+  SmallVector<Operation *> ops;
+  // Bounded for the same reason as resolveBufferRoot.
+  for (unsigned step = 0; v && step < 64; ++step) {
+    Operation *def = v.getDefiningOp();
+    if (!def) {
+      auto arg = cast<BlockArgument>(v);
+      Operation *owner = arg.getOwner()->getParentOp();
+      // (a runtime sequence holds the function's body after airrt-to-npu)
+      if (isa<func::FuncOp, AIE::RuntimeSequenceOp>(owner)) {
+        if (chain)
+          chain->append(ops.rbegin(), ops.rend());
+        return arg;
+      }
+      auto hier = dyn_cast<air::HierarchyInterface>(owner);
+      Value tied = hier ? hier.getTiedKernelOperand(arg) : Value();
+      if (!tied) // an induction variable, or a region we cannot see through
+        return {};
+      v = tied;
+      continue;
+    }
+    if (auto exec = dyn_cast<air::ExecuteOp>(def)) {
+      unsigned idx = cast<OpResult>(v).getResultNumber();
+      Operation *term = exec.getRegion().front().getTerminator();
+      if (idx == 0 || idx - 1 >= term->getNumOperands())
+        return {};
+      v = term->getOperand(idx - 1);
+      continue;
+    }
+    if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::TruncIOp,
+            arith::ExtUIOp, arith::ExtSIOp, arith::BitcastOp>(def)) {
+      v = def->getOperand(0);
+      continue;
+    }
+    if (!isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::DivUIOp,
+             arith::DivSIOp, arith::ShRUIOp, arith::ShRSIOp, arith::ShLIOp,
+             arith::AndIOp>(def))
+      return {};
+    Value lhs = def->getOperand(0), rhs = def->getOperand(1);
+    bool lhsConst = matchPattern(lhs, m_Constant());
+    bool rhsConst = matchPattern(rhs, m_Constant());
+    if (lhsConst == rhsConst)
+      return {};
+    ops.push_back(def);
+    v = lhsConst ? rhs : lhs;
+  }
+  return {};
+}
+
 static bool opAccess(Operation *op, const llvm::SmallDenseSet<Value> &aliases,
                      bool &reads, bool &writes, int depth);
 

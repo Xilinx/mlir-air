@@ -181,6 +181,30 @@ public:
   }
 };
 
+// Segments of one name in several funcs become one device, with a runtime
+// sequence per func. AIRToAIE lowers the herds of one of those segment bodies
+// to cores and records on each herd the scratchpad parameters its cores read
+// (air.herd_params). The same herd in the other funcs' bodies runs on those
+// cores, so it takes the same record.
+static void shareRepeatHerdParams(ModuleOp module) {
+  llvm::DenseMap<std::pair<StringAttr, Attribute>, Attribute> recorded;
+  auto key = [](air::HerdOp h) {
+    return std::make_pair(
+        h->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName()),
+        h->getAttr(air::attrs::HerdRtpIndex));
+  };
+  module.walk([&](air::HerdOp h) {
+    if (auto names = h->getAttr(air::attrs::HerdParams); names && key(h).first)
+      recorded.try_emplace(key(h), names);
+  });
+  module.walk([&](air::HerdOp h) {
+    if (h->hasAttr(air::attrs::HerdParams) || !key(h).first)
+      return;
+    if (Attribute names = recorded.lookup(key(h)))
+      h->setAttr(air::attrs::HerdParams, names);
+  });
+}
+
 // The host's side of counting tokens (D90): the acquires and releases in
 // the herds' bodies, the herds' token operands, and the tokens themselves.
 // air-to-aie lowered them in the cores.
@@ -391,6 +415,8 @@ public:
                                   herd_name_attr.getValue().str(), args);
     if (auto n = op->getAttr(air::attrs::HerdRtpIndex))
       herdLoadOp->setAttr(air::attrs::HerdRtpIndex, n);
+    if (auto names = op->getAttr(air::attrs::HerdParams))
+      herdLoadOp->setAttr(air::attrs::HerdParams, names);
 
     // Set an attribute linking to the parent segment's symbol name.
     if (auto segment = herd->getParentOfType<air::SegmentOp>()) {
@@ -734,6 +760,29 @@ AIRChannelInterfaceToAIRRtConversionImpl(OpBuilder builder,
     limits.maxWrap = -1;
     (void)air::canonicalizeWrapAndStrideList(
         builder, o, w, s, air::getTensorVolume(memrefType), limits);
+    // The canonicalization leaves a pattern with a run-time size as it is. Its
+    // extent-1 dims contribute only their offset: fold that into the offset of
+    // the innermost, unit-stride dim and drop them, so the pattern fits a BD.
+    if (w.size() > 4 && getConstantIntValue(s.back()) == 1) {
+      SmallVector<Value> o2, w2, s2;
+      Value inner = o.back();
+      for (size_t i = 0; i + 1 < w.size(); i++) {
+        if (getConstantIntValue(w[i]) != 1) {
+          o2.push_back(o[i]);
+          w2.push_back(w[i]);
+          s2.push_back(s[i]);
+          continue;
+        }
+        if (getConstantIntValue(o[i]) == 0)
+          continue;
+        Value moved = arith::MulIOp::create(builder, loc, o[i], s[i]);
+        inner = arith::AddIOp::create(builder, loc, inner, moved);
+      }
+      o2.push_back(inner);
+      w2.push_back(w.back());
+      s2.push_back(s.back());
+      o = o2, w = w2, s = s2;
+    }
     offsets = getAsOpFoldResult(o);
     wraps = getAsOpFoldResult(w);
     strides = getAsOpFoldResult(s);
@@ -1584,6 +1633,19 @@ static void deferDeviceToHostDrainWaits(ModuleOp module) {
           })
           .wasInterrupted();
     };
+    // A shim channel's task queue holds a fixed number of tasks, and a push
+    // to a full queue is dropped. Drains kept in order with their feeds
+    // (air.preserve_shim_dma_order) are therefore armed at most that many
+    // ahead per channel: a later drain stays where the program puts it,
+    // behind a wait for the drain that many before it. airrt-to-npu bounds
+    // the other drains itself.
+    unsigned queueDepth = 0;
+    module.walk([&](AIE::DeviceOp d) {
+      if (!queueDepth)
+        queueDepth = d.getTargetModel().getDmaTaskQueueDepth();
+    });
+    llvm::DenseMap<Attribute, SmallVector<airrt::DmaMemcpyNdOp>> byChannel;
+    llvm::SmallSetVector<Value, 8> queueAwaited;
     if (llvm::any_of(window, isInput)) {
       SmallVector<airrt::DmaMemcpyNdOp> drainsSoFar;
       Operation *anchor = nullptr;
@@ -1595,6 +1657,21 @@ static void deferDeviceToHostDrainWaits(ModuleOp module) {
       for (Operation *op : window) {
         auto dma = dyn_cast<airrt::DmaMemcpyNdOp>(op);
         if (dma && isDrain(dma)) {
+          bool paced = dma->hasAttr(air::attrs::PreserveShimDmaOrder);
+          auto &channel = byChannel[dma->getAttr("metadata")];
+          if (paced)
+            channel.push_back(dma);
+          if (paced && queueDepth && channel.size() > queueDepth) {
+            Value older =
+                channel[channel.size() - 1 - queueDepth]->getResult(0);
+            OpBuilder b(op);
+            airrt::WaitAllOp::create(b, op->getLoc(), TypeRange{}, older);
+            queueAwaited.insert(older);
+            if (anchor)
+              stayedSinceAnchor.push_back(dma);
+            drainsSoFar.push_back(dma);
+            continue;
+          }
           // A drain whose slice contains a side-effecting op stays in place,
           // as does one that would pass a drain of its channel staying in
           // place: a shim channel retires its drains in order.
@@ -1651,6 +1728,13 @@ static void deferDeviceToHostDrainWaits(ModuleOp module) {
       // reads the same region before the drain overwrites it is not what that
       // input reads.
       orderReadsAfterDrains(window, isDrain, deps, launchEnd);
+      if (!queueAwaited.empty()) {
+        SmallVector<Value> leOps;
+        for (Value v : launchEnd->getOperands())
+          if (!queueAwaited.contains(v))
+            leOps.push_back(v);
+        launchEnd->setOperands(leOps);
+      }
       return;
     }
 
@@ -1716,6 +1800,7 @@ public:
     // The counting tokens (D90): air-to-aie made their acquires and releases
     // locks of the cores. The host's copy of a herd keeps none of them.
     dropCountingTokens(module);
+    shareRepeatHerdParams(module);
 
     // AIR ExecuteOp conversion
     if (failed(lowerAirExecute(module))) {
