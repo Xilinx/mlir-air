@@ -7457,11 +7457,19 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             return LogicalResult(
                 issue->emitOpError("has a host chain's length that is not "
                                    "computed from the sequence's arguments"));
-          Value n = *hl;
-          if (n.getType().isIndex())
-            n = arith::IndexCastOp::create(lb, loc, lb.getI32Type(), n);
-          else if (n.getType() != lb.getI32Type())
-            n = arith::TruncIOp::create(lb, loc, lb.getI32Type(), n);
+          // A BD word is i32; lengths and offsets are never negative.
+          auto toI32 = [&](Value v) -> Value {
+            Type i32 = lb.getI32Type();
+            if (v.getType().isIndex())
+              return arith::IndexCastOp::create(lb, loc, i32, v);
+            unsigned w = v.getType().getIntOrFloatBitWidth();
+            if (w < 32)
+              return arith::ExtUIOp::create(lb, loc, i32, v);
+            if (w > 32)
+              return arith::TruncIOp::create(lb, loc, i32, v);
+            return v;
+          };
+          Value n = toI32(*hl);
           Value len = arith::MulIOp::create(
               lb, loc, n,
               arith::ConstantIntOp::create(lb, loc, lb.getI32Type(), unit));
@@ -7475,11 +7483,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
               return LogicalResult(issue->emitOpError(
                   "has a host chain's offset that is not computed from the "
                   "sequence's arguments"));
-            Value o = *ho;
-            if (o.getType().isIndex())
-              o = arith::IndexCastOp::create(lb, loc, lb.getI32Type(), o);
-            else if (o.getType() != lb.getI32Type())
-              o = arith::TruncIOp::create(lb, loc, lb.getI32Type(), o);
+            Value o = toI32(*ho);
             int64_t base = 0;
             if (auto so = bd.getStaticOffset())
               base = *so;
