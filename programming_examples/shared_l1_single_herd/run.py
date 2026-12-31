@@ -14,8 +14,13 @@ Each ``hop[k]`` is an L1 buffer that neighbouring cores k and k+1 both address:
 k writes it, k+1 reads it. In the DSL that is ``<segment>.shared()`` -- L1
 allocated at segment scope and handed to the herd whole, one buffer the cores
 share (it has no leading herd dimensions, so there is no slab to narrow to).
-That the cores of a single herd can then hand data along it is the compiler's
-doing, and it is what this example exists to exercise.
+
+The handoff along it is stated, not inferred: each hop carries an
+(empty, full) pair of counting tokens (``air.counting_token``). Core k holds
+empty -> full around its write, so core k+1 reads only a value core k has
+finished; core k+1 holds full -> empty around its read, so core k writes only
+once the last value has been read. Each token becomes a lock beside the
+buffer, and each acquire and release a lock operation on the core.
 
 ``g()`` adds a per-step constant chosen by ``ops.switch`` on the loop counter --
 a value picked by a runtime index, which is ``scf.index_switch`` in its
@@ -31,10 +36,9 @@ nested branch -- so this is that spelling, not a missing feature. What the
 example demonstrated twice it now demonstrates once, in the half where a switch
 buys something a branch does not.
 
-The chunk width is pinned with ``vector=VEC`` rather than left to the emitter:
-a producer's write to a shared buffer and the consumer's read of it have to
-carry matching per-chunk lock acquire/release counts, so the two must be
-chunked the same way.
+The chunk width is pinned with ``vector=VEC`` rather than left to the emitter,
+the same width as each core's ``local`` tile, so a write to a hop and the read
+of it move the same chunks.
 """
 
 import argparse
@@ -85,6 +89,13 @@ def build_module():
                         air.alloc([T], bf16, scope=seg.shared(), vector=VEC)
                         for _ in range(NC - 1)
                     ]
+                    # Each hop's (empty, full) tokens: the writer holds
+                    # empty -> full around its write, the reader full -> empty
+                    # around its read.
+                    hop_tok = [
+                        (air.counting_token(b, init=1), air.counting_token(b))
+                        for b in hop
+                    ]
 
                     with air.herd(
                         [range(1), range(NC)], name="col_relay", shape=(1, NC)
@@ -102,9 +113,15 @@ def build_module():
 
                             def role(k):
                                 if k > 0:
+                                    empty, full = hop_tok[k - 1]
+                                    full.acquire()
                                     local[:] = local[:] + hop[k - 1][:]
+                                    empty.release()
                                 if k < NC - 1:
+                                    empty, full = hop_tok[k]
+                                    empty.acquire()
                                     hop[k][:] = local[:]
+                                    full.release()
                                 else:
                                     out_y.put(local)
 

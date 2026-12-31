@@ -8,18 +8,26 @@ buffer shared is where it is allocated: not in a herd body, where it lives and
 dies with one entry, but in the segment, with the segment's lifetime.
 
     shared = air.alloc([m, n], bf16, scope=seg.shared())   L1, segment lifetime
+    empty = air.counting_token(shared, init=1)
+    full = air.counting_token(shared)
 
-      herd_producer     shared[:] = a[:] + 1.0             writes it
-      herd_consumer     c[:] = shared[:] + 2.0             reads it back
+      herd_producer     empty -> shared[:] = a[:] + 1.0 -> full    writes it
+      herd_consumer     full -> c[:] = shared[:] + 2.0 -> empty    reads it back
 
     output = input + 3
 
-``seg.shared()`` is the whole of it. Both herds are nested in the segment body,
-and each carries the buffer in as an operand automatically -- ``air.herd`` is
-``IsolatedFromAbove``, so the raw-bindings version this replaces had to list it
-in ``operands=[shared_l1_buffer.result]`` on both herds and pick it back up as a
+Both herds are nested in the segment body, and each carries the buffer in as
+an operand automatically -- ``air.herd`` is ``IsolatedFromAbove``, so the
+raw-bindings version this replaces had to list it in
+``operands=[shared_l1_buffer.result]`` on both herds and pick it back up as a
 body parameter on both. Nothing marks the buffer as shared beyond being
 allocated where it is; ``seg.private()`` next to it would be a memtile instead.
+
+The handoff is the (empty, full) pair of counting tokens bound to the buffer,
+which the herds take as operands the same way. The producer holds
+empty -> full around its write, so the consumer reads only a finished tile; the
+consumer holds full -> empty around its read, so the producer writes again
+only once the tile has been read. Each token becomes a lock beside the buffer.
 
 For the intra-herd, core-to-core counterpart see ``shared_l1_single_herd``.
 
@@ -86,6 +94,10 @@ def build_module(m, n):
                     # L1, allocated here rather than in a herd body, so it
                     # outlives each herd and both can reach it.
                     shared = air.alloc([TILE_M, TILE_N], bf16, scope=seg.shared())
+                    # the producer holds empty -> full around its write, the
+                    # consumer full -> empty around its read
+                    empty = air.counting_token(shared, init=1)
+                    full = air.counting_token(shared)
 
                     air.ops.load(l2_in, A[r0 : r0 + TILE_M, c0 : c0 + TILE_N])
                     to_producer.put(l2_in)
@@ -96,14 +108,18 @@ def build_module(m, n):
                         def _(tx):
                             a = air.alloc([TILE_M, TILE_N], bf16, scope=hp.private())
                             to_producer.get(a)
+                            empty.acquire()
                             shared[:] = a[:] + 1.0
+                            full.release()
 
                     with air.herd([range(1)], name="herd_consumer", shape=(1,)) as hc:
 
                         @hc.body
                         def _(tx):
                             c = air.alloc([TILE_M, TILE_N], bf16, scope=hc.private())
+                            full.acquire()
                             c[:] = shared[:] + 2.0
+                            empty.release()
                             from_consumer.put(c)
 
                     from_consumer.get(l2_out)
