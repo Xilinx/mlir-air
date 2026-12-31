@@ -2622,12 +2622,22 @@ static LogicalResult splitHostIssued(air::ChannelInterface op,
   if (dynOffset) {
     SmallVector<OpFoldResult> strides =
         put ? put.getMixedSrcStrides() : get.getMixedDstStrides();
-    SmallVector<int64_t> staticOffsets(put ? put.getStaticSrcOffsets()
-                                           : get.getStaticDstOffsets());
+    // Offsets may leave out leading dimensions; they pair with the trailing
+    // strides.
+    size_t lead = strides.size() - offsets.size();
+    SmallVector<int64_t> staticOffsets;
+    SmallVector<Value> kept;
     for (auto [i, off] : llvm::enumerate(offsets)) {
-      if (!runTime(off))
+      if (std::optional<int64_t> c = getConstantIntValue(off)) {
+        staticOffsets.push_back(*c);
         continue;
-      std::optional<int64_t> stride = getConstantIntValue(strides[i]);
+      }
+      if (!runTime(off)) {
+        staticOffsets.push_back(ShapedType::kDynamic);
+        kept.push_back(cast<Value>(off));
+        continue;
+      }
+      std::optional<int64_t> stride = getConstantIntValue(strides[lead + i]);
       if (!stride)
         return op->emitOpError("a run-time offset needs static strides");
       Value term = arith::MulIOp::create(
@@ -2637,13 +2647,8 @@ static LogicalResult splitHostIssued(air::ChannelInterface op,
           elems
               ? arith::AddIOp::create(lb, op->getLoc(), elems, term).getResult()
               : term;
-      staticOffsets[i] = 0;
+      staticOffsets.push_back(0);
     }
-    // The transfer keeps the rest of its offset.
-    SmallVector<Value> kept;
-    for (OpFoldResult off : offsets)
-      if (!getConstantIntValue(off) && !runTime(off))
-        kept.push_back(cast<Value>(off));
     auto offAttr = DenseI64ArrayAttr::get(op->getContext(), staticOffsets);
     if (put) {
       put.getDynamicSrcOffsetsMutable().assign(kept);
@@ -2653,30 +2658,18 @@ static LogicalResult splitHostIssued(air::ChannelInterface op,
       get.setStaticDstOffsetsAttr(offAttr);
     }
   }
-  // With only the offset run-time, the static outermost size becomes the
-  // issue's length too.
+  // The issue's length: the run-time outermost size, or with only the offset
+  // run-time, the static one.
   Value length =
       dyn >= 0 ? cast<Value>(sizes[0])
                : arith::ConstantIndexOp::create(lb, op->getLoc(),
                                                 *getConstantIntValue(sizes[0]))
                      .getResult();
-  if (dyn < 0) {
-    auto dynSizes =
-        put ? put.getDynamicSrcSizesMutable() : get.getDynamicDstSizesMutable();
-    dynSizes.append(length);
-    SmallVector<int64_t> statics(put ? put.getStaticSrcSizes()
-                                     : get.getStaticDstSizes());
-    statics[0] = ShapedType::kDynamic;
-    auto staticAttr = DenseI64ArrayAttr::get(op->getContext(), statics);
-    if (put)
-      put.setStaticSrcSizesAttr(staticAttr);
-    else
-      get.setStaticDstSizesAttr(staticAttr);
-  }
   // The op keeps the largest size; the host sets the one it runs with.
   auto dynSizes =
       put ? put.getDynamicSrcSizesMutable() : get.getDynamicDstSizesMutable();
-  dynSizes.erase(0);
+  if (isa<Value>(sizes[0]))
+    dynSizes.erase(0);
   SmallVector<int64_t> statics(put ? put.getStaticSrcSizes()
                                    : get.getStaticDstSizes());
   statics[0] = memrefType.getDimSize(0);
