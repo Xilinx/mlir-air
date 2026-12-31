@@ -155,11 +155,10 @@ class NpuLockTest(unittest.TestCase):
         gw = ModuleType("gpt_oss_20b_q4nx_weights")
         gw.N_LAYERS = 1
         gw.GptOssQ4nx = lambda: SimpleNamespace(final_norm=lambda: None)
-        pre = ModuleType("prefill")
-        pre.MIN_PREFILL = 32
         fused = ModuleType("prefill_fused")
+        fused.MIN_PREFILL = 32
         fused.GptOssFused = lambda *a, **k: events.append(("prefill",))
-        fakes = {m.__name__: m for m in (dec, gw, pre, fused)}
+        fakes = {m.__name__: m for m in (dec, gw, fused)}
         with mock.patch.dict(sys.modules, fakes), mock.patch.object(
             ad.filelock, "FileLock", Lock
         ), mock.patch.dict("os.environ", {"FUSED_PREFILL_DIR": "/fused"}):

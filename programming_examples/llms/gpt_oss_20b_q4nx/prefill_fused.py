@@ -24,6 +24,7 @@ import torch
 from ml_dtypes import bfloat16
 
 HERE = Path(__file__).resolve().parent
+MIN_PREFILL = 32  # shorter prompts go through the decode loop
 sys.path.insert(0, str(HERE))
 sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
     str(HERE.parents[1])

@@ -28,7 +28,6 @@
 # this token's KV slot and RoPE row, and the attention cores mask by it. The
 # cache is read back whole (MAXL keys) every layer; sliding layers keep a linear
 # cache and mask to their last 128 keys, as fused_decode does.
-import functools
 import os
 import sys
 import types
@@ -706,17 +705,6 @@ class NpuDecoder:
                     at = off + r * self.maxl * SLAB * 2
                     bo.write(rows, at)
                     bo.sync(to_dev, rows.nbytes, at)
-
-    @functools.lru_cache(maxsize=None)
-    def experts(self, j):
-        """Layer j's expert blocks as a buffer, for the prefill dequant, and
-        their biases."""
-        import prefill_dequant
-
-        n = g.N_EXPERTS * g.EXPERT_BYTES
-        blocks = self.map["WE"][j * n : (j + 1) * n].reshape(-1, NCB, R, g.BLOCK_BYTES)
-        bo = self.xrt.bo(self.bo["WE"], n, j * n)
-        return bo, prefill_dequant.biases(blocks)
 
     def step(self, token, L):
         """Decode `token` at position L-1; returns (hidden out, logits)."""

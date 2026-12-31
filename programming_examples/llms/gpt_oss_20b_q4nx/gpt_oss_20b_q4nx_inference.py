@@ -20,7 +20,6 @@ import torch
 # first: importing the decode module sets up sys.path
 from gpt_oss_20b_q4nx_decode import DH, NpuDecoder, build_module, compile_decode
 import gpt_oss_20b_q4nx_weights as g
-import prefill
 
 
 def cos_sim(a, b):
@@ -78,7 +77,7 @@ def main():
         "--fused-dir",
         type=Path,
         default=os.environ.get("FUSED_PREFILL_DIR") or None,
-        help="prefill on this fused prefill build (fused_build.py), not per-op",
+        help="prefill on this fused prefill build (fused_build.py)",
     )
     ap.add_argument(
         "--first-token",
@@ -108,9 +107,12 @@ def main():
     full = layers == list(range(g.N_LAYERS))
     # FLM prefills prompts of MIN_PREFILL tokens or more and decodes shorter
     # ones; the fused prefill takes prompts up to the length it was built for
-    use_prefill = full and not a.no_prefill and not a.bench
-    use_prefill &= prefill.MIN_PREFILL <= len(ids) <= a.maxl
-    use_fused = use_prefill and a.fused_dir is not None
+    # imported here: the fused prefill needs XRT, which compiling does not
+    import prefill_fused
+
+    use_fused = full and not a.no_prefill and not a.bench
+    use_fused &= prefill_fused.MIN_PREFILL <= len(ids) <= a.maxl
+    use_fused &= a.fused_dir is not None
     if use_fused:
         manifest = a.fused_dir / "manifest.json"
         if not manifest.is_file():
@@ -138,8 +140,6 @@ def main():
         # first token
         first, t_prefill = 0, 0.0
         if use_fused:
-            import prefill_fused
-
             pf = prefill_fused.GptOssFused(a.fused_dir, w, we=(npu.bo["WE"], 0))
             if a.warm:
                 pf.prefill(ids[:-1])
@@ -151,22 +151,6 @@ def main():
             first = len(ids) - 1
             steps = ", ".join(f"{k} {v:.2f}s" for k, v in sorted(pf.by_op.items()))
             print(f"prefill of {first} tokens: {t_prefill:.3f}s (fused; {steps})")
-        elif use_prefill:
-            ops = prefill.NpuOps(str(a.build_dir / "prefill"), experts=npu.experts)
-            ops.preload(w)
-            for j in range(len(layers)):
-                npu.experts(j)
-            pf = prefill.Prefill(w, ops)
-            if a.warm:
-                pf.forward(ids[:-1], lm=False)
-            prefill.TIMES.clear()
-            t0 = time.perf_counter()
-            _, kv = pf.forward(ids[:-1], lm=False)
-            npu.seed_kv(kv)
-            t_prefill = time.perf_counter() - t0
-            first = len(ids) - 1
-            steps = ", ".join(f"{k} {v:.2f}s" for k, v in prefill.TIMES.items())
-            print(f"prefill of {first} tokens: {t_prefill:.3f}s ({steps})")
         for t in range(first, min(len(ids) + a.steps - 1, a.maxl)):
             t0 = time.perf_counter()
             x, logits = npu.step(seq[t], t + 1)
