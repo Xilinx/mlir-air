@@ -871,9 +871,14 @@ static LogicalResult writeHostSidecars(ModuleOp moduleOp) {
   }
   std::string params;
   moduleOp.walk([&](xilinx::AIEX::ScratchpadParameterOp p) {
-    if (auto src = p->getAttrOfType<DenseI64ArrayAttr>("air.source"))
-      params += p.getSymName().str() + " " + std::to_string(src[0]) + " " +
-                std::to_string(src[1]) + " " + std::to_string(src[2]) + "\n";
+    // arg, scale, addend [, pre, div]: scale * floor((arg + pre) / div) +
+    // addend
+    if (auto src = p->getAttrOfType<DenseI64ArrayAttr>("air.source")) {
+      params += p.getSymName().str();
+      for (int64_t v : src.asArrayRef())
+        params += " " + std::to_string(v);
+      params += "\n";
+    }
   });
   if (!params.empty() &&
       failed(write("air_params.txt", [&](raw_ostream &os) { os << params; })))

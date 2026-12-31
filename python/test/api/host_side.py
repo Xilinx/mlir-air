@@ -25,14 +25,16 @@ with tempfile.TemporaryDirectory() as d:
     np.arange(12, dtype=np.int32).tofile(os.path.join(host, "air_ctrl_table.bin"))
     with open(os.path.join(host, "air_params.txt"), "w") as f:
         f.write("__air_param_fwd_0 2 1 0\n")
+        f.write("__air_param_arglen_2_d2_p1 2 1 0 1 2\n")
     with open(os.path.join(host, "air_ctrl_bounds.txt"), "w") as f:
         f.write("2 1 0 8\n")
     params = os.path.join(d, "params.txt")
     with open(params, "w") as f:
-        f.write("3 3\n")
+        f.write("4 4\n")
         f.write("__air_param_argoff_2_x6_m6 0 i32 addr 0 42\n")
         f.write("__air_param_arglen_2 1 i32 addr 0 8\n")
         f.write("__air_param_fwd_0 2 i32 core - -\n")
+        f.write("__air_param_arglen_2_d2_p1 3 i32 addr 0 8\n")
 
     side = _HostSide(host)
     x, y = np.zeros(4, np.int32), np.ones(4, np.int32)
@@ -42,10 +44,12 @@ with tempfile.TemporaryDirectory() as d:
     # CHECK: buffers 3 table 12 scalars {2: 5}
     print("buffers", len(buffers), "table", buffers[-1].size, "scalars", scalars)
 
-    # Each parameter is scale * L + addend, from its name or air_params.txt.
+    # Each parameter is scale * L + addend, from its name or air_params.txt;
+    # a rule there may also floor-divide: (5 + 1) // 2.
     # CHECK: __air_param_argoff_2_x6_m6 24
     # CHECK: __air_param_arglen_2 5
     # CHECK: __air_param_fwd_0 5
+    # CHECK: __air_param_arglen_2_d2_p1 3
     for name, value in side.parameters(params, scalars):
         print(name, value)
 

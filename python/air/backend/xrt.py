@@ -241,8 +241,9 @@ class _HostSide:
             with open(sources) as f:
                 for line in f:
                     if line.split():
-                        name, arg, scale, addend = line.split()
-                        self.sources[name] = (int(arg), int(scale), int(addend))
+                        # arg scale addend [pre div]: scale * ((arg + pre) // div) + addend
+                        name, *rule = line.split()
+                        self.sources[name] = tuple(map(int, rule))
 
     def split(self, args):
         """(buffers to bind in order, {argument index: scalar})."""
@@ -268,15 +269,19 @@ class _HostSide:
         return buffers, scalars
 
     def rules(self, params_txt):
-        """(name, argument, scale, addend) of every scratchpad parameter of the
-        ELF: it holds scale * argument + addend."""
+        """(name, argument, scale, addend, pre, div) of every scratchpad
+        parameter of the ELF: it holds scale * ((argument + pre) // div) +
+        addend."""
         with open(params_txt) as f:
             lines = [ln.split() for ln in f if ln.split()]
         rules = []
         for line in lines[1 : 1 + int(lines[0][0])]:
             name = line[0]
+            pre, div = 0, 1
             if name in self.sources:
-                arg, scale, addend = self.sources[name]
+                arg, scale, addend, *floor = self.sources[name]
+                if floor:
+                    pre, div = floor
             else:
                 m = self._ARG.search(name)
                 if not m:
@@ -284,19 +289,19 @@ class _HostSide:
                 arg = int(m.group(2))
                 scale = int(m.group(3) or 1)
                 addend = int(m.group(5) or 0) * (-1 if m.group(4) == "m" else 1)
-            rules.append((name, arg, scale, addend))
+            rules.append((name, arg, scale, addend, pre, div))
         return rules
 
     def parameters(self, params_txt, scalars):
         """(name, value) for every scratchpad parameter of the ELF."""
         values = []
-        for name, arg, scale, addend in self.rules(params_txt):
+        for name, arg, scale, addend, pre, div in self.rules(params_txt):
             if arg not in scalars:
                 raise AirBackendError(
                     f"scratchpad parameter {name} is set from argument {arg}, "
                     "which was not passed as an int"
                 )
-            values.append((name, scale * scalars[arg] + addend))
+            values.append((name, scale * ((scalars[arg] + pre) // div) + addend))
         return values
 
     @staticmethod
