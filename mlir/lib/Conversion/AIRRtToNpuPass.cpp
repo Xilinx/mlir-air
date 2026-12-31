@@ -20,6 +20,7 @@
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Affine/LoopUtils.h"
 #include "mlir/Dialect/Affine/Utils.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/Transforms/Transforms.h"
@@ -433,12 +434,8 @@ static Value peelStaticAddends(Value v, OpBuilder &builder, Location loc,
       bool lhsRuntime = reachesSequenceArg(inner.getLhs());
       if (lhsRuntime == reachesSequenceArg(inner.getRhs()))
         break;
-      auto widen = [&](Value a) -> Value {
-        if (a.getType() == k.getType())
-          return a;
-        if (a.getType().isIndex() || k.getType().isIndex())
-          return arith::IndexCastOp::create(builder, loc, k.getType(), a);
-        return arith::ExtSIOp::create(builder, loc, k.getType(), a);
+      auto widen = [&](Value a) {
+        return getValueOrCreateCastToIndexLike(builder, loc, k.getType(), a);
       };
       Value rt = widen(lhsRuntime ? inner.getLhs() : inner.getRhs());
       Value rawSt = lhsRuntime ? inner.getRhs() : inner.getLhs();

@@ -22,6 +22,7 @@
 #include "mlir/Conversion/LinalgToStandard/LinalgToStandard.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
@@ -283,19 +284,6 @@ static FailureOr<int64_t> getViewStartInBuffer(Value view, Operation *buffer) {
 // operand from it (replayScalarChain), so all herds the argument reaches read
 // the same parameter.
 
-// `v` as an integer or index value of type `ty`.
-static Value castScalarTo(OpBuilder &b, Location loc, Value v, Type ty) {
-  Type from = v.getType();
-  if (from == ty)
-    return v;
-  if (from.isIndex() || ty.isIndex())
-    return arith::IndexCastOp::create(b, loc, ty, v);
-  unsigned fw = from.getIntOrFloatBitWidth(), tw = ty.getIntOrFloatBitWidth();
-  if (fw < tw)
-    return arith::ExtUIOp::create(b, loc, ty, v);
-  return arith::TruncIOp::create(b, loc, ty, v);
-}
-
 // Recompute a herd operand in the core from `arg`, the i32 the core read for
 // the function argument it derives from. `chain` holds the casts and
 // arithmetic between the two (getScalarSourceArg, nearest the argument first);
@@ -311,11 +299,11 @@ static Value replayScalarChain(OpBuilder &b, Location loc, Value arg,
       if (Operation *c = o.getDefiningOp(); c && matchPattern(o, m_Constant()))
         map.map(o, b.clone(*c)->getResult(0));
       else
-        map.map(o, castScalarTo(b, loc, cur, o.getType()));
+        map.map(o, getValueOrCreateCastToIndexLike(b, loc, o.getType(), cur));
     }
     cur = b.clone(*op, map)->getResult(0);
   }
-  return castScalarTo(b, loc, cur, b.getI32Type());
+  return getValueOrCreateCastToIndexLike(b, loc, b.getI32Type(), cur);
 }
 
 // The parameter of a herd slot that takes the function's argument `arg`. It
