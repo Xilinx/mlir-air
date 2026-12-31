@@ -412,3 +412,105 @@ module {
     return
   }
 }
+
+// -----
+
+// A host chain's transfer at a run-time offset: its BD's offset is the
+// issue's (elements, added to the BD's static 0), its length as before.
+
+// CHECK-LABEL: aie.runtime_sequence @host_chain_offset
+// CHECK-SAME: (%[[A0:[a-z0-9_]+]]: i32, %[[A1:[a-z0-9_]+]]: i32)
+// CHECK: %[[LEN:.*]] = arith.muli %[[A0]], %c256_i32 : i32
+// CHECK: %[[T:.*]] = aiex.dma_configure_task(%{{.*}}, S2MM, 0) {
+// CHECK: aie.dma_bd(%{{.*}} : memref<8x256xi32, 1 : i32> offset = %[[A1]] len = %[[LEN]])
+// CHECK: aiex.dma_start_task(%[[T]])
+// CHECK-NOT: air.host_chain
+// CHECK-NOT: air.channel.issue
+module {
+  aie.device(npu2) @seg {
+    %mem_tile_0_1 = aie.tile(0, 1)
+    %shim_noc_tile_0_0 = aie.tile(0, 0)
+    %lock_0_1 = aie.lock(%mem_tile_0_1, 1) {init = 1 : i32}
+    %lock_0_1_3 = aie.lock(%mem_tile_0_1, 0) {init = 0 : i32}
+    %buf2 = aie.buffer(%mem_tile_0_1) {air.counted_lock, sym_name = "buf2"} : memref<8x256xi32, 1 : i32>
+    %memtile_dma_0_1 = aie.memtile_dma(%mem_tile_0_1) {
+      aie.end
+    }
+    aie.runtime_sequence @__air_issue_templates() {
+      %c1_i32 = arith.constant 1 : i32
+      %1 = aiex.dma_configure_task(%mem_tile_0_1, S2MM, 0) {
+        aie.use_lock(%lock_0_1, AcquireGreaterEqual, %c1_i32)
+        aie.dma_bd(%buf2 : memref<8x256xi32, 1 : i32> offset = 0 len = 2048) {air.host_chain = 3 : i64, task_id = 0 : i32}
+        aie.use_lock(%lock_0_1_3, Release, %c1_i32)
+        aie.end
+      } {air.host_chain, issue_token = true, repeat_count = 1 : i32}
+    }
+  }
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {dma_allocations = [], sym_name = "seg"} {
+    }
+  }
+  func.func @host_chain_offset(%arg0: i32, %arg1: i32) {
+    affine.for %arg3 = 0 to 1 {
+      %p = airrt.segment_load "seg" : i64
+      %1 = arith.index_cast %arg0 : i32 to index
+      %2 = arith.index_cast %arg1 : i32 to index
+      affine.for %arg4 = 0 to 1 {
+        %6 = airrt.wait_all : !airrt.event
+        air.channel.issue @KvIn[] offset(%2 : index) length(%1) {air.host_chain, air.length_bound = 8 : i64, issue_id = 3 : i64}
+        airrt.wait_all %6 {air.segment_end}
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// An offset narrower than a BD word is zero-extended to it.
+
+// CHECK-LABEL: aie.runtime_sequence @host_chain_offset_i16
+// CHECK-SAME: (%[[A0:[a-z0-9_]+]]: i32, %[[A1:[a-z0-9_]+]]: i16)
+// CHECK: %[[OFF:.*]] = arith.extui %[[A1]] : i16 to i32
+// CHECK: %[[T:.*]] = aiex.dma_configure_task(%{{.*}}, S2MM, 0) {
+// CHECK: aie.dma_bd(%{{.*}} : memref<8x256xi32, 1 : i32> offset = %[[OFF]] len = %{{.*}})
+// CHECK: aiex.dma_start_task(%[[T]])
+// CHECK-NOT: air.host_chain
+// CHECK-NOT: air.channel.issue
+module {
+  aie.device(npu2) @seg {
+    %mem_tile_0_1 = aie.tile(0, 1)
+    %shim_noc_tile_0_0 = aie.tile(0, 0)
+    %lock_0_1 = aie.lock(%mem_tile_0_1, 1) {init = 1 : i32}
+    %lock_0_1_3 = aie.lock(%mem_tile_0_1, 0) {init = 0 : i32}
+    %buf2 = aie.buffer(%mem_tile_0_1) {air.counted_lock, sym_name = "buf2"} : memref<8x256xi32, 1 : i32>
+    %memtile_dma_0_1 = aie.memtile_dma(%mem_tile_0_1) {
+      aie.end
+    }
+    aie.runtime_sequence @__air_issue_templates() {
+      %c1_i32 = arith.constant 1 : i32
+      %1 = aiex.dma_configure_task(%mem_tile_0_1, S2MM, 0) {
+        aie.use_lock(%lock_0_1, AcquireGreaterEqual, %c1_i32)
+        aie.dma_bd(%buf2 : memref<8x256xi32, 1 : i32> offset = 0 len = 2048) {air.host_chain = 3 : i64, task_id = 0 : i32}
+        aie.use_lock(%lock_0_1_3, Release, %c1_i32)
+        aie.end
+      } {air.host_chain, issue_token = true, repeat_count = 1 : i32}
+    }
+  }
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {dma_allocations = [], sym_name = "seg"} {
+    }
+  }
+  func.func @host_chain_offset_i16(%arg0: i32, %arg1: i16) {
+    affine.for %arg3 = 0 to 1 {
+      %p = airrt.segment_load "seg" : i64
+      %1 = arith.index_cast %arg0 : i32 to index
+      affine.for %arg4 = 0 to 1 {
+        %6 = airrt.wait_all : !airrt.event
+        air.channel.issue @KvIn[] offset(%arg1 : i16) length(%1) {air.host_chain, air.length_bound = 8 : i64, issue_id = 3 : i64}
+        airrt.wait_all %6 {air.segment_end}
+      }
+    }
+    return
+  }
+}

@@ -4,6 +4,10 @@
 (-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_device_issue.mlir: air-opt failed
 (-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_hoist_async_loop.mlir#0 @forwarded_token: ok
 (-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_hoist_async_loop.mlir#1 @execute_update: inherited
+(-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_host_chain_offset.mlir#0 @offset: fragment
+(-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_host_chain_offset.mlir#1 @offset_only: ok
+(-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_host_chain_offset.mlir#2 @trailing: fragment
+(-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_host_chain_offset.mlir#3 @ssa_sizes: fragment
 (-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_nested_for_in_herd.mlir#0 @async: inherited
 (-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_nested_for_in_herd.mlir#0 @sync: inherited
 (-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_run_time_loop.mlir#0 @window: fragment
@@ -33,6 +37,7 @@
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_hoist_index_switch_error.mlir: air-opt failed
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_hoist_loop_token.mlir#0 @switch_in_loop: ok
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_hoist_loop_token.mlir#1 @switch_in_loop_through_wait_all: ok
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_host_chain_offset_invalid.mlir: air-opt failed
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_l3_memory_order.mlir#0 @read: ok
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_l3_memory_order.mlir#1 @write: ok
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_l3_memory_order.mlir#2 @not_contiguous: ok
