@@ -334,6 +334,16 @@ class AttnSim(P.PlanSim, X.MxSim):
             r = hw_mac(f(acc[:128]), bfv(v["s1"][:64]), bfv(v["s2"][:64]), 1.0 if k == "macxx" else -1.0)
             acc[:128] = r.view(np.uint8)
             return [(op.sem[1], acc, d("dst"))]
+        if k == "vsel16":
+            a, b = (np.asarray(v[n][:64], np.uint8).view(np.uint16) for n in ("s1", "s2"))
+            m = (int(v["sel"]) >> np.arange(32)) & 1
+            return [(op.sem[1], np.where(m == 1, b, a).astype(np.uint16).view(np.uint8), d("d"))]
+        if k == "clr":
+            return [(op.sem[1], np.zeros(256, np.uint8), d("dst"))]
+        if k == "st128":
+            p = int(v["ptr"]) + op.sem[3]
+            self.mem[p : p + 16] = np.asarray(v["src"][:16], np.uint8)
+            return []
         if k == "mulxx":
             acc = np.zeros(256, np.uint8)
             acc[:128] = (bfv(v["s1"][:64]) * bfv(v["s2"][:64])).astype(f32).view(np.uint8)
@@ -1118,11 +1128,537 @@ def sim_q(seed=0):
     return np.flatnonzero(mem[QB : QB + want.size] != want)
 
 
+# ---------------------------------------------------------------- att_blk
+
+itin.TABLE.setdefault("VCLR", ("II_VCLR", "vec", {"dst": 6}, {"dst": "VEC_Bypass"}, [], None))
+itin.TABLE.setdefault(
+    "VST_128_dmv_sts_w_idx_imm",
+    (
+        "II_VST_128_dmv_sts_w_idx_imm",
+        "st",
+        {"src": 1, "ptr": 1, "imm": 1},
+        {},
+        [("QEY_RS_L0_PORT", 0), ("DM_ADS", 1)],
+        5,
+    ),
+)
+
+
+def vclr(dm):
+    return Op("VCLR", f"vclr {dm}", [], [(dm, "dst")], ("clr", dm))
+
+
+def st128(w, p, imm=0):
+    """w's low 128 bits to [p + imm]"""
+    return Op(
+        "VST_128_dmv_sts_w_idx_imm",
+        f"vst.128 {w}, [{p}, #{imm}]",
+        [(w, "src"), (p, "ptr")],
+        [],
+        ("st128", w, p, imm),
+    )
+
+
+CFG_F = "r1"  # 60: f32 accumulator add / sub
+CFG_B = "r5"  # 780: bfp16 MAC
+# shuffle modes: the 8 x 8 transpose of 16-bit lanes (low / high half), 128-bit pieces [0 1 0 1], [2 3 2 3],
+# [0 2 0 2], [1 3 1 3]; exp_ops' mode
+M_TL, M_TH, M_P01, M_P23, M_P02, M_P13, M_EXP = "r2", "r3", "r8", "r9", "r4", "r6", "r7"
+BLK_NI = -512  # the -I tile's mantissas; the exp constants from -64 down
+BLK_FRAME = 640
+QT = 2 * DT * 72
+YT_B = YT * 4  # a token's y, bytes
+TILE_X = ["x0", "x1", "x2", "x3", "x6", "x7", "x8", "x9", "x10", "x11"]  # never ex4 (-I) or ex5 (ones): their e
+
+
+def bcst(x, t, v):
+    """x = 32 lanes of the bf16 bits v, through scalar t"""
+    return [movxm(t, v, -32768 <= v < 32768), vbcst16(x, t)]
+
+
+def split_push(ex, dm, dlo):
+    """dm's f32 tile as two bfp16 limbs into the push stream (hi = bfp16(dm), lo = bfp16(dm - hi))"""
+    return [
+        sm_gen.vconv_bfp(ex, dm),
+        sm_gen.vmac_bfp(dlo, dm, ex, "ex4", CFG_B),
+        sm_gen.push(ex),
+        sm_gen.flush(),
+        P.push_conv(dlo),
+        P.flush_conv(),
+    ]
+
+
+def lane_mask(dst, n, t):
+    """dst = the 32-lane x mask of lanes below 8 n (n clamped to 0..4); t: 3 scalar temps"""
+    c, s, k = t
+    return [
+        movxm(k, 0, True),
+        P.a2("lt", "r27", n, k),
+        P.sel(c, k, n),
+        movxm(k, 4, True),
+        P.a2("lt", "r27", k, c),
+        P.sel(c, k, c),
+        movxm(k, 3, True),
+        P.a2("lshl", s, c, k),
+        movxm(k, 1, True),
+        P.a2("lshl", s, k, s),
+        P.a2("sub", dst, s, k),
+        movxm(k, 4, True),
+        P.a2("eq", "r27", c, k),
+        movxm(k, -1, True),
+        P.sel(dst, k, dst),
+    ]
+
+
+def blk_prep_ops():
+    """r0 = block, r1 = pos, r2 = win; p0 qb, p1 kvb, p2 kf, p3 vf, p4 m, p6 y. r20 = no live token; r23 the
+    live tokens, r15 the first's pos + t - 16 block (its last live key), r21 = win - 1, r22 = win; p7 / p4 / p6
+    its q tiles / m / y; r30 / r31 = kf / vf"""
+    return [
+        movxm("r10", -16, True),
+        P.a2("mul", "r11", "r0", "r10"),
+        P.a2("add", "r11", "r11", "r1"),  # D = pos - 16 block
+        movxm("r12", 0, True),
+        P.a2("sub", "r13", "r12", "r11"),
+        P.a2("lt", "r27", "r13", "r12"),
+        P.sel("r13", "r12", "r13"),  # t0 = max(0, -D)
+        P.addi("r14", "r2", 14),
+        P.a2("sub", "r14", "r14", "r11"),
+        movxm("r12", 7, True),
+        P.a2("lt", "r27", "r12", "r14"),
+        P.sel("r14", "r12", "r14"),
+        P.a2("or", "r27", "r2", "r2"),
+        P.sel("r14", "r14", "r12"),  # t1 = win ? min(7, 14 + win - D) : 7
+        P.a2("sub", "r23", "r14", "r13"),
+        P.addi("r23", "r23", 1),
+        movxm("r12", 1, True),
+        P.a2("lt", "r20", "r23", "r12"),
+        P.a2("add", "r15", "r11", "r13"),
+        P.addi("r21", "r2", -1),
+        P.a2("or", "r22", "r2", "r2"),
+        P.addi("r19", "r11", 8),  # V's live keys: D + 8 of the first half, D of the second
+        P.a2("or", "r18", "r11", "r11"),
+        movxm("r12", QT, True),
+        P.a2("mul", "r14", "r13", "r12"),
+        P.movs("m0", "r14"),
+        P.mov_p("p7", "p0"),
+        P.padd_m("p7", "m0"),
+        movxm("r12", 32, True),
+        P.a2("mul", "r14", "r13", "r12"),
+        P.movs("m0", "r14"),
+        P.padd_m("p4", "m0"),
+        movxm("r12", YT_B, True),
+        P.a2("mul", "r14", "r13", "r12"),
+        P.movs("m0", "r14"),
+        P.padd_m("p6", "m0"),
+        P.mov_p("r30", "p2"),
+        P.mov_p("r31", "p3"),
+    ]
+
+
+def blk_tiles_ops(offs, cst):
+    """the constants; K and V as two-limb tiles into kf / vf (V's keys past the last live one zeroed, transposed)"""
+    ops = [
+        *cst,  # through r2 .. r5
+        movxm("r0", 828),
+        movxm(CFG_F, 60, True),
+        movxm(CFG_B, 780),
+        movxm(M_TL, 52, True),
+        movxm(M_TH, 53, True),
+        movxm(M_P01, 10, True),
+        movxm(M_P23, 11, True),
+        movxm(M_P02, 8, True),
+        movxm(M_P13, 9, True),
+        movxm(M_EXP, 2, True),
+        *shift_ops("r10", "r11"),
+        # -I and the ones tile: e4 / e5 stay; x4 comes back from the stack, x5 from a broadcast
+        movxm("r10", 0, True),
+        movxm("r11", 255, True),
+        Q.vbcst8("x8", "r10"),
+        Q.vbcst8("x9", "r11"),
+        movxm("r16", 0x08040201),
+        movxm("r17", 0x80402010),
+        X.vsel8("x4", "x8", "x9", "r17:r16"),
+        Q.st_sp("x4", BLK_NI),
+        movxm("r12", 0x85858585),
+        X.eset_half(4, "l", "r12"),
+        X.eset_half(4, "h", "r12"),
+        X.eset_half(5, "l", "r12"),
+        X.eset_half(5, "h", "r12"),
+    ]
+    # V's keep masks, lanes below 8 n of each x: n = D + 8 - 4 j (half 0), D - 4 j (half 1)
+    masks = ["r24", "r25", "r28", "r29"]
+    for i, (base, j) in enumerate((("r19", 0), ("r19", 1), ("r18", 0), ("r18", 1))):
+        n = "r26"
+        ops += [P.addi(n, base, -4 * j)] + lane_mask(masks[i], n, ["r10", "r11", "r12"])
+    X_ = Ring(TILE_X)
+    D_ = Ring(["dm0", "dm1", "dm2", "dm3"])
+    # K: tile (d, h) is bytes 128 (2 d + h) of the block
+    ops += [P.mov_p("p5", "p1"), movxm("r26", 0, True)]
+    for i in range(2 * DT):
+        dm, dlo, ex = D_.get(), D_.get(), "ex" + X_.get()[1:]
+        ops += [sm_gen.vlda_conv("cml" + dm[2:], "p5"), sm_gen.vlda_conv("cmh" + dm[2:], "p5")]
+        ops += split_push(ex, dm, dlo)
+        D_.put(dm, dlo)
+        X_.put("x" + ex[2:])
+    # V: tile (d, h) from [8 keys][8 dims] at 2048 + 128 (8 h + d), keys masked, then [dims][keys]
+    ops += [P.mov_p("p2", "p3"), movxm("r26", 0, True), P.mov_p("p5", "p1"), P.mov_p("p3", "p1")]
+    ops += [movxm("m0", 2048), P.padd_m("p5", "m0"), movxm("m0", 3072), P.padd_m("p3", "m0")]
+    for d in range(DT):
+        for h, pv in ((0, "p5"), (1, "p3")):
+            zero = X_.get()
+            lo, hi, tl, th = X_.get(), X_.get(), X_.get(), X_.get()
+            ops += [movxm("r10", 0, True), vbcst16(zero, "r10")]
+            ops += [sm_gen.vlda_x(lo, pv), sm_gen.vlda_x(hi, pv)]
+            ops += [vsel16(lo, zero, lo, masks[2 * h]), vsel16(hi, zero, hi, masks[2 * h + 1])]
+            ops += [vshuffle(tl, lo, hi, M_TL), vshuffle(th, lo, hi, M_TH)]
+            dm, dlo, ex = D_.get(), D_.get(), "ex" + X_.get()[1:]
+            ops += [sm_gen.vconv_toacc("cml" + dm[2:], tl), sm_gen.vconv_toacc("cmh" + dm[2:], th)]
+            ops += split_push(ex, dm, dlo)
+            X_.put(zero, lo, hi, tl, th, "x" + ex[2:])
+            D_.put(dm, dlo)
+    return ops
+
+
+def vsel16(d, s1, s2, m):
+    """d = lane i of s2 where bit i of m is set, else of s1 (32 lanes of 16 bits)"""
+    op = sm_gen.vsel16(d, s1, s2, m)
+    op.sem = ("vsel16",) + op.sem[1:]
+    return op
+
+
+def tok_masks_ops():
+    """r18 / r19 = the token's live keys of key half 0 / 1, [4 heads][8 keys] masks: keys max(lo, 0) ..
+    min(hi, 15), hi = r15, lo = win ? hi - (win - 1) : -16"""
+    lo, H, L, b, k = "r10", "r11", "r12", "r13", "r14"
+    return [
+        P.a2("sub", lo, "r15", "r21"),
+        movxm(k, -16, True),
+        P.a2("or", "r27", "r22", "r22"),
+        P.sel(lo, lo, k),
+        movxm(k, 0, True),
+        P.a2("lt", "r27", lo, k),
+        P.sel(L, k, lo),
+        P.addi(H, "r15", 1),
+        movxm(k, 16, True),
+        P.a2("lt", "r27", k, H),
+        P.sel(H, k, H),
+        movxm(k, 1, True),
+        P.a2("lshl", H, k, H),
+        P.a2("lshl", L, k, L),
+        P.a2("sub", b, H, L),  # bits 0..15: the live keys
+        movxm(k, 255, True),
+        P.a2("and", "r18", b, k),
+        movxm(H, -8, True),
+        P.a2("lshl", b, b, H),
+        P.a2("and", "r19", b, k),
+        movxm(k, 0x01010101),
+        P.a2("mul", "r18", "r18", k),
+        P.a2("mul", "r19", "r19", k),
+    ]
+
+
+def blk_a1_ops():
+    """scores, the new maxima (m stored) and r20 = any moved; leaves l / r f32 in dm0 / dm2, old / new max
+    [8 heads] x 4 in x9 / x8"""
+    ops = tok_masks_ops()
+    ops += [
+        vclr("dm4"),
+        P.mov_p("p0", "p7"),
+        movxm("r24", 0, True),
+        P.mov_p("p1", "r30"),
+        movxm("r25", 0, True),
+    ]
+    X_ = Ring(TILE_X)
+    accs = {("l", 0): "dm0", ("l", 1): "dm1", ("r", 0): "dm2", ("r", 1): "dm3"}
+    for d in range(DT):
+        if d % 4 == 0:
+            ops += [Q.fill("a")]
+        if d % 2 == 0:
+            ops += [Q.fill("b")]
+        A, Al = X_.get(), X_.get()
+        ops += [Q.pop("ex" + A[1:], "a"), Q.pop("ex" + Al[1:], "a")]
+        K_ = [X_.get() for _ in range(4)]
+        ops += [Q.pop("ex" + k[1:], "b") for k in K_]
+        for side, (bh, bl) in (("l", K_[:2]), ("r", K_[2:])):
+            acc = accs[side, d % 2]
+            for a, b in ((A, bh), (A, bl), (Al, bh), (Al, bl)):
+                src = "dm4" if d < 2 and (a, b) == (A, bh) else acc
+                ops += [sm_gen.vmac_bfp(acc, src, "ex" + a[1:], "ex" + b[1:], CFG_B)]
+        X_.put(A, Al, *K_)
+    ops += [P.vfadd("add", "dm0", "dm0", "dm1", CFG_F), P.vfadd("add", "dm2", "dm2", "dm3", CFG_F)]
+    ops += [
+        sm_gen.vconv_tox("x0", "cml0"),
+        sm_gen.vconv_tox("x1", "cmh0"),
+        sm_gen.vconv_tox("x2", "cml2"),
+        sm_gen.vconv_tox("x3", "cmh2"),
+        *bcst("x6", "r10", 0xFF7F),  # the lowest finite bf16
+        vsel16("x0", "x6", "x0", "r18"),
+        vsel16("x1", "x6", "x1", "r18"),
+        vsel16("x2", "x6", "x2", "r19"),
+        vsel16("x3", "x6", "x3", "r19"),
+        # per-head max: [head][key] -> [key][head], then over the keys' 128-bit pieces
+        sm_gen.vmax("x7", "x0", "x2"),
+        sm_gen.vmax("x8", "x1", "x3"),
+        vshuffle("x9", "x7", "x8", M_TL),
+        vshuffle("x10", "x7", "x8", M_TH),
+        sm_gen.vmax("x7", "x9", "x10"),
+        vshuffle("x8", "x7", "x7", M_P01),
+        vshuffle("x9", "x7", "x7", M_P23),
+        sm_gen.vmax("x7", "x8", "x9"),
+        vshuffle("x8", "x7", "x7", M_P02),
+        vshuffle("x9", "x7", "x7", M_P13),
+        sm_gen.vmax("x7", "x8", "x9"),  # rowmax, [8 heads] x 4
+        ld_w_i("wl8", "p4", 0),
+        P.vextbcst128("x9", "x8", 0),  # old
+        sm_gen.vconv_toacc("cml1", "x7"),
+        sm_gen.vconv_toacc("cml3", "x9"),
+        P.vfadd("sub", "dm4", "dm1", "dm3", CFG_F),
+        sm_gen.vconv_tox("x8", "cml4"),  # grow
+        *bcst("x10", "r10", 0x4100),
+        sm_gen.vlt_bf16("r28", "x10", "x8"),
+        vsel16("x8", "x9", "x7", "r28"),  # the new max
+        st128("wl8", "p4"),
+        movxm("r10", 255, True),
+        P.a2("and", "r20", "r28", "r10"),
+    ]
+    return ops
+
+
+def blk_b_ops(offs):
+    """y *= e^(old - new) per head, y as two bf16 limbs; l / r (dm0 / dm2) and x8 kept"""
+    ops = [
+        sm_gen.vconv_toacc("cml1", "x9"),
+        sm_gen.vconv_toacc("cml3", "x8"),
+        P.vfadd("sub", "dm4", "dm1", "dm3", CFG_F),
+        sm_gen.vconv_tox("x0", "cml4"),
+        sm_gen.vconv_tox("x1", "cml4"),
+        *bcst("x2", "r10", 0xC2AE),
+        *bcst("x3", "r11", 0x42B0),
+        sm_gen.vmax("x0", "x0", "x2"),
+        sm_gen.vmax("x1", "x1", "x2"),
+        X.vmin_bf16("x0", "x0", "x3"),
+        X.vmin_bf16("x1", "x1", "x3"),
+        *bcst("x10", "r12", 0x3F80),
+        vbcst16("x11", "r12"),
+    ]
+    ops += exp_ops(offs, "y0", "y5", "y1", "y2", "y0", "y3", "dm1", "dm3", M_EXP)
+    ops += [vshuffle("x2", "x0", "x1", M_TL), vshuffle("x3", "x0", "x1", M_TH)]  # e^corr, lane h 8 + k head h's
+    ops += [P.mov_p("p5", "p6"), P.mov_p("p2", "p6"), movxm("m0", 512)]
+    Y_ = Ring(["y0", "y2", "y3"])
+    D_ = Ring(["dm1", "dm3", "dm4"])
+    yy = lambda d, a, b: sm_gen.vmul_yy(d, a, b, CFG_BF)  # noqa: E731
+    mac = lambda d, acc, a, b: sm_gen.vmac_yy(d, acc, a, b, CFG_BF)  # noqa: E731
+    msc = lambda d, acc, a, b: Q.vmsc_yy(d, acc, a, b, CFG_BF)  # noqa: E731
+    for d in range(DT + 1):
+        at = 256 * (d % 2)
+        dy, dl, dn = D_.get(), D_.get(), D_.get()
+        hv, lv = Y_.get(), Y_.get()
+        ops += [Q.ld_bm(bm, "p5", at + 64 * q) for q, bm in enumerate(Q.bm4(dy))]
+        ha, hb = sm_gen.yx(hv)
+        la, lb = sm_gen.yx(lv)
+        ops += [sm_gen.vconv_tox(ha, "cml" + dy[2:]), sm_gen.vconv_tox(hb, "cmh" + dy[2:])]
+        ops += [msc(dl, dy, hv, "y5")]
+        ops += [sm_gen.vconv_tox(la, "cml" + dl[2:]), sm_gen.vconv_tox(lb, "cmh" + dl[2:])]
+        ops += [yy(dn, hv, "y1"), mac(dn, dn, lv, "y1")]
+        ops += [Q.st_bm(bm, "p2", at + 64 * q) for q, bm in enumerate(Q.bm4(dn))]
+        if d % 2:
+            ops += [P.padd_m("p5", "m0"), P.padd_m("p2", "m0")]
+        Y_.put(hv, lv)
+        D_.put(dy, dl, dn)
+    return ops
+
+
+def blk_p_ops(offs, half, dm_da, mask, ph, pl):
+    """P's key half from its d = acc - max (f32 in dm_da): e^clamp(d), dead keys 0, as two bfp16 limbs ph / pl"""
+    ops = [
+        sm_gen.vconv_tox("x0", "cml" + dm_da[2:]),
+        sm_gen.vconv_tox("x1", "cmh" + dm_da[2:]),
+        *bcst("x2", "r10", 0xC2AE),
+        *bcst("x3", "r11", 0x42B0),
+        sm_gen.vmax("x0", "x0", "x2"),
+        sm_gen.vmax("x1", "x1", "x2"),
+        X.vmin_bf16("x0", "x0", "x3"),
+        X.vmin_bf16("x1", "x1", "x3"),
+    ]
+    tmp = ("dm0", "dm2") if half == 0 else ("dm0", "dm2")
+    ops += exp_ops(offs, "y0", "y5", "y1", "y2", "y0", "y3", tmp[0], tmp[1], M_EXP)
+    ops += [
+        *bcst("x2", "r12", 0),
+        vsel16("x0", "x2", "x0", mask),
+        vsel16("x1", "x2", "x1", mask),
+        sm_gen.vconv_toacc("cml" + dm_da[2:], "x0"),
+        sm_gen.vconv_toacc("cmh" + dm_da[2:], "x1"),
+        Q.ld_sp("x4", BLK_NI),
+        sm_gen.vconv_bfp(ph, dm_da),
+        sm_gen.vmac_bfp("dm4", dm_da, ph, "ex4", CFG_B),
+        sm_gen.vconv_bfp(pl, "dm4"),
+    ]
+    return ops
+
+
+def blk_a2_ops(offs):
+    """P from l / r and the new max (x8): P0 in ex8 / ex9, P1 in ex6 / ex7"""
+    msc = lambda d, acc, a, b: Q.vmsc_yy(d, acc, a, b, CFG_BF)  # noqa: E731
+    ops = [
+        *bcst("x10", "r12", 0x3F80),
+        vbcst16("x11", "r12"),
+        vshuffle("x0", "x8", "x8", M_TL),
+        vshuffle("x1", "x8", "x8", M_TH),  # lane h 8 + k: head h's max
+        msc("dm1", "dm0", "y0", "y5"),
+        msc("dm3", "dm2", "y0", "y5"),
+    ]
+    ops += blk_p_ops(offs, 0, "dm1", "r18", "ex8", "ex9")
+    ops += blk_p_ops(offs, 1, "dm3", "r19", "ex6", "ex7")
+    return ops
+
+
+def blk_c_ops():
+    """y += P V, the denominators += P's row sums; then the next token"""
+    P0h, P0l, P1h, P1l = "ex8", "ex9", "ex6", "ex7"
+    ops = [
+        movxm("r10", 1, True),
+        Q.vbcst8("x5", "r10"),  # ex5: the ones tile
+        P.mov_p("p1", "r31"),
+        movxm("r25", 0, True),
+        P.mov_p("p5", "p6"),
+        P.mov_p("p2", "p6"),
+        movxm("m0", 512),
+    ]
+    V_ = Ring(["x0", "x1", "x2", "x3", "x10", "x11"])
+    D_ = Ring(["dm0", "dm1", "dm2", "dm3", "dm4"])
+    for j in range(DT // 2):
+        pair = [D_.get(), D_.get()]
+        for i, dm in enumerate(pair):
+            ops += [Q.ld_bm(bm, "p5", 256 * i + 64 * q) for q, bm in enumerate(Q.bm4(dm))]
+        ops += [P.padd_m("p5", "m0")]
+        for i, dm in enumerate(pair):
+            if i == 0:
+                ops += [Q.fill("b")]
+            v = [V_.get() for _ in range(4)]
+            ops += [Q.pop("ex" + x[1:], "b") for x in v]
+            Bl, Bll, Br, Brl = ("ex" + x[1:] for x in v)
+            for a, b in ((P0h, Bl), (P0h, Bll), (P0l, Bl), (P1h, Br), (P1h, Brl), (P1l, Br)):
+                ops += [sm_gen.vmac_bfp(dm, dm, a, b, CFG_B)]
+            V_.put(*v)
+        for i, dm in enumerate(pair):
+            ops += [Q.st_bm(bm, "p2", 256 * i + 64 * q) for q, bm in enumerate(Q.bm4(dm))]
+        ops += [P.padd_m("p2", "m0")]
+        D_.put(*pair)
+    dm = D_.get()
+    ops += [Q.ld_bm(bm, "p5", 64 * q) for q, bm in enumerate(Q.bm4(dm))]
+    for a in (P0h, P0l, P1h, P1l):
+        ops += [sm_gen.vmac_bfp(dm, dm, a, "ex5", CFG_B)]
+    ops += [Q.st_bm(bm, "p2", 64 * q) for q, bm in enumerate(Q.bm4(dm))]
+    ops += [
+        P.addi("r15", "r15", 1),
+        P.addi("r23", "r23", -1),
+        movxm("m1", QT),
+        P.padd_m("p7", "m1"),
+        movxm("m1", 32),
+        P.padd_m("p4", "m1"),
+        movxm("m1", YT_B),
+        P.padd_m("p6", "m1"),
+    ]
+    return ops
+
+
+def blk_items():
+    offs, cst = exp_consts(-64)
+    br = lambda c, lbl: ["%s, #.L%s_%s" % (c, KEY, lbl)] + ["nop"] * 5  # noqa: E731
+    lab = lambda lbl: [".p2align 4", ".L%s_%s:" % (KEY, lbl)]  # noqa: E731
+    return [
+        *schedule(blk_prep_ops()),
+        *br("jnz r20", "blk_end"),
+        *schedule(blk_tiles_ops(offs, cst)),
+        *lab("tok"),
+        *schedule(blk_a1_ops()),
+        *br("jz r20", "still"),
+        *schedule(blk_b_ops(offs)),
+        *lab("still"),
+        *schedule(blk_a2_ops(offs) + blk_c_ops()),
+        *br("jnz r23", "tok"),
+        *lab("blk_end"),
+    ]
+
+
+def blk_run(sim, items):
+    """runs items on sim, taking the branches"""
+    labels = {it[:-1]: i for i, it in enumerate(items) if isinstance(it, str) and it.endswith(":")}
+    i, seg = 0, []
+    while i < len(items):
+        it = items[i]
+        if not isinstance(it, str):
+            seg.append(it)
+            i += 1
+            continue
+        if seg:
+            sim.run2(seg)
+            seg = []
+        if it.startswith(("jz ", "jnz ")):
+            c, rest = it.split(" ", 1)
+            reg, lbl = rest.split(", #")
+            v = int(sim.get(reg)) & 0xFFFFFFFF
+            if (v == 0) == (c == "jz"):
+                i = labels[lbl]
+                continue
+        i += 1
+    if seg:
+        sim.run2(seg)
+
+
+def sim_blk(qb, kv, m, y, sk, block, pos, win):
+    """att_blk on the simulator: (m, y) after"""
+    mem = np.zeros(1 << 17, np.uint8)
+    QB, KV, KF, VF, M, Y, SP = 0x1000, 0x4000, 0x6000, 0x7000, 0x8000, 0x9000, 0x1E000
+    mem[QB : QB + len(qb)] = np.asarray(qb, np.uint8)
+    mem[KV : KV + 4096] = np.asarray(kv).view(np.uint8)
+    mem[M : M + 256] = bf16_bytes(m)
+    mem[Y : Y + y.size * 4] = np.asarray(y, f32).view(np.uint8)
+    regs = dict(p0=QB, p1=KV, p2=KF, p3=VF, p4=M, p6=Y, sp=SP, r0=block, r1=pos, r2=win)
+    blk_run(AttnSim(mem, regs), blk_items())
+    return bytes_bf16(mem[M : M + 256]), mem[Y : Y + y.size * 4].view(f32).copy()
+
+
+def check_blk(seed=0, pos=40, win=0, blocks=None):
+    """sim_blk against att_blk over a case's blocks; the mismatching bytes of m and y"""
+    rng = np.random.default_rng(seed)
+    qr = bf(rng.normal(0, 2, TOK * QH * DH).astype(f32))
+    rw = bf(np.concatenate([rng.uniform(-1, 1, 2 * TOK * 32), rng.normal(0, 0.5, QH * DH)]).astype(f32))
+    qb = att_q(bf16_bytes(qr), bf16_bytes(rw))
+    sk = bf16_bytes(np.concatenate([bf(rng.normal(0, 2, 8).astype(f32)), np.zeros(8, f32)])).view(np.uint16)
+    L = pos + TOK
+    nb = (L + 15) // 16 + 1
+    kc = bf(rng.normal(0, 1.5, (16 * nb, DH)).astype(f32))
+    vc = bf(rng.normal(0, 1, (16 * nb, DH)).astype(f32))
+    kc[L:] = 1e4
+    vc[L:] = 1e4
+    kb = kc.reshape(nb, 16, DT, 8).transpose(0, 2, 1, 3).reshape(nb, -1)
+    vb = vc.reshape(nb, 2, 8, DT, 8).transpose(0, 1, 3, 2, 4).reshape(nb, -1)
+    kv = bf16_bytes(np.concatenate([kb, vb], 1)).view(np.uint16).reshape(nb, -1)
+    m, y = att_init(sk)
+    sm, sy = m.copy(), y.copy()
+    bad = []
+    for b in blocks if blocks is not None else range(nb):
+        m, y = att_blk(qb, kv[b], m, y, b, pos, win)
+        sm, sy = sim_blk(qb, kv[b], sm, sy, sk, b, pos, win)
+        bad.append((b, int((bf16_bytes(sm) != bf16_bytes(m)).sum()), int((sy.view(np.uint32) != y.view(np.uint32)).sum())))
+    return bad
+
+
 # ---------------------------------------------------------------- functions
 
 ARGS = {
     # att_q(q rows, rw, q tiles)
     "att_q": (3, [], Q_FRAME),
+    # att_blk(qb, kvb, kf, vf, m, s, y, block, pos, win): y, the 7th pointer, on the stack
+    "att_blk": (
+        10,
+        ["mov p6, sp", "movxm m0, #-%d" % (BLK_FRAME + 4), "padda [p6], m0", "lda p6, [p6, #0]"]
+        + ["nop"] * 7
+        + ["mov crupsmode, #0", "mov crsrsmode, #0"],
+        BLK_FRAME,
+    ),
     # att_init(sinks, m, y)
     "att_init": (3, [], 0),
     # att_fin(y, m, sinks, ot)
@@ -1134,7 +1670,7 @@ def kernel_object(directory, name="attn_b8", funcs=("att_init", "att_fin")):
     """Writes directory/<name>.o (needs Peano) and returns its path."""
     import subprocess
 
-    items = {"att_q": q_items, "att_init": init_items, "att_fin": fin_items}
+    items = {"att_q": q_items, "att_init": init_items, "att_blk": blk_items, "att_fin": fin_items}
     text = "".join(Q.function(f, items[f](), args=ARGS, key=KEY) for f in funcs)
     src = os.path.join(directory, name + ".s")
     obj = os.path.join(directory, name + ".o")
