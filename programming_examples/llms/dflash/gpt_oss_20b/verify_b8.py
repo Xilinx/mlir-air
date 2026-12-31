@@ -160,7 +160,7 @@ def kernel_sources(module):
         made += [fa / n for n in ("itin.py", "shuffle.py", "sm_gen.py")]
     todo = [kernels / f"{o}.cc" for o in objects if o not in GENERATED]
     if not objects or not all(f.is_file() for f in todo):
-        return sorted(kernels.glob("*"))
+        return sorted(kernels.glob("*")) + made
     seen = set()
     while todo:
         f = todo.pop()
