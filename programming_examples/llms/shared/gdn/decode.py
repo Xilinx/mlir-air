@@ -42,6 +42,18 @@ def state_memtile(seg, ngw, g, chans):
                 air.dealloc(ob)
 
 
+def _ab_tokens(ab_sh):
+    """ab_sh's (empty, full) tokens, kept on the buffer: made at segment
+    scope by whichever of ab_core and conv_core comes first. ab_core holds
+    empty -> full around its write, conv_core full -> empty around its read."""
+    if not hasattr(ab_sh, "handoff"):
+        ab_sh.handoff = (
+            air.counting_token(ab_sh, init=1),
+            air.counting_token(ab_sh),
+        )
+    return ab_sh.handoff
+
+
 def ab_core(pw, ngw, g, ab_sh, chans, router=None, f32_act=False):
     """Alpha / beta of every layer of the wave (an attention layer's weights
     are zero and its result unused), into the shared L1 for the conv core.
@@ -50,6 +62,7 @@ def ab_core(pw, ngw, g, ab_sh, chans, router=None, f32_act=False):
     sigmoid in float32 (Qwen4)."""
     to_ab, ab_w = chans
     stack = F32_STACK if f32_act else None
+    ab_empty, ab_full = _ab_tokens(ab_sh)
     with herd("ab", g.AB_AT, rounding_mode="downward", stack_size=stack) as h:
 
         @h.body
@@ -77,7 +90,9 @@ def ab_core(pw, ngw, g, ab_sh, chans, router=None, f32_act=False):
                 else:
                     GP.ab_activate(ab, adt)
                 with air.ops.branch(j < ngw):
+                    ab_empty.acquire()
                     ab_sh[:] = ab[:]
+                    ab_full.release()
                 if after:
                     after(j, x, blk)
 
@@ -88,6 +103,7 @@ def conv_core(arr, ngw, g, ab_sh, chans, dest, f32_act=False):
     recurrence column. `f32_act`: the conv's SiLU in float32 (Qwen4)."""
     cw_in, cw_out, kvq_ch = chans
     nq = g.NK * g.HD // 512
+    ab_empty, ab_full = _ab_tokens(ab_sh)
     with herd("conv", g.CONV_AT, rounding_mode="downward") as h:
 
         @h.body
@@ -125,7 +141,9 @@ def conv_core(arr, ngw, g, ab_sh, chans, dest, f32_act=False):
                             if norm is None:
                                 continue
                             GP.gdn_l2norm(cv, a0, a1, st, c, norm)
+                ab_full.acquire()
                 ab[:] = ab_sh[:]
+                ab_empty.release()
                 for hh in air.sequential(0, g.NV):
                     GP.gdn_pack(cv, ab, kvq, hh)
                     kvq_ch.put(kvq, indices=[0])

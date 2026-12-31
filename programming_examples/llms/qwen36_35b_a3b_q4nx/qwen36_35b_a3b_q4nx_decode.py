@@ -256,6 +256,12 @@ def build_module(waves, maxl):
                         air.alloc([(R - r) * NV * 32], bf16, scope=seg.shared())
                         for r in range(1, R)
                     ]
+                    # relay[i]'s (empty, full): core i + 1 writes it between
+                    # them, core i reads it between (full, empty)
+                    relay_tok = [
+                        (air.counting_token(b, init=1), air.counting_token(b))
+                        for b in relay
+                    ]
 
                     def step_core(r):
                         with herd(
@@ -283,12 +289,18 @@ def build_module(waves, maxl):
                                         s_out.put(so, indices=[r])
                                     # [o_r | o_{r+1} ..] to the core below
                                     if r == R - 1:
+                                        relay_tok[r - 1][0].acquire()
                                         relay[r - 1][:] = o[:]
+                                        relay_tok[r - 1][1].release()
                                     else:
                                         og[0:n] = o[:]
+                                        relay_tok[r][1].acquire()
                                         og[n:] = relay[r][:]
+                                        relay_tok[r][0].release()
                                         if r > 0:
+                                            relay_tok[r - 1][0].acquire()
                                             relay[r - 1][:] = og[:]
+                                            relay_tok[r - 1][1].release()
                                         else:
                                             og_ch.put(og)
 
@@ -358,6 +370,25 @@ def build_module(waves, maxl):
                     ]
                     o_k1 = air.alloc([QH * DH], bf16, scope=seg.shared())  # kv1 -> qk1
                     o_q1 = air.alloc([QH * DH], bf16, scope=seg.shared())  # qk1 -> kv0
+                    # (empty, full) per buffer: the writer holds empty -> full
+                    # around its access, the reader full -> empty; the scores
+                    # are handed over once per block
+                    tok = {
+                        id(b): (air.counting_token(b, init=1), air.counting_token(b))
+                        for b in (*s_blk, *qsh, o_k1, o_q1)
+                    }
+
+                    def take(b):
+                        tok[id(b)][1].acquire()
+
+                    def give_back(b):
+                        tok[id(b)][0].release()
+
+                    def claim(b):
+                        tok[id(b)][0].acquire()
+
+                    def publish(b):
+                        tok[id(b)][1].release()
 
                     def unit(c, col, row):
                         with AT.herd(f"qk{c}", (col, row), params=[Lp]) as hq:
@@ -369,12 +400,20 @@ def build_module(waves, maxl):
                                 kb = air.alloc([A.BLK], bf16, scope=p)
                                 mm = AT.running_max(p)
                                 sc = AT.scratch(p, DH, QH, QH, "qk")
+                                take(qsh[c])
                                 q[:] = qsh[c][:]
+                                give_back(qsh[c])
                                 for b in air.sequential(0, nb):
                                     k_cu.get(kb, indices=[c])
+                                    claim(s_blk[c])
                                     AT.qk_blk(q, kb, mm, s_blk[c], b, Lp, sc)
+                                    publish(s_blk[c])
                                 if c == 1:
+                                    take(o_k1)
+                                    claim(o_q1)
                                     o_q1[:] = o_k1[:]
+                                    publish(o_q1)
+                                    give_back(o_k1)
 
                         with AT.herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
 
@@ -387,17 +426,25 @@ def build_module(waves, maxl):
                                 on = air.alloc([QH * DH], bf16, scope=p)
                                 qf = air.alloc([DQ], bf16, scope=p)
                                 q_bc.get(qf, indices=[c])
+                                claim(qsh[c])
                                 qsh[c][:] = qf[c * QH * DH : (c + 1) * QH * DH]
+                                publish(qsh[c])
                                 for b in air.sequential(0, nb):
                                     v_cu.get(vb, indices=[c])
+                                    take(s_blk[c])
                                     AT.kv_blk(s_blk[c], vb, yy, ll, b, Lp, sc)
+                                    give_back(s_blk[c])
                                 AT.kv_fin_natural(yy, ll, on, sc)
                                 if c == 1:
+                                    claim(o_k1)
                                     o_k1[:] = on[:]
+                                    publish(o_k1)
                                 else:
                                     # q is in qsh by now: qf takes the output
                                     qf[0 : QH * DH] = on[:]
+                                    take(o_q1)
                                     qf[QH * DH :] = o_q1[:]
+                                    give_back(o_q1)
                                     og_ch.put(qf)
 
                     for c, (col, row) in enumerate(A.CU_LOC):

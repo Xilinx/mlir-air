@@ -58,6 +58,7 @@ from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
+from air_examples.llms.shared.moe import decode as MD  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 from air_examples.llms.shared.gdn import step as GS  # noqa: E402
 from air_examples.llms.shared.moe import router as MR  # noqa: E402
@@ -178,9 +179,13 @@ def build_module():
                         return air.alloc(shape, dt, scope=seg.private(), column=col)
 
                     ab_sh = air.alloc([2 * NV], f32, scope=seg.shared())
-                    logits = air.alloc([E], f32, scope=seg.shared())
-                    scores = air.alloc([16], f32, scope=seg.shared())
-                    turn_go = air.alloc([16], f32, scope=seg.shared())
+                    # the ab core holds empty -> full around its write, the conv core
+                    # full -> empty around its read
+                    ab_empty, ab_full = (
+                        air.counting_token(ab_sh, init=1),
+                        air.counting_token(ab_sh),
+                    )
+                    logits, scores, turn_go = MD.moe_l1(seg, E)
                     # memtile 5: the RMS core's inputs, then its side outputs
                     ins = [l2([D], 5) for _ in range(4)]
                     m_in.put(X)
@@ -311,7 +316,9 @@ def build_module():
                                     ab_w.get(blk)
                                     MR.router_mvm(blk, x, ab, xs, rb, cb)
                             GP.ab_activate(ab, adt)
+                            ab_empty.acquire()
                             ab_sh[:] = ab[:]
+                            ab_full.release()
                             lg = air.alloc([E], f32, scope=p, vector=16)
                             to_ab.get(x)
                             MR.router_zero(lg)
@@ -319,7 +326,8 @@ def build_module():
                                 for cb in air.sequential(0, NCB_X):
                                     ab_w.get(blk)
                                     MR.router_mvm(blk, x, lg, xs, rb, cb)
-                            logits[:] = lg[:]
+                            with MD.held(logits, write=True):
+                                logits[:] = lg[:]
 
                     with DL.herd("conv", CONV_AT, rounding_mode="downward") as h:
 
@@ -347,7 +355,9 @@ def build_module():
                                         cw_out.put(ho)
                                         if norm is not None:
                                             GP.gdn_l2norm(cv, a0, a1, st, c, norm)
+                            ab_full.acquire()
                             ab[:] = ab_sh[:]
+                            ab_empty.release()
                             for hh in air.sequential(0, NV):
                                 GP.gdn_pack(cv, ab, kvq, hh)
                                 kvq_ch.put(kvq)
@@ -414,13 +424,16 @@ def build_module():
                             idx = air.alloc([16], i32, scope=p, vector=16)
                             sc = air.alloc([16], f32, scope=p, vector=16)
                             go = air.alloc([16], f32, scope=p)
-                            lg[:] = logits[:]
+                            with MD.held(logits, write=False):
+                                lg[:] = logits[:]
                             MR.router_topk(lg, idx, sc, MR.TopkScratch(p, E), 0)
-                            scores[:] = sc[:]
+                            with MD.held(scores, write=True):
+                                scores[:] = sc[:]
                             for t in range(TURNS):
                                 # turn 1 waits for the GLU core to finish turn 0's gate/up
                                 if t:
-                                    go[:] = turn_go[:]
+                                    with MD.held(turn_go, write=False):
+                                        go[:] = turn_go[:]
                                 for Wt in (WGU, WDN):
                                     arr.put_weights(
                                         lambda i, hh, Wt=Wt, t=t: [
@@ -452,7 +465,8 @@ def build_module():
                                 MG.glu_shared_round(hsl, u, j)
                             to_asm.put(hsl)
                             MG.acc_zero(acc)
-                            sc[:] = scores[:]
+                            with MD.held(scores, write=False):
+                                sc[:] = scores[:]
                             for t in range(TURNS):
                                 for s_ in air.sequential(0, RG_GU // 2):
                                     # every round lands in u: the core's DMA
@@ -463,7 +477,8 @@ def build_module():
                                     MG.glu_expert_round(hh, g, u, s_)
                                 to_asm.put(hh)
                                 if t + 1 < TURNS:
-                                    turn_go[:] = sc[:]
+                                    with MD.held(turn_go, write=True):
+                                        turn_go[:] = sc[:]
                                 for rg in air.sequential(0, RG_DN):
                                     arr.out_y.get(u, indices=[0, GLU])
                                     MG.moe_acc_round(acc, u, sc, t, rg)

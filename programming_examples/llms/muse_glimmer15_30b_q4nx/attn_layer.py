@@ -333,6 +333,16 @@ def build_module(L, window):
                             air.alloc([QR * DH], bf16, scope=seg.shared())
                             for _ in range(PASSES)
                         ]
+                        # (empty, full) each: the writer holds empty -> full
+                        # around its access, the reader full -> empty
+                        s_tok = [
+                            (air.counting_token(b, init=1), air.counting_token(b))
+                            for b in s
+                        ]
+                        q_tok = [
+                            (air.counting_token(b, init=1), air.counting_token(b))
+                            for b in qsh
+                        ]
 
                         with AT.herd(f"qk{c}", (col, row)) as hq:
 
@@ -347,11 +357,15 @@ def build_module(L, window):
                                 mm = [AT.running_max(p) for _ in range(PASSES)]
                                 sc = AT.scratch(p, DH, QR, QR, "qk", window=True)
                                 for pp in range(PASSES):
+                                    q_tok[pp][1].acquire()
                                     q[pp][:] = qsh[pp][:]
+                                    q_tok[pp][0].release()
                                 for b in air.sequential(0, nb):
                                     for pp in range(PASSES):
                                         k_cu.get(kb, indices=[c])
+                                        s_tok[pp][0].acquire()
                                         AT.qk_blk(q[pp], kb, mm[pp], s[pp], b, word, sc)
+                                        s_tok[pp][1].release()
 
                         with AT.herd(f"kv{c}", (col, row + 1)) as hk:
 
@@ -370,13 +384,17 @@ def build_module(L, window):
                                     q_bc.get(qg, indices=[c])
                                 for pp in range(PASSES):
                                     g = c * PASSES + pp
+                                    q_tok[pp][0].acquire()
                                     qsh[pp][:] = qf[g * QR * DH : (g + 1) * QR * DH]
+                                    q_tok[pp][1].release()
                                 for b in air.sequential(0, nb):
                                     for pp in range(PASSES):
                                         v_cu.get(vb, indices=[c])
+                                        s_tok[pp][1].acquire()
                                         AT.kv_blk(
                                             s[pp], vb, yy[pp], ll[pp], b, word, sc
                                         )
+                                        s_tok[pp][0].release()
                                 for pp in range(PASSES):
                                     AT.kv_fin(yy[pp], ll[pp], o, sc)
                                     o_cu.put(o, indices=[c])

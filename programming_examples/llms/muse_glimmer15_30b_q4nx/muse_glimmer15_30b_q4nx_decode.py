@@ -386,6 +386,15 @@ def build_module(waves, maxl, cap=None):
                         ]
                         for _ in range(NCU)
                     ]
+                    # (empty, full) per buffer: the writer holds empty -> full
+                    # around its access, the reader full -> empty; the scores
+                    # are handed over once per block
+                    tok = {
+                        id(b): (air.counting_token(b, init=1), air.counting_token(b))
+                        for rows in (s_blk, qsh)
+                        for row in rows
+                        for b in row
+                    }
 
                     def unit(c, col, row):
                         with AT.herd(f"qk{c}", (col, row), params=[Lp]) as hq:
@@ -404,10 +413,15 @@ def build_module(waves, maxl, cap=None):
 
                                 def qk_layer(nblk, b0, word):
                                     for pp in range(PASSES):
+                                        e, f = tok[id(qsh[c][pp])]
+                                        f.acquire()
                                         q[pp][:] = qsh[c][pp][:]
+                                        e.release()
                                     for b in air.sequential(0, nblk):
                                         for pp in range(PASSES):
                                             k_cu.get(kb, indices=[c])
+                                            e, f = tok[id(s_blk[c][pp])]
+                                            e.acquire()
                                             AT.qk_blk(
                                                 q[pp],
                                                 kb,
@@ -417,12 +431,17 @@ def build_module(waves, maxl, cap=None):
                                                 word,
                                                 sc,
                                             )
+                                            f.release()
 
                                 rd, wd = (air.alloc([16], i32, scope=p) for _ in "rw")
                                 for j in wave_loop(pw):
                                     qk_layer(*layer_reads(j, rd, wd))
 
-                        with AT.herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
+                        # handing the scores over per block (counting tokens)
+                        # spills a little more than the default stack
+                        with AT.herd(
+                            f"kv{c}", (col, row + 1), params=[Lp], stack_size=5632
+                        ) as hk:
 
                             @hk.body
                             def _(tx):
@@ -445,12 +464,17 @@ def build_module(waves, maxl, cap=None):
                                         q_bc.get(qg, indices=[c])
                                     for pp in range(PASSES):
                                         g = c * PASSES + pp
+                                        e, f = tok[id(qsh[c][pp])]
+                                        e.acquire()
                                         qsh[c][pp][:] = qf[
                                             g * QR * DH : (g + 1) * QR * DH
                                         ]
+                                        f.release()
                                     for b in air.sequential(0, nblk):
                                         for pp in range(PASSES):
                                             v_cu.get(vb, indices=[c])
+                                            e, f = tok[id(s_blk[c][pp])]
+                                            f.acquire()
                                             AT.kv_blk(
                                                 s_blk[c][pp],
                                                 vb,
@@ -460,6 +484,7 @@ def build_module(waves, maxl, cap=None):
                                                 word,
                                                 sc,
                                             )
+                                            e.release()
                                     for pp in range(PASSES):
                                         AT.kv_fin(yy[pp], ll[pp], o, sc)
                                         o_cu.put(o, indices=[c])

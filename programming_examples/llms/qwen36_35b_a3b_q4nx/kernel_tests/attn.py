@@ -58,6 +58,8 @@ def build_module(nb, L):
                 @seg.body
                 def _():
                     s = air.alloc([S_BLK], bf16, scope=seg.shared())
+                    # qk holds empty -> full around each block's scores, kv full -> empty
+                    empty, full = air.counting_token(s, init=1), air.counting_token(s)
                     with AT.herd("qk", (3, 2)) as hq:
 
                         @hq.body
@@ -70,7 +72,9 @@ def build_module(nb, L):
                             q_in.get(q)
                             for b in air.sequential(0, nb):
                                 k_in.get(kb)
+                                empty.acquire()
                                 AT.qk_blk(q, kb, m, s, b, L, sc)
+                                full.release()
 
                     with AT.herd("kv", (3, 3)) as hk:
 
@@ -83,7 +87,9 @@ def build_module(nb, L):
                             o = AT.o_buffer(p, sc)
                             for b in air.sequential(0, nb):
                                 v_in.get(vb)
+                                full.acquire()
                                 AT.kv_blk(s, vb, y, l, b, L, sc)
+                                empty.release()
                             AT.kv_fin(y, l, o, sc)
                             o_out.put(o)
 

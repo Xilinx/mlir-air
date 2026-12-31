@@ -183,6 +183,12 @@ def build_module(waves, maxl):
                         return air.sequential(0, n)
 
                     ab_sh = air.alloc([4 * NV], f32, scope=seg.shared())
+                    # the ab core holds empty -> full around its write, the conv core
+                    # full -> empty around its read
+                    ab_empty, ab_full = (
+                        air.counting_token(ab_sh, init=1),
+                        air.counting_token(ab_sh),
+                    )
 
                     # ---- memtile 5: the RMS core's x, once a wave, and each
                     # layer's two norm weights; each token's mixer output to
@@ -354,7 +360,9 @@ def build_module(waves, maxl):
                                 if dbg_v is not None:
                                     dbg_v.put(ab)
                                 with air.ops.branch(j < ngw):
+                                    ab_empty.acquire()
                                     ab_sh[:] = ab[:]
+                                    ab_full.release()
 
                     # ---- conv (GDN layers), both tokens
                     with herd("conv", G.CONV_AT, rounding_mode="downward") as h:
@@ -395,7 +403,9 @@ def build_module(waves, maxl):
                                                         c + t * NCH,
                                                         norm,
                                                     )
+                                ab_full.acquire()
                                 ab[:] = ab_sh[:]
+                                ab_empty.release()
                                 for hh in air.sequential(0, NV):
                                     for t in range(2):
                                         GP.gdn_pack_t(cv, ab, kq[t], hh, t)
@@ -537,6 +547,14 @@ def build_module(waves, maxl):
                         ]
                         for _ in range(NCU)
                     ]
+                    # (empty, full) per score buffer, handed over once per
+                    # block: qk holds empty -> full, kv full -> empty
+                    s_tok = {
+                        id(b): (air.counting_token(b, init=1), air.counting_token(b))
+                        for row in s_blk
+                        for pair in row
+                        for b in pair
+                    }
 
                     def unit(c, col, row):
                         with AT.herd(f"qk{c}", (col, row), params=[Lp]) as hq:
@@ -576,6 +594,8 @@ def build_module(waves, maxl):
                                     for kk in range(KPU):
                                         k_cu.get(kb, indices=[c])
                                         for t in range(2):
+                                            e, f = s_tok[id(s_blk[c][kk][t])]
+                                            e.acquire()
                                             AT.qk_blk(
                                                 q[kk][t],
                                                 kb,
@@ -585,6 +605,7 @@ def build_module(waves, maxl):
                                                 Lp.as_index() - 1 + t,
                                                 sc,
                                             )
+                                            f.release()
 
                         with AT.herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
 
@@ -617,6 +638,8 @@ def build_module(waves, maxl):
                                         # one key shorter, and its call
                                         # zeroes that key's value in vb
                                         for t in (1, 0):
+                                            e, f = s_tok[id(s_blk[c][kk][t])]
+                                            f.acquire()
                                             AT.kv_blk(
                                                 s_blk[c][kk][t],
                                                 vb,
@@ -626,6 +649,7 @@ def build_module(waves, maxl):
                                                 Lp.as_index() - 1 + t,
                                                 sc,
                                             )
+                                            e.release()
                                 for t in range(2):
                                     for kk in range(KPU):
                                         o0 = (kk * 2 + t) * QR * DH
