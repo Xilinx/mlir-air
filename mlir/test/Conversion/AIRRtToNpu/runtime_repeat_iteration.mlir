@@ -278,3 +278,84 @@ module {
     return
   }
 }
+
+// -----
+
+// A packet-flow transfer: each run is a packet, so a full ELF keeps the
+// runs as repeats.
+
+// ELF: aie.runtime_sequence @segment0_sequence
+// ELF-NOT: length_parameter
+// ELF: aiex.dma_start_task(%{{.*}}) {repeat_parameter = @__air_param_argrep_1_x1_m1}
+// ELF: aie.runtime_sequence @packet_runs
+
+module {
+  aie.device(npu2) {
+    %t = aie.tile(0, 0)
+    aie.shim_dma_allocation @airMemcpyId2(%t, MM2S, 0)
+  } {sym_name = "segment0"}
+  func.func @packet_runs(%arg0: memref<16x64x128xbf16>, %n: i64) {
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c2_i32 = arith.constant 2 : i32
+    %c16_i64 = arith.constant 16 : i64
+    %c128_i64 = arith.constant 128 : i64
+    %c8192_i64 = arith.constant 8192 : i64
+    %p = airrt.segment_load "segment0" : i64
+    airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%n, %c1_i64, %c16_i64, %c128_i64], [%c8192_i64, %c8192_i64, %c128_i64, %c1_i64]) {metadata = @airMemcpyId2, packet = #aie.packet_info<pkt_id = 1>} : (i32, i64, i64, memref<16x64x128xbf16>)
+    return
+  }
+}
+
+// -----
+
+// A run of one i32 is less than the 16 bytes a length unit must be.
+
+// ELF: aie.runtime_sequence @segment0_sequence
+// ELF-NOT: length_parameter
+// ELF: aiex.dma_start_task(%{{.*}}) {repeat_parameter = @__air_param_argrep_1_x1_m1}
+// ELF: aie.runtime_sequence @word_runs
+
+module {
+  aie.device(npu2) {
+    %t = aie.tile(0, 0)
+    aie.shim_dma_allocation @airMemcpyId2(%t, MM2S, 0)
+  } {sym_name = "segment0"}
+  func.func @word_runs(%arg0: memref<64xi32>, %n: i64) {
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c2_i32 = arith.constant 2 : i32
+    %c2_i64 = arith.constant 2 : i64
+    %p = airrt.segment_load "segment0" : i64
+    airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%n, %c1_i64, %c1_i64, %c1_i64], [%c2_i64, %c2_i64, %c1_i64, %c1_i64]) {metadata = @airMemcpyId2} : (i32, i64, i64, memref<64xi32>)
+    return
+  }
+}
+
+// -----
+
+// Two rows of 9216 i8 a run: the row is more than the innermost wrap holds,
+// and the BD has no dimension left to split it into.
+
+// ELF: aie.runtime_sequence @segment0_sequence
+// ELF-NOT: length_parameter
+// ELF: aiex.dma_start_task(%{{.*}}) {repeat_parameter = @__air_param_argrep_1_x1_m1}
+// ELF: aie.runtime_sequence @wide_rows
+
+module {
+  aie.device(npu2) {
+    %t = aie.tile(0, 0)
+    aie.shim_dma_allocation @airMemcpyId2(%t, MM2S, 0)
+  } {sym_name = "segment0"}
+  func.func @wide_rows(%arg0: memref<589824xi8>, %n: i64) {
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c2_i32 = arith.constant 2 : i32
+    %c2_i64 = arith.constant 2 : i64
+    %c9216_i64 = arith.constant 9216 : i64
+    %c36864_i64 = arith.constant 36864 : i64
+    %p = airrt.segment_load "segment0" : i64
+    airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%n, %c1_i64, %c2_i64, %c9216_i64], [%c36864_i64, %c36864_i64, %c9216_i64, %c1_i64]) {metadata = @airMemcpyId2} : (i32, i64, i64, memref<589824xi8>)
+    return
+  }
+}
