@@ -42,6 +42,12 @@ def build_module():
                     idx_in.put(IDX)
                     ack = air.alloc([16], i32, scope=seg.shared())
                     rows = air.alloc([16], i32, scope=seg.shared())
+                    # (empty, full) each: the writer holds empty -> full
+                    # around its access, the reader full -> empty
+                    ack_empty = air.counting_token(ack, init=1)
+                    ack_full = air.counting_token(ack)
+                    rows_empty = air.counting_token(rows, init=1)
+                    rows_full = air.counting_token(rows)
 
                     with air.herd(
                         [range(1)], name="router", shape=(1,), at=(0, 2)
@@ -52,11 +58,15 @@ def build_module():
                             # the indices, then room for the report
                             topk = air.alloc([32], i32, scope=r.private())
                             idx_in.get(topk[0:16])
+                            rows_empty.acquire()
                             rows[:] = topk[0:16]
+                            rows_full.release()
                             for i in air.sequential(0, topk[15].as_index()):
                                 with air.ops.branch(topk[i] >= 0):
                                     wexp.put(W[topk[i], :])
+                                    ack_full.acquire()
                                     topk[16:32] = ack[:]
+                                    ack_empty.release()
 
                     with air.herd([range(1)], name="fwd", shape=(1,), at=(0, 3)) as f:
 
@@ -67,11 +77,15 @@ def build_module():
                             a = air.alloc([16], i32, scope=f.private())
                             n = air.alloc([16], i32, scope=f.private())
                             air.ops.fill(slots, 0)
+                            rows_full.acquire()
                             n[:] = rows[:]
+                            rows_empty.release()
                             for i in air.sequential(0, n[15].as_index()):
                                 with air.ops.branch(n[i] >= 0):
                                     wexp.get(slots[n[i], :])
+                                    ack_empty.acquire()
                                     ack[:] = a[:]
+                                    ack_full.release()
                             o[:] = slots[:]
                             yout.put(o)
 

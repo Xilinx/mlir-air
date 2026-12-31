@@ -39,6 +39,10 @@ def build_module():
                 def _():
                     idx_in.put(IDX)
                     ack = air.alloc([16], i32, scope=seg.shared())
+                    # fwd holds empty -> full around each report, the router
+                    # full -> empty around its read of it
+                    ack_empty = air.counting_token(ack, init=1)
+                    ack_full = air.counting_token(ack)
 
                     with air.herd(
                         [range(1)], name="router", shape=(1,), at=(0, 2)
@@ -51,7 +55,9 @@ def build_module():
                             idx_in.get(topk[0:16])
                             for i in air.sequential(0, K):
                                 wexp.put(W[topk[i], :])
+                                ack_full.acquire()
                                 topk[16:32] = ack[:]
+                                ack_empty.release()
 
                     with air.herd([range(1)], name="fwd", shape=(1,), at=(0, 3)) as f:
 
@@ -64,7 +70,9 @@ def build_module():
                                 wexp.get(w)
                                 o[:] = w[:]
                                 yout.put(o)
+                                ack_empty.acquire()
                                 ack[:] = a[:]
+                                ack_full.release()
 
                     yout.get(Y)
 
