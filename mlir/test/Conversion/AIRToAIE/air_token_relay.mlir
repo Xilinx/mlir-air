@@ -128,3 +128,165 @@ module {
     return
   }
 }
+
+// -----
+
+// "full" starts with a count: the DMA may take it before the lead writes, so
+// "mid" does not feed it.
+
+module {
+  air.channel @out []
+  func.func @relay_full_starts_nonempty(%arg0: memref<4x16xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%a) in (%sa=%c1) args(%o=%arg0) : memref<4x16xi32> {
+      air.segment @s {
+        %c1_0 = arith.constant 1 : index
+        %c2 = arith.constant 2 : index
+        %buf = memref.alloc() : memref<16xi32, 2 : i32>
+        %empty = air.token.alloc %buf init(1) : memref<16xi32, 2 : i32>
+        %mid = air.token.alloc %buf : memref<16xi32, 2 : i32>
+        %full = air.token.alloc %buf init(1) : memref<16xi32, 2 : i32>
+        air.herd @h tile (%tx, %ty) in (%sx=%c1_0, %sy=%c2) args(%b=%buf, %e=%empty, %m=%mid, %f=%full) : memref<16xi32, 2 : i32>, !air.token, !air.token, !air.token attributes {x_loc=0, y_loc=2} {
+          %k0 = arith.constant 0 : index
+          %k1 = arith.constant 1 : index
+          %k4 = arith.constant 4 : index
+          %k8 = arith.constant 8 : index
+          %lead = arith.cmpi eq, %ty, %k0 : index
+          scf.for %i = %k0 to %k4 step %k1 {
+            %v = arith.index_cast %i : index to i32
+            scf.if %lead {
+              air.token.acquire %e
+              // expected-note @below {{this access}}
+              memref.store %v, %b[%k0] : memref<16xi32, 2 : i32>
+              air.token.release %m
+              air.token.acquire %f
+              // expected-error @below {{an access of the same positions before it must be released into that token, or into one that feeds it}}
+              air.channel.put @out[] (%b[] [] []) : (memref<16xi32, 2 : i32>)
+              air.token.release %e
+            } else {
+              air.token.acquire %m
+              memref.store %v, %b[%k8] : memref<16xi32, 2 : i32>
+              air.token.release %f
+            }
+          }
+        }
+        memref.dealloc %buf : memref<16xi32, 2 : i32>
+      }
+      %c0_1 = arith.constant 0 : index
+      %c1_1 = arith.constant 1 : index
+      %c4_1 = arith.constant 4 : index
+      %c16_1 = arith.constant 16 : index
+      air.channel.get @out[] (%o[%c0_1, %c0_1] [%c4_1, %c16_1] [%c16_1, %c1_1]) : (memref<4x16xi32>)
+    }
+    return
+  }
+}
+
+// -----
+
+// The partner releases two of "full" for one of "mid": the DMA's second
+// transfer may run before the lead's next write.
+
+module {
+  air.channel @out []
+  func.func @relay_releases_two(%arg0: memref<4x16xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%a) in (%sa=%c1) args(%o=%arg0) : memref<4x16xi32> {
+      air.segment @s {
+        %c1_0 = arith.constant 1 : index
+        %c2 = arith.constant 2 : index
+        %buf = memref.alloc() : memref<16xi32, 2 : i32>
+        %empty = air.token.alloc %buf init(1) : memref<16xi32, 2 : i32>
+        %mid = air.token.alloc %buf : memref<16xi32, 2 : i32>
+        %full = air.token.alloc %buf : memref<16xi32, 2 : i32>
+        air.herd @h tile (%tx, %ty) in (%sx=%c1_0, %sy=%c2) args(%b=%buf, %e=%empty, %m=%mid, %f=%full) : memref<16xi32, 2 : i32>, !air.token, !air.token, !air.token attributes {x_loc=0, y_loc=2} {
+          %k0 = arith.constant 0 : index
+          %k1 = arith.constant 1 : index
+          %k4 = arith.constant 4 : index
+          %k8 = arith.constant 8 : index
+          %lead = arith.cmpi eq, %ty, %k0 : index
+          scf.for %i = %k0 to %k4 step %k1 {
+            %v = arith.index_cast %i : index to i32
+            scf.if %lead {
+              air.token.acquire %e
+              // expected-note @below {{this access}}
+              memref.store %v, %b[%k0] : memref<16xi32, 2 : i32>
+              air.token.release %m
+              air.token.acquire %f
+              // expected-error @below {{an access of the same positions before it must be released into that token, or into one that feeds it}}
+              air.channel.put @out[] (%b[] [] []) : (memref<16xi32, 2 : i32>)
+              air.token.release %e
+            } else {
+              air.token.acquire %m
+              memref.store %v, %b[%k8] : memref<16xi32, 2 : i32>
+              air.token.release %f amount(2)
+            }
+          }
+        }
+        memref.dealloc %buf : memref<16xi32, 2 : i32>
+      }
+      %c0_1 = arith.constant 0 : index
+      %c1_1 = arith.constant 1 : index
+      %c4_1 = arith.constant 4 : index
+      %c16_1 = arith.constant 16 : index
+      air.channel.get @out[] (%o[%c0_1, %c0_1] [%c4_1, %c16_1] [%c16_1, %c1_1]) : (memref<4x16xi32>)
+    }
+    return
+  }
+}
+
+// -----
+
+// A release of "full" in a branch no core takes (the herd has one column)
+// does not break the relay.
+
+// CHECK-LABEL: @relay_dead_release
+module {
+  air.channel @out []
+  func.func @relay_dead_release(%arg0: memref<4x16xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%a) in (%sa=%c1) args(%o=%arg0) : memref<4x16xi32> {
+      air.segment @s {
+        %c1_0 = arith.constant 1 : index
+        %c2 = arith.constant 2 : index
+        %buf = memref.alloc() : memref<16xi32, 2 : i32>
+        %empty = air.token.alloc %buf init(1) : memref<16xi32, 2 : i32>
+        %mid = air.token.alloc %buf : memref<16xi32, 2 : i32>
+        %full = air.token.alloc %buf : memref<16xi32, 2 : i32>
+        air.herd @h tile (%tx, %ty) in (%sx=%c1_0, %sy=%c2) args(%b=%buf, %e=%empty, %m=%mid, %f=%full) : memref<16xi32, 2 : i32>, !air.token, !air.token, !air.token attributes {x_loc=0, y_loc=2} {
+          %k0 = arith.constant 0 : index
+          %k1 = arith.constant 1 : index
+          %k4 = arith.constant 4 : index
+          %k8 = arith.constant 8 : index
+          %lead = arith.cmpi eq, %ty, %k0 : index
+          scf.for %i = %k0 to %k4 step %k1 {
+            %v = arith.index_cast %i : index to i32
+            scf.if %lead {
+              air.token.acquire %e
+              memref.store %v, %b[%k0] : memref<16xi32, 2 : i32>
+              air.token.release %m
+              air.token.acquire %f
+              air.channel.put @out[] (%b[] [] []) : (memref<16xi32, 2 : i32>)
+              air.token.release %e
+            } else {
+              air.token.acquire %m
+              memref.store %v, %b[%k8] : memref<16xi32, 2 : i32>
+              air.token.release %f
+            }
+            %c_dead = arith.cmpi eq, %tx, %k1 : index
+            scf.if %c_dead {
+              air.token.release %f
+            }
+          }
+        }
+        memref.dealloc %buf : memref<16xi32, 2 : i32>
+      }
+      %c0_1 = arith.constant 0 : index
+      %c1_1 = arith.constant 1 : index
+      %c4_1 = arith.constant 4 : index
+      %c16_1 = arith.constant 16 : index
+      air.channel.get @out[] (%o[%c0_1, %c0_1] [%c4_1, %c16_1] [%c16_1, %c1_1]) : (memref<4x16xi32>)
+    }
+    return
+  }
+}

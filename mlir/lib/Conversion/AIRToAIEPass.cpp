@@ -2371,23 +2371,32 @@ static LogicalResult lowerCountingTokens(AIE::DeviceOp aie_device,
     // into a token that feeds it, and what it does to them after it must
     // acquire the token it releases.
     //
-    // A token with no initial count feeds another when each release of the
-    // other comes after an acquire of it in the same block: a relay through
+    // A token feeds another when both start with no count and each release
+    // of the other that a core runs follows, in its block, an acquire of the
+    // same amount of it, with no other such release between: a relay through
     // another core, which takes what this core released and only then
-    // releases what the transfer acquires.
+    // releases, unit for unit, what the transfer acquires.
     llvm::SmallDenseSet<Value> fed{tokenOf(acq)};
     auto feeds = [&](Value from, Value to) {
-      if (lockOf[from].getInit().value_or(0) != 0)
+      if (lockOf[from].getInit().value_or(0) != 0 ||
+          lockOf[to].getInit().value_or(0) != 0)
         return false;
+      auto runs = [&](Operation *op, Value token, bool acquire) {
+        return op && isa<air::TokenAcquireOp, air::TokenReleaseOp>(op) &&
+               tokenOf(op) == token &&
+               isa<air::TokenAcquireOp>(op) == acquire &&
+               accessReachableInCore(op);
+      };
       bool any = false;
       for (Operation *r : coreTokenOps) {
-        if (tokenOf(r) != to || !isa<air::TokenReleaseOp>(r))
+        if (!runs(r, to, /*acquire=*/false))
           continue;
         any = true;
-        if (!llvm::any_of(coreTokenOps, [&](Operation *a) {
-              return tokenOf(a) == from && isa<air::TokenAcquireOp>(a) &&
-                     a->getBlock() == r->getBlock() && a->isBeforeInBlock(r);
-            }))
+        Operation *a = r->getPrevNode();
+        while (a && !runs(a, from, /*acquire=*/true) &&
+               !runs(a, to, /*acquire=*/false))
+          a = a->getPrevNode();
+        if (!runs(a, from, /*acquire=*/true) || amountOf(a) != amountOf(r))
           return false;
       }
       return any;
