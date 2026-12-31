@@ -160,6 +160,7 @@ reference the NPU drafter is checked against.
 | `verify_b8.py` | The LM head program and shared runtime pieces; also the verify as per-layer dispatches |
 | `model_b8.py` | Geometry, the two-limb BFP16 operand format, emulations of the kernels' arithmetic, float64 references of one layer |
 | `kernels/` | The 8-row kernels (`q41_b8.cc`, `mx_b8.cc`, `attn_b8.cc`, `plan_b8.cc`), per-dispatch glue, the one-dispatch program's cores (`layers24_*.cc`) |
+| `q41_gen.py` | The Q4_1 8-row kernel's per-dispatch object (`q41_b8.o`) as generated assembler functions; `--sim` checks the schedule against its numpy model |
 | `baseline.py`, `build_baseline.py` | The B1 decode of `gpt_oss_20b_q4nx` for the paired studies |
 | `kernel_tests/`, `stage_b8.py`, `check_reference.py` | Development: one device test per kernel and per dispatch; the verify with the device's matmuls and host glue; the float64 layer against the CPU model |
 | `stage_dflare.py`, `stage_dflare24.py`, `drafter_npu_stage.py`, `tests/check_drafter.py` | Development: the speculative loop before the shared framework; the NPU drafter's checks against torch |

@@ -8,7 +8,6 @@
 import argparse
 import json
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -28,24 +27,10 @@ R, RB, BB, TOK = M.R, M.RB, M.BB, M.TOK
 
 
 def compile_kernel():
-    peano = os.environ["PEANO_INSTALL_DIR"]
-    inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    subprocess.run(
-        [
-            f"{peano}/bin/clang++",
-            "-O2",
-            "-std=c++20",
-            "--target=aie2p-none-unknown-elf",
-            "-DNDEBUG",
-            "-D__AIE_API_AIE_ADF_HPP__",
-            f"-I{inc}",
-            "-c",
-            str(HERE.parent / "kernels" / "q41_b8.cc"),
-            "-o",
-            "q41_b8.o",
-        ],
-        check=True,
-    )
+    """q41_b8.o in the current directory, from the generator (q41_gen.py)"""
+    import q41_gen
+
+    q41_gen.kernel_object(".")
 
 
 def build_module(nrg, ncb):

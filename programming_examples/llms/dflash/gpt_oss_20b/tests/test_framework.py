@@ -372,7 +372,17 @@ class StampTest(unittest.TestCase):
 
         text = 'attributes {link_with = "layers24_res.o"} {link_with = "q41_b8.o"}'
         names = {f.name for f in verify_b8.kernel_sources(text)}
-        self.assertEqual(names, {"layers24_res.cc", "q41_b8.cc", "b8_common.h"})
+        self.assertEqual(
+            names,
+            {
+                "layers24_res.cc",
+                "b8_common.h",
+                "q41_gen.py",
+                "itin.py",
+                "shuffle.py",
+                "sm_gen.py",
+            },
+        )
         everything = {f.name for f in verify_b8.kernel_sources('link_with = "x.o"')}
         self.assertIn("layers24_res.cc", everything)
         self.assertGreater(len(everything), len(names))
