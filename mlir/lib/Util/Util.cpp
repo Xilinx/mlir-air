@@ -587,11 +587,12 @@ private:
     // For a pattern access, the elements `gen` gives as row-major positions
     // in `leaf`.
     LinearGen linear;
-    // For a vector transfer: its indices, the vector's shape, and the shape
+    // For a vector transfer: its indices, the vector's shape, the dim of
+    // `leaf` each vector dim runs along (-1 for a broadcast), and the shape
     // of `leaf` if lanes outside it are to be dropped.
     struct Transfer {
       SmallVector<Value> indices;
-      SmallVector<int64_t> shape, leafShape;
+      SmallVector<int64_t> shape, dims, leafShape;
     };
     std::optional<Transfer> transfer;
     // The access's own operands `gen` reads: its indices, or its offsets,
@@ -787,6 +788,30 @@ private:
       if (!b || *b <= 0)
         return std::nullopt;
       return q - llvm::divideFloorSigned(q, *b) * *b;
+    }
+    if (auto op = dyn_cast<affine::AffineLinearizeIndexOp>(def)) {
+      // The indices in row-major order over the basis, which lists every
+      // index's bound, or every one but the first's.
+      SmallVector<OpFoldResult> basis = op.getMixedBasis();
+      OperandRange indices = op.getMultiIndex();
+      unsigned n = indices.size();
+      int64_t linear = 0;
+      for (unsigned i = 0; i < n; ++i) {
+        auto x = eval(indices[i], vals, depth + 1);
+        if (!x)
+          return std::nullopt;
+        if (i > 0) {
+          OpFoldResult b = basis[i + basis.size() - n];
+          std::optional<int64_t> bound = getConstantIntValue(b);
+          if (!bound)
+            bound = eval(cast<Value>(b), vals, depth + 1);
+          if (!bound)
+            return std::nullopt;
+          linear *= *bound;
+        }
+        linear += *x;
+      }
+      return linear;
     }
     std::optional<SmallVector<int64_t>> r;
     if (auto op = dyn_cast<affine::AffineApplyOp>(def))
@@ -1112,10 +1137,28 @@ private:
       return a;
     }
     if (auto xfer = dyn_cast<VectorTransferOpInterface>(user)) {
-      // Each element of the memref is one element of the vector.
+      // Each lane is one element of the memref: a vector dim runs along the
+      // memref dim its permutation map names, or is a broadcast (a 0 in the
+      // map, which may add dims the memref does not have). A scalable
+      // vector's lanes are not known until it runs.
       if (isa<VectorType>(leafTy.getElementType()) ||
-          !xfer.getPermutationMap().isMinorIdentity())
+          xfer.getVectorType().isScalable())
         return std::nullopt;
+      // the memref dim of each vector dim, or -1 for a broadcast
+      SmallVector<int64_t> dimOf;
+      llvm::SmallDenseSet<int64_t> named;
+      for (AffineExpr e : xfer.getPermutationMap().getResults()) {
+        if (auto d = dyn_cast<AffineDimExpr>(e)) {
+          if (!named.insert(d.getPosition()).second)
+            return std::nullopt;
+          dimOf.push_back(d.getPosition());
+        } else if (auto c = dyn_cast<AffineConstantExpr>(e);
+                   c && c.getValue() == 0) {
+          dimOf.push_back(-1);
+        } else {
+          return std::nullopt;
+        }
+      }
       a.rd = mlir::hasEffect<MemoryEffects::Read>(user, leaf);
       a.wr = mlir::hasEffect<MemoryEffects::Write>(user, leaf);
       // A masked transfer skips the lanes it masks off.
@@ -1123,8 +1166,6 @@ private:
       SmallVector<Value> idx(xfer.getIndices());
       a.operands = idx;
       SmallVector<int64_t> shape(xfer.getVectorType().getShape());
-      if (shape.size() > idx.size())
-        return std::nullopt;
       // The memref's shape is needed only to drop lanes outside it, which a
       // transfer marked in bounds in every dimension has none of.
       bool allInBounds =
@@ -1135,8 +1176,9 @@ private:
       SmallVector<int64_t> leafShape;
       if (leafTy.hasStaticShape())
         llvm::append_range(leafShape, leafTy.getShape());
-      a.transfer = Access::Transfer{idx, shape, leafShape};
-      a.gen = [this, idx, shape, leafShape](const IvMap &vals, TupleFn f) {
+      a.transfer = Access::Transfer{idx, shape, dimOf, leafShape};
+      a.gen = [this, idx, shape, dimOf, leafShape](const IvMap &vals,
+                                                   TupleFn f) {
         Tuple base;
         for (Value i : idx) {
           auto x = eval(i, vals);
@@ -1144,17 +1186,19 @@ private:
             return false;
           base.push_back(*x);
         }
-        unsigned k = shape.size(), r = base.size();
+        unsigned k = shape.size();
         SmallVector<int64_t> vi(k, 0);
         for (int64_t c = 0, n = computeProduct(shape); c < n; ++c) {
           Tuple t(base);
           bool inBounds = true;
           for (unsigned j = 0; j < k; ++j) {
-            t[r - k + j] += vi[j];
+            int64_t d = dimOf[j];
+            if (d < 0)
+              continue;
+            t[d] += vi[j];
             // A lane outside the memref is neither read nor written.
             if (!leafShape.empty())
-              inBounds &=
-                  t[r - k + j] >= 0 && t[r - k + j] < leafShape[r - k + j];
+              inBounds &= t[d] >= 0 && t[d] < leafShape[d];
           }
           if (inBounds && !f(t))
             return false;
@@ -1433,7 +1477,7 @@ private:
       }
     }
     // A vector transfer: its lanes are its indices plus the lane's position
-    // in the innermost dimensions.
+    // along the dimensions its vector dims run along.
     if (acc.transfer) {
       const Access::Transfer &x = *acc.transfer;
       SmallVector<int64_t> at;
@@ -1447,17 +1491,21 @@ private:
       if (r == leafRank) {
         SmallVector<int64_t> lane(k, 0);
         for (int64_t c = 0, n = computeProduct(x.shape); c < n; ++c) {
+          SmallVector<int64_t> pos(at);
           bool inBounds = true;
           for (int64_t j = 0; j < k; ++j) {
-            int64_t pos = at[r - k + j] + lane[j];
+            int64_t d = x.dims[j];
+            if (d < 0)
+              continue;
+            pos[d] += lane[j];
             if (!x.leafShape.empty())
-              inBounds &= pos >= 0 && pos < x.leafShape[r - k + j];
+              inBounds &= pos[d] >= 0 && pos[d] < x.leafShape[d];
           }
           // A lane outside the leaf has no position to compute.
           if (inBounds) {
             int64_t e = base;
             for (int64_t d = 0; d < r; ++d)
-              e += (at[d] + (d >= r - k ? lane[d - (r - k)] : 0)) * step[d];
+              e += pos[d] * step[d];
             if (!visit(e))
               return false;
           }

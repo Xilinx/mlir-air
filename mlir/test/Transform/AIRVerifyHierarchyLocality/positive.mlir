@@ -625,6 +625,139 @@ module {
 }
 
 // -----
+// Scratch filled tile by tile from another buffer each core receives, read
+// through transfers that transpose and broadcast it: each lane of such a
+// transfer is one element of the buffer, so the reads are known as well.
+module {
+  air.channel @in [2, 2]
+  func.func private @consume(memref<4x16xbf16, 2 : i32>, memref<64xbf16, 2 : i32>)
+  func.func @scratch_filled_through_permuted_reads() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<4x16xbf16, 2 : i32>
+    %b = memref.alloc() : memref<16x4xbf16, 2 : i32>
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a, %in = %b) : memref<4x16xbf16, 2 : i32>, memref<16x4xbf16, 2 : i32> {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c4 = arith.constant 4 : index
+      %c16 = arith.constant 16 : index
+      %pad = arith.constant 0.000000e+00 : bf16
+      %out = memref.alloc() : memref<64xbf16, 2 : i32>
+      air.channel.get @in[%x, %y] (%in[] [] []) : (memref<16x4xbf16, 2 : i32>)
+      scf.for %i = %c0 to %c4 step %c1 {
+        scf.for %j = %c0 to %c16 step %c4 {
+          %t = vector.transfer_read %in[%j, %i], %pad {in_bounds = [true, true], permutation_map = affine_map<(d0, d1) -> (d1, d0)>} : memref<16x4xbf16, 2 : i32>, vector<1x4xbf16>
+          %s = vector.transfer_read %in[%j, %i], %pad {in_bounds = [true, true], permutation_map = affine_map<(d0, d1) -> (0, d0)>} : memref<16x4xbf16, 2 : i32>, vector<1x4xbf16>
+          %v = arith.addf %t, %s : vector<1x4xbf16>
+          vector.transfer_write %v, %arg[%i, %j] {in_bounds = [true, true]} : vector<1x4xbf16>, memref<4x16xbf16, 2 : i32>
+        }
+      }
+      func.call @consume(%arg, %out) : (memref<4x16xbf16, 2 : i32>, memref<64xbf16, 2 : i32>) -> ()
+      memref.dealloc %out : memref<64xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
+// Scratch filled tile by tile at indices linearized from a loop's: the
+// elements each tile writes are known.
+module {
+  func.func private @consume(memref<4x16xbf16, 2 : i32>, memref<64xbf16, 2 : i32>)
+  func.func @scratch_filled_at_linearized_indices() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<4x16xbf16, 2 : i32>
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<4x16xbf16, 2 : i32> {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c4 = arith.constant 4 : index
+      %cst = arith.constant 1.000000e+00 : bf16
+      %v = vector.broadcast %cst : bf16 to vector<1x4xbf16>
+      %out = memref.alloc() : memref<64xbf16, 2 : i32>
+      scf.for %i = %c0 to %c4 step %c1 {
+        scf.for %j = %c0 to %c4 step %c1 {
+          %col = affine.linearize_index disjoint [%j, %c0] by (4, 4) : index
+          vector.transfer_write %v, %arg[%i, %col] {in_bounds = [true, true]} : vector<1x4xbf16>, memref<4x16xbf16, 2 : i32>
+        }
+      }
+      func.call @consume(%arg, %out) : (memref<4x16xbf16, 2 : i32>, memref<64xbf16, 2 : i32>) -> ()
+      memref.dealloc %out : memref<64xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
+// The same with the basis leaving out the outer bound, and a transposed write
+// whose lanes run down a column filling the rest of the rows.
+module {
+  func.func private @consume(memref<8x16xbf16, 2 : i32>, memref<128xbf16, 2 : i32>)
+  func.func @scratch_filled_at_linearized_indices_no_outer_bound() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<8x16xbf16, 2 : i32>
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<8x16xbf16, 2 : i32> {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c4 = arith.constant 4 : index
+      %c16 = arith.constant 16 : index
+      %cst = arith.constant 1.000000e+00 : bf16
+      %v = vector.broadcast %cst : bf16 to vector<1x4xbf16>
+      %out = memref.alloc() : memref<128xbf16, 2 : i32>
+      scf.for %i = %c0 to %c4 step %c1 {
+        scf.for %j = %c0 to %c4 step %c1 {
+          %col = affine.linearize_index [%j, %c0] by (4) : index
+          vector.transfer_write %v, %arg[%i, %col] {in_bounds = [true, true]} : vector<1x4xbf16>, memref<8x16xbf16, 2 : i32>
+        }
+      }
+      scf.for %j = %c0 to %c16 step %c1 {
+        vector.transfer_write %v, %arg[%c4, %j] {in_bounds = [true, true], permutation_map = affine_map<(d0, d1) -> (d1, d0)>} : vector<1x4xbf16>, memref<8x16xbf16, 2 : i32>
+      }
+      func.call @consume(%arg, %out) : (memref<8x16xbf16, 2 : i32>, memref<128xbf16, 2 : i32>) -> ()
+      memref.dealloc %out : memref<128xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
+// The same with the received buffer read through a broadcast that adds a
+// dim: each lane is still one element of it.
+module {
+  air.channel @in [2, 2]
+  func.func private @consume(memref<4x16xbf16, 2 : i32>, memref<64xbf16, 2 : i32>)
+  func.func @scratch_filled_through_rank_broadcast() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<4x16xbf16, 2 : i32>
+    %b = memref.alloc() : memref<16xbf16, 2 : i32>
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a, %in = %b) : memref<4x16xbf16, 2 : i32>, memref<16xbf16, 2 : i32> {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c4 = arith.constant 4 : index
+      %c16 = arith.constant 16 : index
+      %pad = arith.constant 0.000000e+00 : bf16
+      %out = memref.alloc() : memref<64xbf16, 2 : i32>
+      air.channel.get @in[%x, %y] (%in[] [] []) : (memref<16xbf16, 2 : i32>)
+      scf.for %i = %c0 to %c4 step %c1 {
+        scf.for %j = %c0 to %c16 step %c4 {
+          %t = vector.transfer_read %in[%j], %pad {in_bounds = [true, true], permutation_map = affine_map<(d0) -> (0, d0)>} : memref<16xbf16, 2 : i32>, vector<1x4xbf16>
+          vector.transfer_write %t, %arg[%i, %j] {in_bounds = [true, true]} : vector<1x4xbf16>, memref<4x16xbf16, 2 : i32>
+        }
+      }
+      func.call @consume(%arg, %out) : (memref<4x16xbf16, 2 : i32>, memref<64xbf16, 2 : i32>) -> ()
+      memref.dealloc %out : memref<64xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
 // Each core uses only the first quarter of the buffer: it receives into that
 // region and sends the same region out, so it reads only what it wrote.
 module {
