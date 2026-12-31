@@ -276,3 +276,103 @@ module {
   }
 }
 
+
+// -----
+
+// The two cores of one herd take only a view of the buffer and exchange data
+// through it (each reads the element the other writes), with no counting
+// tokens: shared by two cores, an error, not a copy per core.
+module {
+  func.func @exchange_through_view() {
+    %c1 = arith.constant 1 : index
+    air.launch (%a) in (%sa=%c1) {
+      air.segment @s {
+        %c1_0 = arith.constant 1 : index
+        %c2 = arith.constant 2 : index
+        // expected-error @below {{L1 buffer is shared by 2 cores with no counting tokens}}
+        %buf = memref.alloc() : memref<32xi32, 2 : i32>
+        %v = memref.subview %buf[16] [2] [1] : memref<32xi32, 2 : i32> to memref<2xi32, strided<[1], offset: 16>, 2 : i32>
+        // expected-note @below {{accessed by the core at (0, 2)}}
+        // expected-note @below {{accessed by the core at (0, 3)}}
+        air.herd @h tile (%tx, %ty) in (%sx=%c1_0, %sy=%c2) args(%b=%v) : memref<2xi32, strided<[1], offset: 16>, 2 : i32> attributes {x_loc=0, y_loc=2} {
+          %k1 = arith.constant 1 : index
+          %x = arith.index_cast %ty : index to i32
+          memref.store %x, %b[%ty] : memref<2xi32, strided<[1], offset: 16>, 2 : i32>
+          %o = arith.subi %k1, %ty : index
+          %y = memref.load %b[%o] : memref<2xi32, strided<[1], offset: 16>, 2 : i32>
+          %loc = memref.alloc() : memref<1xi32, 2 : i32>
+          memref.store %y, %loc[%ty] : memref<1xi32, 2 : i32>
+          memref.dealloc %loc : memref<1xi32, 2 : i32>
+        }
+        memref.dealloc %buf : memref<32xi32, 2 : i32>
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// The view's offset is a scalar the herd also takes: the core rebuilds the
+// view with the value it reads for that operand.
+// CHECK-LABEL: aie.device
+// CHECK: aie.core
+// CHECK: %[[OFF:.*]] = arith.index_cast %{{.*}} : i32 to index
+// CHECK: memref.subview %{{.*}}[%[[OFF]]] [16] [1]
+// CHECK-LABEL: func.func @offset_operand
+module {
+  air.channel @out []
+  func.func @offset_operand(%arg0: memref<16xi32>, %n: index) {
+    %c1 = arith.constant 1 : index
+    air.launch (%a) in (%sa=%c1) args(%o=%arg0, %m=%n) : memref<16xi32>, index {
+      air.segment @s args(%off=%m) : index {
+        %c1_0 = arith.constant 1 : index
+        %buf = memref.alloc() : memref<32xi32, 2 : i32>
+        %v = memref.subview %buf[%off] [16] [1] : memref<32xi32, 2 : i32> to memref<16xi32, strided<[1], offset: ?>, 2 : i32>
+        // expected-warning @below {{Herd RTP buffer allocated but herd lock disabled}}
+        // expected-warning @below {{Enabling herd lock for RTP buffer synchronization}}
+        air.herd @h tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) args(%b=%v, %k=%off) : memref<16xi32, strided<[1], offset: ?>, 2 : i32>, index attributes {x_loc=0, y_loc=2} {
+          %k0 = arith.constant 0 : index
+          %x = arith.constant 7 : i32
+          memref.store %x, %b[%k0] : memref<16xi32, strided<[1], offset: ?>, 2 : i32>
+        }
+        memref.dealloc %buf : memref<32xi32, 2 : i32>
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// A herd far from the buffer's writer takes a view of it but never uses it:
+// it does not take part, and the buffer is placed with its writer alone.
+// CHECK-LABEL: aie.device
+// CHECK: aie.buffer(%{{.*}}) {{.*}}: memref<32xi32, 2 : i32>
+// CHECK-LABEL: func.func @unused_view_far_away
+module {
+  func.func @unused_view_far_away() {
+    %c1 = arith.constant 1 : index
+    air.launch (%a) in (%sa=%c1) {
+      air.segment @s {
+        %c1_0 = arith.constant 1 : index
+        %buf = memref.alloc() : memref<32xi32, 2 : i32>
+        %v = memref.subview %buf[16] [16] [1] : memref<32xi32, 2 : i32> to memref<16xi32, strided<[1], offset: 16>, 2 : i32>
+        air.herd @w tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) args(%b=%buf) : memref<32xi32, 2 : i32> attributes {x_loc=0, y_loc=2} {
+          %k0 = arith.constant 0 : index
+          %x = arith.constant 7 : i32
+          memref.store %x, %b[%k0] : memref<32xi32, 2 : i32>
+        }
+        air.herd @far tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) args(%h=%v) : memref<16xi32, strided<[1], offset: 16>, 2 : i32> attributes {x_loc=3, y_loc=5} {
+          %k0 = arith.constant 0 : index
+          %loc = memref.alloc() : memref<1xi32, 2 : i32>
+          %x = arith.constant 1 : i32
+          memref.store %x, %loc[%k0] : memref<1xi32, 2 : i32>
+          memref.dealloc %loc : memref<1xi32, 2 : i32>
+        }
+        memref.dealloc %buf : memref<32xi32, 2 : i32>
+      }
+    }
+    return
+  }
+}
