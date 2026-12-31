@@ -58,6 +58,7 @@
 #include <algorithm>
 #include <map>
 #include <numeric>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -4088,7 +4089,44 @@ static bool isInterleavedHostTransferLoop(scf::ForOp for_op) {
       return false;
     moves |= advance != 0;
   }
-  return moves;
+  if (!moves)
+    return false;
+  // airrt-to-npu waits for the chain to finish before a loop around it
+  // configures the next trip's. A loop around it must then issue every other
+  // slot's host sends too: in a nest of the slot's own, the others come only
+  // after the whole nest, and the chain cannot finish while the cores that
+  // drain it wait for them.
+  auto slotOf = [](air::ChannelInterface c) {
+    std::string slot = c.getChanName().str();
+    for (Value i : c.getIndices()) {
+      auto v = getConstantIntValue(i);
+      slot += "," + (v ? std::to_string(*v) : std::string("?"));
+    }
+    return slot;
+  };
+  auto hostSendSlots = [&](Operation *scope) {
+    std::set<std::string> slots;
+    scope->walk([&](air::ChannelPutOp put) {
+      auto c = cast<air::ChannelInterface>(put.getOperation());
+      auto ty = dyn_cast<BaseMemRefType>(c.getMemref().getType());
+      if (ty && air::isL3(ty))
+        slots.insert(slotOf(c));
+    });
+    return slots;
+  };
+  Operation *scope = for_op->getParentOfType<air::LaunchOp>();
+  if (!scope)
+    scope = for_op->getParentOfType<func::FuncOp>();
+  SmallVector<Operation *> outer;
+  for (Operation *p = for_op->getParentOp(); p && p != scope;
+       p = p->getParentOp())
+    if (isa<scf::ForOp>(p))
+      outer.push_back(p);
+  if (!scope || outer.empty())
+    return true;
+  std::set<std::string> all = hostSendSlots(scope);
+  return llvm::all_of(outer,
+                      [&](Operation *p) { return hostSendSlots(p) == all; });
 }
 
 struct AIRUnrollScfForIntoBDChain : public OpRewritePattern<scf::ForOp> {
@@ -11079,14 +11117,16 @@ private:
     // its trips, and the cores may need several of them at once. Apart, the
     // host would issue every task of one loop before the next loop's, and
     // the first would wait for data the host has not sent.
-    auto holdsInterleaved = [&](Operation *op) {
-      return keepInterleavedHostTransfers &&
-             op->walk([](scf::ForOp loop) {
-                 return isInterleavedHostTransferLoop(loop)
-                            ? WalkResult::interrupt()
-                            : WalkResult::advance();
-               }).wasInterrupted();
-    };
+    // (once per candidate: the pairs below ask again and again)
+    llvm::DenseMap<Operation *, bool> holds;
+    if (keepInterleavedHostTransfers)
+      for (Operation *op : candidate_ops)
+        holds[op] = op->walk([](scf::ForOp loop) {
+                        return isInterleavedHostTransferLoop(loop)
+                                   ? WalkResult::interrupt()
+                                   : WalkResult::advance();
+                      }).wasInterrupted();
+    auto holdsInterleaved = [&](Operation *op) { return holds.lookup(op); };
     llvm::MapVector<Operation *, SmallVector<Operation *>> depGraph;
     for (auto op : candidate_ops)
       depGraph[op] = SmallVector<Operation *>{};
