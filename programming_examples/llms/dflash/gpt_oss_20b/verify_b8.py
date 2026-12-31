@@ -139,7 +139,7 @@ def cwd(d):
 
 
 # objects a generator writes, and the files that generate them
-GENERATED = {"q41_b8": ["q41_gen.py"]}
+GENERATED = {"q41_b8": ["q41_gen.py"], "mx_b8": ["mx_gen.py", "q41_gen.py"]}
 
 
 def kernel_sources(module):
