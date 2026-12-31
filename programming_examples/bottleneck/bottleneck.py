@@ -52,11 +52,25 @@ from air.dialects import arith
 from air.dialects.arith import ConstantOp
 from air.dialects.memref import AllocOp, DeallocOp
 from air.dialects.func import FuncOp, CallOp
-from air.dialects.scf import for_, yield_
+from air.dialects.scf import IfOp, for_, yield_
 from air.backend.xrt_runner import XRTRunner, type_mapper
 from air.backend.xrt import XRTBackend
 
 range_ = for_
+
+
+def own_token(ty, tok0, tok1, op):
+    """`op` (TokenAcquireOp or TokenReleaseOp) on the calling conv3x3 core's
+    token: tok0 on core 0, tok1 on core 1."""
+    is0 = arith.cmpi(arith.CmpIPredicate.eq, ty, ConstantOp(IndexType.get(), 0))
+    branch = IfOp(is0, has_else=True)
+    with InsertionPoint(branch.then_block):
+        op(None, [], tok0)
+        yield_([])
+    with InsertionPoint(branch.else_block):
+        op(None, [], tok1)
+        yield_([])
+
 
 # Bottleneck block dimensions (matching mlir-aie example)
 TENSOR_IN_W = 32
@@ -372,6 +386,20 @@ def build_module():
                 shared_l1_conv3x3_out = AllocOp(
                     l1_layer2_out_combined_ty, [], []
                 )  # 2048-byte flat buffer for both 3x3 conv cores
+                # Each 3x3 core hands its half over with its own (empty, full) pair of
+                # counting tokens: the core holds empty -> full around each row's write,
+                # conv1x1_skip full -> empty of both around its read of the row.
+                token_ty = Type.parse("!air.token")
+                half_tokens = [
+                    (
+                        TokenAllocOp(
+                            token_ty, shared_l1_conv3x3_out.result, init=1
+                        ).result,
+                        TokenAllocOp(token_ty, shared_l1_conv3x3_out.result).result,
+                    )
+                    for _ in range(2)
+                ]
+                (empty0, full0), (empty1, full1) = half_tokens
 
                 # =============================================================
                 # Runtime Parameters (RTPs) - defined at segment level
@@ -441,9 +469,17 @@ def build_module():
                 @herd(
                     name="conv3x3",
                     sizes=[1, 2],
-                    operands=[shared_l1_conv3x3_out.result],
+                    operands=[
+                        shared_l1_conv3x3_out.result,
+                        empty0,
+                        full0,
+                        empty1,
+                        full1,
+                    ],
                 )
-                def herd_conv3x3_body(tx, ty, sx, sy, shared_out_full):
+                def herd_conv3x3_body(
+                    tx, ty, sx, sy, shared_out_full, empty0, full0, empty1, full1
+                ):
                     c0_h = ConstantOp(index_type, 0)
 
                     # Allocate L1 buffers - 4 rows for sliding window rotation
@@ -479,6 +515,7 @@ def build_module():
                     output_offset = arith.muli(ty_i32, half_size_i32)
 
                     # Output row 0 (top padding): uses [row0, row0, row1]
+                    own_token(ty, empty0, empty1, TokenAcquireOp)
                     CallOp(
                         conv2dk3_ui8_func,
                         [
@@ -498,12 +535,14 @@ def build_module():
                             output_offset,
                         ],
                     )
+                    own_token(ty, full0, full1, TokenReleaseOp)
 
                     # Process middle rows 1-30 in groups of 4 (7 full groups = 28 rows)
                     for _ in range_(0, 7):
                         ChannelGet(
                             "L1ToL1_Conv1ToConv3x3", row_buf_2, indices=[c0_h, ty]
                         )
+                        own_token(ty, empty0, empty1, TokenAcquireOp)
                         CallOp(
                             conv2dk3_ui8_func,
                             [
@@ -523,10 +562,12 @@ def build_module():
                                 output_offset,
                             ],
                         )
+                        own_token(ty, full0, full1, TokenReleaseOp)
 
                         ChannelGet(
                             "L1ToL1_Conv1ToConv3x3", row_buf_3, indices=[c0_h, ty]
                         )
+                        own_token(ty, empty0, empty1, TokenAcquireOp)
                         CallOp(
                             conv2dk3_ui8_func,
                             [
@@ -546,10 +587,12 @@ def build_module():
                                 output_offset,
                             ],
                         )
+                        own_token(ty, full0, full1, TokenReleaseOp)
 
                         ChannelGet(
                             "L1ToL1_Conv1ToConv3x3", row_buf_0, indices=[c0_h, ty]
                         )
+                        own_token(ty, empty0, empty1, TokenAcquireOp)
                         CallOp(
                             conv2dk3_ui8_func,
                             [
@@ -569,10 +612,12 @@ def build_module():
                                 output_offset,
                             ],
                         )
+                        own_token(ty, full0, full1, TokenReleaseOp)
 
                         ChannelGet(
                             "L1ToL1_Conv1ToConv3x3", row_buf_1, indices=[c0_h, ty]
                         )
+                        own_token(ty, empty0, empty1, TokenAcquireOp)
                         CallOp(
                             conv2dk3_ui8_func,
                             [
@@ -592,10 +637,12 @@ def build_module():
                                 output_offset,
                             ],
                         )
+                        own_token(ty, full0, full1, TokenReleaseOp)
                         yield_([])
 
                     # Remaining rows 29-30
                     ChannelGet("L1ToL1_Conv1ToConv3x3", row_buf_2, indices=[c0_h, ty])
+                    own_token(ty, empty0, empty1, TokenAcquireOp)
                     CallOp(
                         conv2dk3_ui8_func,
                         [
@@ -615,8 +662,10 @@ def build_module():
                             output_offset,
                         ],
                     )
+                    own_token(ty, full0, full1, TokenReleaseOp)
 
                     ChannelGet("L1ToL1_Conv1ToConv3x3", row_buf_3, indices=[c0_h, ty])
+                    own_token(ty, empty0, empty1, TokenAcquireOp)
                     CallOp(
                         conv2dk3_ui8_func,
                         [
@@ -636,8 +685,10 @@ def build_module():
                             output_offset,
                         ],
                     )
+                    own_token(ty, full0, full1, TokenReleaseOp)
 
                     # Output row 31 (bottom padding)
+                    own_token(ty, empty0, empty1, TokenAcquireOp)
                     CallOp(
                         conv2dk3_ui8_func,
                         [
@@ -657,6 +708,7 @@ def build_module():
                             output_offset,
                         ],
                     )
+                    own_token(ty, full0, full1, TokenReleaseOp)
 
                     DeallocOp(wts)
                     DeallocOp(row_buf_0)
@@ -678,6 +730,10 @@ def build_module():
                         rtp_scale_conv3,
                         rtp_skip_scale,
                         shared_l1_conv3x3_out.result,  # 64-ch shared buffer
+                        empty0,
+                        full0,
+                        empty1,
+                        full1,
                     ],
                 )
                 def herd_skip_body(
@@ -688,6 +744,10 @@ def build_module():
                     scale,
                     skip_scale,
                     shared_in_full,
+                    empty0,
+                    full0,
+                    empty1,
+                    full1,
                 ):
                     c0_h = ConstantOp(index_type, 0)
                     c1_h = ConstantOp(index_type, 1)
@@ -720,6 +780,8 @@ def build_module():
                         width = ConstantOp(i32, TENSOR_IN_W)
                         in_c = ConstantOp(i32, TENSOR_L3_IN_C)
                         out_c = ConstantOp(i32, TENSOR_L3_OUT_C)
+                        TokenAcquireOp(None, [], full0)
+                        TokenAcquireOp(None, [], full1)
                         CallOp(
                             conv2dk1_skip_i8_func,
                             [
@@ -735,6 +797,8 @@ def build_module():
                                 skip_scale_i32,
                             ],
                         )
+                        TokenReleaseOp(None, [], empty0)
+                        TokenReleaseOp(None, [], empty1)
 
                         # Send output
                         ChannelPut("L1ToL2_ActOut", act_out)

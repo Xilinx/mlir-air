@@ -55,12 +55,25 @@ from air.dialects.memref import AllocOp, DeallocOp, load, store
 from air.dialects import memref
 from air.dialects.func import FuncOp, CallOp
 from air.dialects import scf
-from air.dialects.scf import for_, yield_
+from air.dialects.scf import IfOp, for_, yield_
 from air.dialects import vector as vector_dialect
 from air.backend.xrt_runner import XRTRunner
 from air.backend.xrt import XRTBackend
 
 range_ = for_
+
+
+def own_token(ty, tok0, tok1, op):
+    """`op` (TokenAcquireOp or TokenReleaseOp) on the calling conv3x3 core's
+    token: tok0 on core 0, tok1 on core 1."""
+    is0 = arith.cmpi(arith.CmpIPredicate.eq, ty, ConstantOp(IndexType.get(), 0))
+    branch = IfOp(is0, has_else=True)
+    with InsertionPoint(branch.then_block):
+        op(None, [], tok0)
+        yield_([])
+    with InsertionPoint(branch.else_block):
+        op(None, [], tok1)
+        yield_([])
 
 
 # AIE micro-kernel dimensions for int8 matmul:
@@ -522,6 +535,20 @@ def build_module():
                 shared_l1_conv3x3_out = AllocOp(
                     l1_layer2_out_combined_ty, [], []
                 )  # 2048-byte 6D buffer for both 3x3 conv cores
+                # Each 3x3 core hands its half over with its own (empty, full) pair of
+                # counting tokens: the core holds empty -> full around each row's write,
+                # conv1x1_skip full -> empty of both around its read of the row.
+                token_ty = Type.parse("!air.token")
+                half_tokens = [
+                    (
+                        TokenAllocOp(
+                            token_ty, shared_l1_conv3x3_out.result, init=1
+                        ).result,
+                        TokenAllocOp(token_ty, shared_l1_conv3x3_out.result).result,
+                    )
+                    for _ in range(2)
+                ]
+                (empty0, full0), (empty1, full1) = half_tokens
 
                 # =============================================================
                 # Runtime Parameters (RTPs) - defined at segment level
@@ -660,9 +687,17 @@ def build_module():
                 @herd(
                     name="conv3x3",
                     sizes=[1, 2],
-                    operands=[shared_l1_conv3x3_out.result],
+                    operands=[
+                        shared_l1_conv3x3_out.result,
+                        empty0,
+                        full0,
+                        empty1,
+                        full1,
+                    ],
                 )
-                def herd_conv3x3_body(tx, ty, sx, sy, shared_out_full):
+                def herd_conv3x3_body(
+                    tx, ty, sx, sy, shared_out_full, empty0, full0, empty1, full1
+                ):
                     c0_h = ConstantOp(index_type, 0)
                     W = TENSOR_IN_W  # 32
                     IC = TENSOR_L2_IN_C  # 64
@@ -1001,6 +1036,7 @@ def build_module():
                             yield_([])
 
                         # --- Step D: SRS + store to shared L1 ---
+                        own_token(ty, empty0, empty1, TokenAcquireOp)
                         for oc_grp in range_(0, OC_HALF // 8):
                             for d3 in range_(0, W // AIE2_M):
                                 for d4 in range_(0, AIE2_M):
@@ -1048,6 +1084,7 @@ def build_module():
                                 yield_([])
                             yield_([])
 
+                        own_token(ty, full0, full1, TokenReleaseOp)
                         yield_([])
 
                     DeallocOp(wts)
@@ -1072,6 +1109,10 @@ def build_module():
                         rtp_scale_conv3,
                         rtp_skip_scale,
                         shared_l1_conv3x3_out.result,  # 64-ch shared buffer
+                        empty0,
+                        full0,
+                        empty1,
+                        full1,
                     ],
                 )
                 def herd_skip_body(
@@ -1082,6 +1123,10 @@ def build_module():
                     scale,
                     skip_scale,
                     shared_in_full,
+                    empty0,
+                    full0,
+                    empty1,
+                    full1,
                 ):
                     # Full conv1x1_skip: matmul + two-stage SRS + skip add
                     M3 = TENSOR_IN_W
@@ -1110,6 +1155,8 @@ def build_module():
                     for _ in range_(0, TENSOR_IN_H):
                         ChannelGet("L1ToL1_SkipBufToSkip", skip_in)
 
+                        TokenAcquireOp(None, [], full0)
+                        TokenAcquireOp(None, [], full1)
                         for oc_tile in range_(0, N_TILES):
                             # Zero accumulator
                             zero_i32 = ConstantOp(IntegerAttr.get(i32, 0), None)
@@ -1184,6 +1231,8 @@ def build_module():
                                 yield_([])
                             yield_([])
 
+                        TokenReleaseOp(None, [], empty0)
+                        TokenReleaseOp(None, [], empty1)
                         ChannelPut("L1ToL2_ActOut", act_out)
                         yield_([])
 
