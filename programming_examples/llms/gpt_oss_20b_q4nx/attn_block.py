@@ -40,9 +40,10 @@ sys.path.insert(0, str(HERE.parents[1] / "fused_decode"))
 import common  # noqa: E402
 import gpt_oss_20b_q4nx_weights as g  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, f32, i32  # noqa: E402
+from air.api import bf16, f32  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
+import attn_core as AC  # noqa: E402
 
 DH = g.DH
 DQ, DK = g.N_Q_HEADS * DH, g.N_KV_HEADS * DH
@@ -60,7 +61,7 @@ NCU = 4
 QH = 16  # query heads per unit
 SLAB = 4 * DH  # one position of one cache region: 4 KV heads
 BLK = 2 * 16 * DH  # a unit's K or V block: 2 KV heads x 16 keys
-S_BLK = 16 * 16 + 64  # scores, then c[16] and m[16] as floats
+S_BLK = AC.S_BLK
 WINDOW = g.SLIDING_WINDOW
 # FLM's unit placement: (column, qk row); the kv core sits one row up
 CU_LOC = [(0, 2), (0, 4), (7, 2), (7, 4)]
@@ -80,9 +81,6 @@ def geometry(L, sliding):
 def build_module(L, sliding):
     slots, slot, nkeys = geometry(L, sliding)
     nb = (nkeys + 15) // 16
-    qk = air.extern("gpt_attn_qk_blk", link_with="attn_qk.o", scalars=[i32, i32, i32])
-    kv = air.extern("gpt_attn_kv_blk", link_with="attn.o", scalars=[i32])
-    fin = air.extern("gpt_attn_kv_fin", link_with="attn.o")
 
     QKVT = air.tensor([QKV], bf16)
     RW = air.tensor([ROPE_W + DH], bf16)  # rope table + bias, then the 64 sinks
@@ -216,16 +214,22 @@ def build_module(L, sliding):
                             air.counting_token(sink),
                         )
 
+                        # the kernels never set a rounding mode
                         with air.herd(
-                            [range(1)], name=f"qk{c}", shape=(1,), at=(col, row)
+                            [range(1)],
+                            name=f"qk{c}",
+                            shape=(1,),
+                            at=(col, row),
+                            rounding_mode="downward",
                         ) as hq:
 
                             @hq.body
                             def _(tx):
-                                q = air.alloc([16 * DH + QH], bf16, scope=hq.private())
-                                kb = air.alloc([BLK], bf16, scope=hq.private())
-                                m = air.alloc([16], f32, scope=hq.private())
-                                cc = air.alloc([16], f32, scope=hq.private())
+                                p = hq.private()
+                                q = air.alloc([16 * DH + QH], bf16, scope=p, vector=32)
+                                kb = air.alloc([BLK], bf16, scope=p, vector=32)
+                                m = air.alloc([16], f32, scope=p, vector=16)
+                                sc = AC.Scratch(p, "qk")
                                 q_cu.get(q[0 : 16 * DH], indices=[c])
                                 # the kv core receives the sinks and shares them
                                 k_f.acquire()
@@ -233,32 +237,34 @@ def build_module(L, sliding):
                                 k_e.release()
                                 for b in air.sequential(0, nb):
                                     k_cu.get(kb, indices=[c])
-                                    s_e.acquire()
-                                    qk(q, kb, m, cc, s, b, nkeys, 0)
-                                    s_f.release()
+                                    AC.qk_blk(
+                                        q, kb, m, s, b, nkeys, 0, sc, tok=(s_e, s_f)
+                                    )
 
                         with air.herd(
-                            [range(1)], name=f"kv{c}", shape=(1,), at=(col, row + 1)
+                            [range(1)],
+                            name=f"kv{c}",
+                            shape=(1,),
+                            at=(col, row + 1),
+                            rounding_mode="downward",
                         ) as hk:
 
                             @hk.body
                             def _(tx):
-                                vb = air.alloc([BLK], bf16, scope=hk.private())
-                                y = air.alloc([16 * DH], f32, scope=hk.private())
-                                l = air.alloc([16], f32, scope=hk.private())
-                                ml = air.alloc([16], f32, scope=hk.private())
-                                sk = air.alloc([QH], bf16, scope=hk.private())
-                                o = air.alloc([16 * DH], bf16, scope=hk.private())
+                                p = hk.private()
+                                vb = air.alloc([BLK], bf16, scope=p, vector=32)
+                                y = air.alloc([16 * DH], f32, scope=p, vector=32)
+                                sk = air.alloc([QH], bf16, scope=p, vector=16)
+                                o = air.alloc([16 * DH], bf16, scope=p, vector=32)
+                                sc = AC.Scratch(p, "kv")
                                 sink_cu.get(sk, indices=[c])
                                 k_e.acquire()
                                 sink[:] = sk[:]
                                 k_f.release()
                                 for b in air.sequential(0, nb):
                                     v_cu.get(vb, indices=[c])
-                                    s_f.acquire()
-                                    kv(s, vb, y, l, ml, b)
-                                    s_e.release()
-                                fin(y, l, sk, ml, o)
+                                    AC.kv_blk(s, vb, y, b, sc, tok=(s_f, s_e))
+                                AC.kv_fin(y, sk, o, sc)
                                 o_cu.put(o, indices=[c])
 
                     for c, (col, row) in enumerate(CU_LOC):
@@ -311,8 +317,6 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    common.compile_kernel("attn")
-    common.compile_kernel("attn_qk")
 
     w = g.GptOssQ4nx()
     att = w.attn(a.layer)

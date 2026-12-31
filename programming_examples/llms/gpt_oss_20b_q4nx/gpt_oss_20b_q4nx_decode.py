@@ -47,7 +47,6 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 ]
 sys.path.insert(0, str(HERE.parents[1] / "fused_decode"))
 
-import common  # noqa: E402
 import gpt_oss_20b_q4nx_weights as g  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i32, ui8  # noqa: E402
@@ -57,6 +56,7 @@ from attn_block import ROPE  # noqa: E402
 from kv_bos import kv_groups  # noqa: E402
 from rms_core import residual_add, rms_norm  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
+import attn_core as AC  # noqa: E402
 import mvm_core  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.moe.ffn import Moe, MoeShape  # noqa: E402
@@ -160,10 +160,6 @@ def build_module(maxl, n_layers=g.N_LAYERS, lm=True, lm_rounds=NRD_LM):
     assert maxl % 16 == 0
     nb = maxl // 16
     NL = n_layers
-    ex = lambda n, s, o: air.extern(n, link_with=o, scalars=list(s))  # noqa: E731
-    qk = ex("gpt_attn_qk_blk", [i32, i32, i32], "attn_qk.o")
-    kv = ex("gpt_attn_kv_blk", [i32], "attn.o")
-    fin = ex("gpt_attn_kv_fin", (), "attn.o")
     arr = ARRAY
     moe = Moe(SHAPE, arr)
 
@@ -472,45 +468,47 @@ def build_module(maxl, n_layers=g.N_LAYERS, lm=True, lm_rounds=NRD_LM):
                             air.counting_token(sink, init=1),
                             air.counting_token(sink),
                         )
-                        with herd(f"qk{c}", (col, row), params=[Lp, win]) as hq:
+                        # the kernels never set a rounding mode
+                        with herd(
+                            f"qk{c}", (col, row), [Lp, win], rounding_mode="downward"
+                        ) as hq:
 
                             @hq.body
                             def _(tx):
                                 p = hq.private()
-                                q = air.alloc([UNIT_Q], bf16, scope=p)
-                                kb = air.alloc([BLK], bf16, scope=p)
-                                m = air.alloc([16], f32, scope=p)
-                                cc = air.alloc([16], f32, scope=p)
+                                q = air.alloc([UNIT_Q], bf16, scope=p, vector=32)
+                                kb = air.alloc([BLK], bf16, scope=p, vector=32)
+                                m = air.alloc([16], f32, scope=p, vector=16)
+                                sc = AC.Scratch(p, "qk")
                                 q_cu.get(q, indices=[c])
                                 k_e.acquire()
                                 sink[:] = q[16 * DH : UNIT_Q]
                                 k_f.release()
                                 for b in air.sequential(0, nb):
                                     k_cu.get(kb, indices=[c])
-                                    s_e.acquire()
-                                    qk(q, kb, m, cc, s, b, Lp, win)
-                                    s_f.release()
+                                    AC.qk_blk(
+                                        q, kb, m, s, b, Lp, win, sc, tok=(s_e, s_f)
+                                    )
 
-                        with herd(f"kv{c}", (col, row + 1)) as hk:
+                        with herd(
+                            f"kv{c}", (col, row + 1), rounding_mode="downward"
+                        ) as hk:
 
                             @hk.body
                             def _(tx):
                                 p = hk.private()
-                                vb = air.alloc([BLK], bf16, scope=p)
-                                y = air.alloc([16 * DH], f32, scope=p)
-                                l = air.alloc([16], f32, scope=p)
-                                ms = air.alloc([16], f32, scope=p)
-                                sk = air.alloc([QH], bf16, scope=p)
-                                o = air.alloc([16 * DH], bf16, scope=p)
+                                vb = air.alloc([BLK], bf16, scope=p, vector=32)
+                                y = air.alloc([16 * DH], f32, scope=p, vector=32)
+                                sk = air.alloc([QH], bf16, scope=p, vector=16)
+                                o = air.alloc([16 * DH], bf16, scope=p, vector=32)
+                                sc = AC.Scratch(p, "kv")
                                 k_f.acquire()
                                 sk[:] = sink[:]
                                 k_e.release()
                                 for b in air.sequential(0, nb):
                                     v_cu.get(vb, indices=[c])
-                                    s_f.acquire()
-                                    kv(s, vb, y, l, ms, b)
-                                    s_e.release()
-                                fin(y, l, sk, ms, o)
+                                    AC.kv_blk(s, vb, y, b, sc, tok=(s_f, s_e))
+                                AC.kv_fin(y, sk, o, sc)
                                 o_cu.put(o, indices=[c])
 
                     for c, (col, row) in enumerate(CU_LOC):
@@ -593,8 +591,6 @@ def compile_decode(maxl, n_layers, out_dir, lm=True, lm_rounds=NRD_LM):
     """Build the kernels and the full ELF in out_dir; returns (elf, kernel)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     os.chdir(out_dir)
-    for k in ("attn", "attn_qk"):
-        common.compile_kernel(k)
     backend = XRTBackend(output_format="elf", instance_name="decode", **BACKEND)
     art = backend.compile(build_module(maxl, n_layers, lm, lm_rounds))
     return out_dir / art.output_binary, art.kernel

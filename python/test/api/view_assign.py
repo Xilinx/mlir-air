@@ -212,3 +212,17 @@ def unsigned_view():
         d.reshape(16, 16)[0:2, 0:8].transpose(1, 0)[...] = s[0:16]
 
     build(body, widths=(16, 16), dtypes=(ui8, ui8))
+
+
+# CHECK-LABEL: TEST: row_starts_one_shuffle
+# The first lane of each of eight 8-lane f32 rows: 64 lanes, one 2048-bit read
+# and one shuffle, rather than a read per lane.
+# CHECK: vector.transfer_read {{.*}} vector<64xf32>
+# CHECK-NOT: vector.transfer_read
+# CHECK: vector.shuffle {{.*}} [0, 8, 16, 24, 32, 40, 48, 56] : vector<64xf32>, vector<64xf32>
+@run
+def row_starts_one_shuffle():
+    def body(d, s):
+        d[0:8] = s[0:64].reshape(8, 8)[:, 0]
+
+    print(build(body, widths=(8, 32), dtypes=(f32, f32)))

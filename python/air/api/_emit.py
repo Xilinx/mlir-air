@@ -1221,7 +1221,7 @@ def _emit_scatter(view, expr, flat, _flat_memref):
             len(runs) > 1
             and all(len(run) == 1 for run in runs)
             and moves_in_vectors
-            and span <= 2 * width
+            and span <= max(2 * width, 2048 // region.ety.width)
             and math.prod(v.buffer.shape) % width == 0
             and _aligned(start - start.const, first, span, region.ety.width)
         ):

@@ -4284,6 +4284,11 @@ struct LowerScfTokenPattern : public OpRewritePattern<scf::ForOp> {
       new_fop->setAttr("air.disable_ping_pong",
                        fop->getAttr("air.disable_ping_pong"));
     }
+    // And the request that aiecc share pointers in it.
+    if (fop->hasAttr("aie.share_pointers")) {
+      new_fop->setAttr("aie.share_pointers",
+                       fop->getAttr("aie.share_pointers"));
+    }
 
     // use the new for op's results
     int idx = 0;

@@ -86,11 +86,16 @@ def exit_region(aborted, what):
         _ABORTED.append(what)
 
 
-def sequential(start, stop=None, step=None, name=None):
+def sequential(start, stop=None, step=None, name=None, share_pointers=False):
     """A sequential ``scf.for`` over ``[start, stop)`` in strides of ``step``.
 
     Yields the induction variable as an :class:`IndexExpr`, so it composes with
     tile coordinates and tensor slices exactly like a herd coordinate does.
+
+    ``share_pointers=True`` lets aiecc address the loop's transfers on one
+    buffer, a constant apart, from one pointer, as a hand-written kernel does;
+    by default each transfer gets its own. It pays where a pointer each would
+    exceed the core's eight pointer registers.
     """
     global _ABORTED
 
@@ -154,7 +159,7 @@ def sequential(start, stop=None, step=None, name=None):
         st = _as_bound(step, "step")
         if st <= 0:
             raise ValueError(f"air.sequential needs a positive step, got {st}")
-        yield from _dynamic_sequential(lo, stop, st, name)
+        yield from _dynamic_sequential(lo, stop, st, name, share_pointers)
         return
 
     lo, hi, st = (
@@ -177,6 +182,7 @@ def sequential(start, stop=None, step=None, name=None):
     from air.dialects.scf import for_ as scf_for, yield_
 
     for iv in scf_for(lo, hi, st):
+        _mark_shared_pointers(iv, share_pointers)
         completed = False
         try:
             yield IndexExpr.leaf(iv, name or "k")
@@ -190,7 +196,15 @@ def sequential(start, stop=None, step=None, name=None):
             yield_([])
 
 
-def _dynamic_sequential(lo, stop, st, name):
+def _mark_shared_pointers(iv, share_pointers):
+    """Let aiecc address this loop's transfers on one buffer from one pointer."""
+    if share_pointers:
+        from air.ir import UnitAttr
+
+        iv.owner.owner.attributes["aie.share_pointers"] = UnitAttr.get()
+
+
+def _dynamic_sequential(lo, stop, st, name, share_pointers=False):
     """An air.sequential whose upper bound is only known at run time."""
     from air.dialects import arith
     from air.dialects.scf import for_ as scf_for, yield_
@@ -202,6 +216,7 @@ def _dynamic_sequential(lo, stop, st, name):
     lo_v = arith.ConstantOp(IndexType.get(), lo)
     st_v = arith.ConstantOp(IndexType.get(), st)
     for iv in scf_for(lo_v, hi, st_v):
+        _mark_shared_pointers(iv, share_pointers)
         completed = False
         try:
             yield IndexExpr.leaf(iv, name or "k")

@@ -2980,6 +2980,9 @@ FailureOr<scf::ForOp> updateScfForBounds(RewriterBase &rewriter,
   if (!newBody->empty() && newBody->back().hasTrait<OpTrait::IsTerminator>())
     rewriter.eraseOp(&newBody->back());
   rewriter.mergeBlocks(loopOp.getBody(), newBody, newBody->getArguments());
+  // Keep the user's request that aiecc share pointers in this loop.
+  if (auto attr = loopOp->getAttr("aie.share_pointers"))
+    newFor->setAttr("aie.share_pointers", attr);
   rewriter.replaceOp(loopOp, newFor);
   return newFor;
 }
