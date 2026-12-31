@@ -85,6 +85,16 @@ class Glue(unittest.TestCase):
                 kn, qb, counted = A.sim_pre_head(j, j)
                 self.assertEqual((list(kn), list(qb), counted), ([], [], True))
 
+    def test_draft_attn(self):
+        self.assertEqual(A.sim_dra_small(), [])
+
+    def test_blk_not_causal(self):
+        # every token sees keys up to P + 7: a block wholly before them, the one they end in, one after
+        for case in ((0, 40, 0, None), (2, 15, 0, None), (5, 100, 0, range(4, 8))):
+            with self.subTest(case=case[:3]):
+                bad = A.check_blk(*case, st=True, causal=False)
+                self.assertEqual([b for b in bad if b[1] or b[2]], [])
+
     def test_blk_from_its_state(self):
         bad = A.check_blk(4, 37, 5, st=True)
         self.assertEqual([b for b in bad if b[1] or b[2]], [])
@@ -161,7 +171,7 @@ class Rules(unittest.TestCase):
 
     def test_branches_test_a_written_register(self):
         # a raw jz / jnz names its register as text: the ops before it must write that register
-        for f in A.FUNCS + A.A16_FUNCS + A.PRE_FUNCS:
+        for f in A.FUNCS + A.A16_FUNCS + A.PRE_FUNCS + A.DRA_FUNCS:
             written = set()
             for it in A.items_of(f):
                 if isinstance(it, list):

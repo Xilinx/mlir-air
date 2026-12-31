@@ -73,6 +73,9 @@ K2, K4, K8, K10, K11, K12, K23, K96, K119, KUNIT, K24 = range(40, 51)
 
 
 def compile_kernels():
+    import attn_gen
+
+    attn_gen.kernel_object(".", "attn16pre", attn_gen.PRE_FUNCS)
     peano = os.environ["PEANO_INSTALL_DIR"]
     inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
     for name in (
@@ -80,7 +83,6 @@ def compile_kernels():
         "layers24_res",
         "layers24_plan",
         "layers24_attn",
-        "attn16pre",
     ):
         subprocess.run(
             [

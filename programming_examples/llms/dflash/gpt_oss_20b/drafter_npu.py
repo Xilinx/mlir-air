@@ -68,31 +68,32 @@ def compile_kernels():
     """q41_b8.o, draft_pre.o, draft_attn.o in the current directory."""
     import subprocess
 
+    import attn_gen
     from q41_b8 import compile_kernel
 
     compile_kernel()
+    attn_gen.kernel_object(".", "draft_attn", attn_gen.DRA_FUNCS)
     peano = os.environ["PEANO_INSTALL_DIR"]
     inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    for name in ("draft_pre", "draft_attn"):
-        subprocess.run(
-            [
-                f"{peano}/bin/clang++",
-                "-O2",
-                "-std=c++20",
-                "--target=aie2p-none-unknown-elf",
-                "-DNDEBUG",
-                "-D__AIE_API_AIE_ADF_HPP__",
-                "-Wno-deprecated-declarations",
-                "-Wno-unused-function",
-                f"-I{inc}",
-                f"-I{HERE / 'kernels'}",
-                "-c",
-                str(HERE / "kernels" / f"{name}.cc"),
-                "-o",
-                f"{name}.o",
-            ],
-            check=True,
-        )
+    subprocess.run(
+        [
+            f"{peano}/bin/clang++",
+            "-O2",
+            "-std=c++20",
+            "--target=aie2p-none-unknown-elf",
+            "-DNDEBUG",
+            "-D__AIE_API_AIE_ADF_HPP__",
+            "-Wno-deprecated-declarations",
+            "-Wno-unused-function",
+            f"-I{inc}",
+            f"-I{HERE / 'kernels'}",
+            "-c",
+            str(HERE / "kernels" / "draft_pre.cc"),
+            "-o",
+            "draft_pre.o",
+        ],
+        check=True,
+    )
 
 
 def build_attn():

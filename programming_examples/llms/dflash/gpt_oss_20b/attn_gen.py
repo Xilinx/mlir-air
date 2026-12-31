@@ -223,8 +223,9 @@ def split_t(a):
     return T(hb), T(lb)
 
 
-def att_blk(qb, kv, m, y, block, pos, win):
-    """one block; qb bytes, kv [2048] bf16 bits, m [8][16] f32 (bf16 values), y f32 -> (m, y)"""
+def att_blk(qb, kv, m, y, block, pos, win, causal=True):
+    """one block; qb bytes, kv [2048] bf16 bits, m [8][16] f32 (bf16 values), y f32 -> (m, y). Not causal: every
+    token sees keys up to pos + 7"""
     m, y = m.copy().reshape(TOK, 16), y.copy().reshape(TOK, DT + 1, 64)
     kvv = bytes_bf16(np.asarray(kv).view(np.uint8))
     kbase = 16 * block
@@ -246,7 +247,7 @@ def att_blk(qb, kv, m, y, block, pos, win):
             V[d, h] = split_t(v.T.reshape(-1))
     ones = T(ONES_TILE)
     for t in range(TOK):
-        hi = pos + t - kbase
+        hi = pos + (t if causal else TOK - 1) - kbase
         lo = hi - (win - 1) if win else -16
         if hi < 0 or lo > 15:
             continue
@@ -1434,30 +1435,26 @@ def lane_mask(dst, n, t):
     ]
 
 
-def blk_prep_ops():
+def blk_prep_ops(causal=True):
     """r0 = block, r1 = pos, r2 = win; p0 qb, p1 kvb, p2 kf, p3 vf, p4 m, p6 y. r20 = no live token; r23 the
     live tokens, r15 the first's pos + t - 16 block (its last live key), r21 = win - 1, r22 = win; p7 / p4 / p6
-    its q tiles / m / y; r30 / r31 = kf / vf"""
-    return [
+    its q tiles / m / y; r30 / r31 = kf / vf. Not causal: all 8 tokens, each with last live key D + 7
+    """
+    ops = [
         movxm("r10", -16, True),
         P.a2("mul", "r11", "r0", "r10"),
         P.a2("add", "r11", "r11", "r1"),  # D = pos - 16 block
-        movxm("r12", 0, True),
-        P.a2("sub", "r13", "r12", "r11"),
-        P.a2("lt", "r27", "r13", "r12"),
-        P.sel("r13", "r12", "r13"),  # t0 = max(0, -D)
-        P.addi("r14", "r2", 14),
-        P.a2("sub", "r14", "r14", "r11"),
-        movxm("r12", 7, True),
-        P.a2("lt", "r27", "r12", "r14"),
-        P.sel("r14", "r12", "r14"),
-        P.a2("or", "r27", "r2", "r2"),
-        P.sel("r14", "r14", "r12"),  # t1 = win ? min(7, 14 + win - D) : 7
-        P.a2("sub", "r23", "r14", "r13"),
-        P.addi("r23", "r23", 1),
-        movxm("r12", 1, True),
-        P.a2("lt", "r20", "r23", "r12"),
-        P.a2("add", "r15", "r11", "r13"),
+    ]
+    if not causal:
+        ops += [
+            movxm("r13", 0, True),
+            movxm("r23", TOK, True),
+            P.addi("r15", "r11", TOK - 1),
+            P.a2("lt", "r20", "r15", "r13"),
+        ]
+    else:
+        ops += live_range_ops()
+    return ops + [
         P.addi("r21", "r2", -1),
         P.a2("or", "r22", "r2", "r2"),
         # V's live keys: D + 8 of the first half, D of the second
@@ -1478,6 +1475,28 @@ def blk_prep_ops():
         P.padd_m("p6", "m0"),
         P.mov_p("r30", "p2"),
         P.mov_p("r31", "p3"),
+    ]
+
+
+def live_range_ops():
+    """the causal tokens: t0 (r13), their count (r23), none live (r20), t0's last live key (r15); D in r11"""
+    return [
+        movxm("r12", 0, True),
+        P.a2("sub", "r13", "r12", "r11"),
+        P.a2("lt", "r27", "r13", "r12"),
+        P.sel("r13", "r12", "r13"),  # t0 = max(0, -D)
+        P.addi("r14", "r2", 14),
+        P.a2("sub", "r14", "r14", "r11"),
+        movxm("r12", 7, True),
+        P.a2("lt", "r27", "r12", "r14"),
+        P.sel("r14", "r12", "r14"),
+        P.a2("or", "r27", "r2", "r2"),
+        P.sel("r14", "r14", "r12"),  # t1 = win ? min(7, 14 + win - D) : 7
+        P.a2("sub", "r23", "r14", "r13"),
+        P.addi("r23", "r23", 1),
+        movxm("r12", 1, True),
+        P.a2("lt", "r20", "r23", "r12"),
+        P.a2("add", "r15", "r11", "r13"),
     ]
 
 
@@ -1766,7 +1785,7 @@ def blk_a2_ops(offs):
     return ops
 
 
-def blk_c_ops():
+def blk_c_ops(causal=True):
     """y += P V, the denominators += P's row sums; then the next token"""
     P0h, P0l, P1h, P1l = "ex8", "ex9", "ex6", "ex7"
     ops = [
@@ -1815,7 +1834,7 @@ def blk_c_ops():
         ops += [sm_gen.vmac_bfp(dm, dm, a, "ex5", CFG_B)]
     ops += [Q.st_bm(bm, "p2", 64 * q) for q, bm in enumerate(Q.bm4(dm))]
     ops += [
-        P.addi("r15", "r15", 1),
+        P.addi("r15", "r15", int(causal)),
         P.addi("r23", "r23", -1),
         movxm("m1", QT),
         P.padd_m("p7", "m1"),
@@ -1827,13 +1846,13 @@ def blk_c_ops():
     return ops
 
 
-def blk_items(entry=()):
+def blk_items(entry=(), causal=True):
     """entry: ops first (block, pos, win into r0 .. r2)"""
     offs, cst = exp_consts(-64)
     br = lambda c, lbl: ["%s, #.L%s_%s" % (c, KEY, lbl)] + ["nop"] * 5  # noqa: E731
     lab = lambda lbl: [".p2align 4", ".L%s_%s:" % (KEY, lbl)]  # noqa: E731
     return [
-        *schedule(list(entry) + blk_prep_ops()),
+        *schedule(list(entry) + blk_prep_ops(causal)),
         *br("jnz r20", "blk_end"),
         *schedule(blk_tiles_ops(offs, cst)),
         *lab("tok"),
@@ -1841,7 +1860,7 @@ def blk_items(entry=()):
         *br("jz r20", "still"),
         *schedule(blk_b_ops(offs)),
         *lab("still"),
-        *schedule(blk_a2_ops(offs) + blk_c_ops()),
+        *schedule(blk_a2_ops(offs) + blk_c_ops(causal)),
         *br("jnz r23", "tok"),
         *lab("blk_end"),
     ]
@@ -1881,7 +1900,7 @@ def run_items(sim, items):
         sim.run2(seg)
 
 
-def sim_blk(qb, kv, m, y, sk, block, pos, win, st=False):
+def sim_blk(qb, kv, m, y, sk, block, pos, win, st=False, causal=True):
     """att_blk on the simulator (st: att16_blk, the scalars from its state, which must count the block):
     (m, y) after"""
     mem = np.zeros(1 << 17, np.uint8)
@@ -1903,13 +1922,13 @@ def sim_blk(qb, kv, m, y, sk, block, pos, win, st=False):
     if st:
         mem[ST : ST + 16] = np.array([pos, win, block, 0], np.int32).view(np.uint8)
         regs = dict(regs, p7=ST, r0=0, r1=0, r2=0)
-    run_items(AttnSim(mem, regs), blk_items(a16_blk_entry() if st else ()))
+    run_items(AttnSim(mem, regs), blk_items(a16_blk_entry() if st else (), causal))
     if st:
         assert int(mem[ST + S_BLK : ST + S_BLK + 4].view(np.int32)[0]) == block + 1
     return bytes_bf16(mem[M : M + 256]), mem[Y : Y + y.size * 4].view(f32).copy()
 
 
-def check_blk(seed=0, pos=40, win=0, blocks=None, st=False):
+def check_blk(seed=0, pos=40, win=0, blocks=None, st=False, causal=True):
     """sim_blk against att_blk over a case's blocks; the mismatching bytes of m and y"""
     rng = np.random.default_rng(seed)
     qr = bf(rng.normal(0, 2, TOK * QH * DH).astype(f32))
@@ -1935,8 +1954,8 @@ def check_blk(seed=0, pos=40, win=0, blocks=None, st=False):
     sm, sy = m.copy(), y.copy()
     bad = []
     for b in blocks if blocks is not None else range(nb):
-        m, y = att_blk(qb, kv[b], m, y, b, pos, win)
-        sm, sy = sim_blk(qb, kv[b], sm, sy, sk, b, pos, win, st)
+        m, y = att_blk(qb, kv[b], m, y, b, pos, win, causal)
+        sm, sy = sim_blk(qb, kv[b], sm, sy, sk, b, pos, win, st, causal)
         bad.append(
             (
                 b,
@@ -2618,6 +2637,90 @@ def sim_a16_small():
     return bad
 
 
+# ---------------------------------------------------------------- draft_attn: the drafters' attention cores
+
+
+def dra_setup_items():
+    """dra_setup(st, pos): no window, from block 0"""
+    return schedule(
+        [
+            P.st_i("r0", "p0", S_P),
+            k("r1", 0),
+            P.st_i("r1", "p0", S_WIN),
+            P.st_i("r1", "p0", S_BLK),
+        ]
+    )
+
+
+PIECE = 288  # bytes of a [4 cores][2 limbs][288 B] chunk's piece
+# dra_perm: piece q * 2 + l of a chunk takes piece l * 4 + q; as rotations [a, b, c]: a <- b <- c <- a
+PERM_CYCLES = ((1, 4, 2), (3, 5, 6))
+
+
+def dra_perm_items():
+    """dra_perm(ob, tmp): each of ob's 4 chunks [2 limbs][4 quarters] as [4 quarters][2 limbs], in place (tmp
+    unused): the moved pieces' two 3-cycles, each a store after the loads of the piece it overwrites
+    """
+    at = {
+        n: "p%d" % (n + 1) for n in range(1, 7)
+    }  # piece n, + 128 so its 9 words are in reach
+    body = []
+    for n, p in at.items():
+        body += [k("m0", PIECE * n + 128), P.mov_p(p, "p0"), P.padd_m(p, "m0")]
+    regs = ["wl%d" % i for i in range(12)] + ["wh%d" % i for i in range(12)]
+    loads = {}
+
+    def load(n, ws):
+        ops = [
+            (ld_w_i if i % 2 else ldb_w_i)(w, at[n], 32 * i - 128)
+            for i, w in enumerate(ws)
+        ]
+        loads[n] = ops
+        return ops
+
+    def store(n, ws, tag):
+        ops = [P.st_w_i(w, at[n], 32 * i - 128) for i, w in enumerate(ws)]
+        mem_after(loads[n], ops, tag)
+        return ops
+
+    for c, (a, b, cc) in enumerate(PERM_CYCLES):
+        keep, tmp = regs[:9], regs[9:18]
+        body += load(a, keep)
+        body += load(b, tmp) + store(a, tmp, "perm%d_a" % c)
+        tmp2 = regs[18:] + regs[9:12]
+        body += load(cc, tmp2) + store(b, tmp2, "perm%d_b" % c)
+        body += store(cc, keep, "perm%d_c" % c)
+    body += [k("m1", 4 * 2 * PIECE), P.padd_m("p0", "m1")]
+    return [*schedule(P.loop_setup("pm", 4, KEY)), P.Loop(schedule(body), "pm")]
+
+
+def dra_touch_items():
+    """dra_touch(b): only the call, which makes the core b's writer for AIR (the C++ b[1023] = b[1023] compiles to
+    nothing)"""
+    return [[]]
+
+
+def sim_dra_small(seed=0):
+    rng = np.random.default_rng(seed)
+    bad = []
+    mem = np.zeros(1 << 16, np.uint8)
+    run_items(AttnSim(mem, dict(p0=0x100, r0=1234)), dra_setup_items())
+    if list(mem[0x100:0x10C].view(np.int32)) != [1234, 0, 0]:
+        bad.append("dra_setup")
+    ob = rng.integers(0, 256, 4 * 8 * PIECE, dtype=np.uint8)
+    mem[0x1000 : 0x1000 + ob.size] = ob
+    mem[0x8000 : 0x8000 + 4096] = rng.integers(0, 256, 4096, dtype=np.uint8)
+    keep = mem[0x8000 : 0x8000 + 4096].copy()
+    run_items(AttnSim(mem, dict(p0=0x1000, p1=0x3000)), dra_perm_items())
+    want = ob.reshape(4, 2, 4, PIECE).transpose(0, 2, 1, 3).reshape(-1)
+    if not np.array_equal(mem[0x1000 : 0x1000 + ob.size], want):
+        bad.append("dra_perm")
+    run_items(AttnSim(mem, dict(p0=0x8000)), dra_touch_items())
+    if not np.array_equal(mem[0x8000 : 0x8000 + 4096], keep):
+        bad.append("dra_touch")
+    return bad
+
+
 # ---------------------------------------------------------------- functions
 
 ARGS = {
@@ -2657,6 +2760,13 @@ ARGS = {
         BLK_FRAME,
     ),
     "att16_fin": (4, ["mov crupsmode, #0", "mov crsrsmode, #0"], FIN_FRAME),
+    "dra_setup": (2, [], 0),
+    "dra_mark": (1, [], 0),
+    "dra_init": (3, [], 0),
+    "dra_tail": (4, [], 0),
+    "dra_fin": (4, ["mov crupsmode, #0", "mov crsrsmode, #0"], FIN_FRAME),
+    "dra_perm": (2, [], 0),
+    "dra_touch": (1, [], 0),
     "pre_init": (1, [], 0),
     "pre_blob": (4, [], 0),
     "pre_feed": (4, [], 0),
@@ -2664,6 +2774,7 @@ ARGS = {
     # att_fin(y, m, sinks, ot)
     "att_fin": (4, ["mov crupsmode, #0", "mov crsrsmode, #0"], FIN_FRAME),
 }
+ARGS["dra_blk"] = ARGS["att16_blk"]  # dra_blk(qb, kvb, kf, vf, m, s, y, st)
 
 
 FUNCS = ("att_q", "att_init", "att_blk", "att_fin")
@@ -2676,7 +2787,26 @@ A16_FUNCS = (
     "att16_fin",
 )
 PRE_FUNCS = ("pre_init", "pre_blob", "pre_feed", "pre_head")
-SCALAR_ONLY = ("att16_setup", "att16_mark", "pre_init")  # no rounding mode to set
+DRA_FUNCS = (
+    "dra_setup",
+    "dra_mark",
+    "dra_init",
+    "dra_tail",
+    "dra_blk",
+    "dra_fin",
+    "dra_perm",
+    "dra_touch",
+)
+# no rounding mode to set
+SCALAR_ONLY = (
+    "att16_setup",
+    "att16_mark",
+    "pre_init",
+    "dra_setup",
+    "dra_mark",
+    "dra_perm",
+    "dra_touch",
+)
 
 
 def items_of(f):
@@ -2692,6 +2822,14 @@ def items_of(f):
         "att16_tail": a16_tail_items,
         "att16_blk": lambda: blk_items(a16_blk_entry()),
         "att16_fin": lambda: fin_items(sinks + [P.padd_m("p2", "m0")]),
+        "dra_setup": dra_setup_items,
+        "dra_mark": a16_mark_items,
+        "dra_init": lambda: init_items(sinks + [P.padd_m("p0", "m0")]),
+        "dra_tail": a16_tail_items,
+        "dra_blk": lambda: blk_items(a16_blk_entry(), causal=False),
+        "dra_fin": lambda: fin_items(sinks + [P.padd_m("p2", "m0")]),
+        "dra_perm": dra_perm_items,
+        "dra_touch": dra_touch_items,
         "pre_init": pre_init_items,
         "pre_blob": pre_blob_items,
         "pre_feed": pre_feed_items,
@@ -2761,6 +2899,15 @@ def main():
             ("pre_blob", lambda: sim_pre_blob()),
             ("pre_feed", lambda: [x for x in sim_pre_feed() if len(x)]),
             ("pre_head", lambda: [x for x in sim_pre_head()[:2] if len(x)]),
+            ("draft_attn small", sim_dra_small),
+            (
+                "dra_blk",
+                lambda: [
+                    b
+                    for b in check_blk(0, 40, 0, st=True, causal=False)
+                    if b[1] or b[2]
+                ],
+            ),
         ]
         for f, run in glue:
             bad = run()
