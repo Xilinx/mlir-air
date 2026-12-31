@@ -20,7 +20,6 @@ import torch
 # first: importing the decode module sets up sys.path
 from gpt_oss_20b_q4nx_decode import DH, NpuDecoder, build_module, compile_decode
 import gpt_oss_20b_q4nx_weights as g
-from prefill_fused import MIN_PREFILL
 
 
 def cos_sim(a, b):
@@ -108,8 +107,12 @@ def main():
     full = layers == list(range(g.N_LAYERS))
     # FLM prefills prompts of MIN_PREFILL tokens or more and decodes shorter
     # ones; the fused prefill takes prompts up to the length it was built for
+    # imported here: the fused prefill needs XRT, which compiling does not
+    import prefill_fused
+
     use_fused = full and not a.no_prefill and not a.bench
-    use_fused &= MIN_PREFILL <= len(ids) <= a.maxl and a.fused_dir is not None
+    use_fused &= prefill_fused.MIN_PREFILL <= len(ids) <= a.maxl
+    use_fused &= a.fused_dir is not None
     if use_fused:
         manifest = a.fused_dir / "manifest.json"
         if not manifest.is_file():
@@ -137,8 +140,6 @@ def main():
         # first token
         first, t_prefill = 0, 0.0
         if use_fused:
-            import prefill_fused
-
             pf = prefill_fused.GptOssFused(a.fused_dir, w, we=(npu.bo["WE"], 0))
             if a.warm:
                 pf.prefill(ids[:-1])
