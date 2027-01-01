@@ -410,11 +410,11 @@ static SmallVector<int64_t> getUnitSlots(ArrayRef<Operation *> ops,
 // distinct buffers in the same cyclic order throughout. One circular BD chain
 // then serves all of them, even when the loops that hold them start the cycle
 // at different buffers, e.g. a single transfer into r0 followed by a loop over
-// r1, r0. Returns false if a loop around the transfers has no constant
-// positive trip count, if an op around them has more than one region (a
-// branch) or a region with several blocks, or if the unrolled sequence exceeds
-// a size cap. On success, `turn` holds the first `numBuffers` transfers in
-// execution order.
+// r1, r0. Returns false if the transfers are not all in one block of the
+// region that holds them, if a loop around them has no constant positive trip
+// count, if an op around them has more than one region (a branch) or a region
+// with several blocks, or if the unrolled sequence exceeds a size cap. On
+// success, `turn` holds the first `numBuffers` transfers in execution order.
 static bool takenInTurn(ArrayRef<Operation *> ops, unsigned numBuffers,
                         SmallVectorImpl<Operation *> &turn) {
   constexpr size_t kMaxTransfers = 1 << 16;
@@ -422,6 +422,16 @@ static bool takenInTurn(ArrayRef<Operation *> ops, unsigned numBuffers,
       SmallVector<Operation *>(ops.begin(), ops.end()));
   if (!region || numBuffers < 2)
     return false;
+  // The block of `region` that holds every transfer. A core's region chains
+  // its blocks with branches, but its body block runs in order, so transfers
+  // at the top of a core body are walked there.
+  Block *top = nullptr;
+  for (Operation *op : ops) {
+    Operation *a = region->findAncestorOpInRegion(*op);
+    if (!a || (top && a->getBlock() != top))
+      return false;
+    top = a->getBlock();
+  }
   llvm::SmallPtrSet<Operation *, 16> transfers(ops.begin(), ops.end());
   // Ops inside `region` that contain one of the transfers.
   llvm::SmallPtrSet<Operation *, 16> holders;
@@ -435,7 +445,7 @@ static bool takenInTurn(ArrayRef<Operation *> ops, unsigned numBuffers,
   };
   std::function<bool(Block &)> walk = [&](Block &block) {
     // Blocks of one region are not run in layout order.
-    if (!block.getParent()->hasOneBlock())
+    if (&block != top && !block.getParent()->hasOneBlock())
       return false;
     for (Operation &op : block) {
       if (order.size() > kMaxTransfers)
@@ -471,9 +481,8 @@ static bool takenInTurn(ArrayRef<Operation *> ops, unsigned numBuffers,
     }
     return true;
   };
-  for (Block &b : *region)
-    if (!walk(b))
-      return false;
+  if (!walk(*top))
+    return false;
   if (order.size() % numBuffers)
     return false;
   llvm::SmallDenseSet<Value> buffers;
@@ -716,23 +725,30 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
     // Loops that run one after the other (isSequential): buffers rotated in
     // two of them (each loop's ping-pong pair) are two rotations taken in turn,
     // not one rotation over all four -- unless each loop takes every buffer
-    // once per trip, in the same order, which is one rotation either way.
+    // once per trip, in the same order, which is one rotation either way, or
+    // the transfers in execution order take the buffers in one turn
+    // (takenInTurn), which also covers transfers outside any loop.
     unsigned numBuffers = uniqueBuffers.size();
     if (isSequential(firstOp) && loopSiteCount.size() > 1) {
       llvm::MapVector<Operation *, SmallVector<Value>> perLoop;
+      bool sameInEachLoop = true;
       for (auto *op : ops) {
         auto loop = op->getParentOfType<LoopLikeOpInterface>();
-        if (!loop)
-          return false;
+        if (!loop) {
+          sameInEachLoop = false;
+          break;
+        }
         perLoop[loop.getOperation()].push_back(
             cast<air::ChannelInterface>(op).getMemref());
       }
-      ArrayRef<Value> first = perLoop.front().second;
-      if ((first.size() != numBuffers ||
-           llvm::any_of(
-               perLoop,
-               [&](auto &e) { return ArrayRef<Value>(e.second) != first; })) &&
-          !takenInTurn(allOps, numBuffers, turn))
+      if (sameInEachLoop) {
+        ArrayRef<Value> first = perLoop.front().second;
+        sameInEachLoop =
+            first.size() == numBuffers && llvm::all_of(perLoop, [&](auto &e) {
+              return ArrayRef<Value>(e.second) == first;
+            });
+      }
+      if (!sameInEachLoop && !takenInTurn(allOps, numBuffers, turn))
         return false;
     }
 
