@@ -1884,12 +1884,27 @@ def blk_items(entry=(), causal=True):
 
 def run_items(sim, items):
     """runs function() items on sim: branches taken as the registers say, a loop lc times, a call (and a tail
-    jump) by sim.call; True if it ran to the end, False at a ret or a tail jump"""
+    jump) by sim.call; a transfer after its 5 delay slots. True if it ran to the end, False at a ret or a tail
+    jump"""
     labels = {
         it[:-1]: i
         for i, it in enumerate(items)
         if isinstance(it, str) and it.endswith(":")
     }
+
+    def slots(i):
+        """the 5 bundles after item i, the ones with ops to run, and the item after them"""
+        run, j, n = [], i + 1, 0
+        while n < 5 and j < len(items):
+            b = items[j]
+            if isinstance(b, list):
+                run.append(b)
+                n += 1
+            elif isinstance(b, str) and not b.endswith(":") and not b.startswith("."):
+                n += 1  # a nop in text
+            j += 1
+        return run, j
+
     i, seg = 0, []
     while i < len(items):
         it = items[i]
@@ -1902,25 +1917,31 @@ def run_items(sim, items):
             seg = []
         if isinstance(it, Q.Loop):
             sim.run2(it.body * int(sim.get("lc")))
-        elif it == "ret lr":  # its delay slots, then done
-            sim.run2([b for b in items[i + 1 : i + 6] if isinstance(b, list)])
-            return False
-        elif "jl #" in it:
-            sim.call(it.split("jl #")[1].split()[0])
-        elif it.startswith("j #") and it[3:] not in labels:  # a tail jump
-            sim.call(it[3:])
-            return False
-        elif it.startswith("j #"):
-            i = labels[it[3:]]
+            i += 1
             continue
-        elif it.startswith(("jz ", "jnz ")):
+        if it.startswith(("jz ", "jnz ")):
             c, rest = it.split(" ", 1)
-            reg, lbl = rest.split(", #")
-            v = int(sim.get(reg)) & 0xFFFFFFFF
-            if (v == 0) == (c == "jz"):
-                i = labels[lbl]
-                continue
-        i += 1
+            reg, to = rest.split(", #")
+            if (int(sim.get(reg)) & 0xFFFFFFFF == 0) != (c == "jz"):
+                i += 1
+                continue  # not taken: the delay slots run as they come
+        elif it.startswith("j #"):
+            to = it[3:]
+        elif it != "ret lr" and "jl #" not in it:
+            i += 1
+            continue
+        run, after = slots(i)
+        sim.run2(run)
+        if it == "ret lr":
+            return False
+        if "jl #" in it:
+            sim.call(it.split("jl #")[1].split()[0])
+            i = after
+        elif to in labels:
+            i = labels[to]
+        else:  # a tail jump
+            sim.call(to)
+            return False
     if seg:
         sim.run2(seg)
     return True

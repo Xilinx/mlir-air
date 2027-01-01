@@ -167,6 +167,16 @@ class Calls(unittest.TestCase):
         self.assertEqual(list(sim.mem[0x2000:0x2004]), [7] * 4)
         self.assertEqual(sim.mem[0x1000:0x1004].view(np.int32)[0], 0)
 
+    def test_call_after_its_delay_slots(self):
+        # an argument set in a delay slot reaches the callee, and the slot runs once
+        sim = self.sim()
+        seen = []
+        sim.calls = {"g": lambda s: seen.append(int(s.get("r0")))}
+        items = ["jl #g", [L.k("r0", 7)], [], [], [], [], [L.k("r9", 1)]]
+        L.A.run_items(sim, items)
+        self.assertEqual(seen, [7])
+        self.assertEqual(int(sim.get("r9")), 1)
+
     def test_ret_runs_its_delay_slots(self):
         # the store in the first delay slot happens, the one after the fifth does not
         items = ["ret lr", [L.P.st_i("r0", "p0", 0)], [], [], [], []]
