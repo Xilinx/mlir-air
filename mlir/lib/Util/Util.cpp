@@ -2033,6 +2033,16 @@ static Value throughExecuteOrHierarchy(Value v) {
   return {};
 }
 
+Value air::peelValueCasts(Value v) {
+  while (Operation *def = v.getDefiningOp())
+    if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp,
+            arith::ExtUIOp>(def))
+      v = def->getOperand(0);
+    else
+      break;
+  return v;
+}
+
 Value air::resolveBufferRoot(Value v) {
   // Bounded rather than while(true): the walk is up an SSA def chain, which is
   // acyclic, but a malformed hierarchy arg mapping could still cycle. Prefer a

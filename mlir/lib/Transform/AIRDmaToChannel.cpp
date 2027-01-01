@@ -2766,9 +2766,6 @@ static LogicalResult splitHostIssued(air::ChannelInterface op,
         elems ? map.lookupOrDefault(elems) : Value(),
         map.lookupOrDefault(length), count, pre.getI64IntegerAttr(issueId));
     issue->setAttr("air.host_chain", pre.getUnitAttr());
-    // Keeps air-to-aie from folding this transfer's BD into another's.
-    if (elems)
-      op->setAttr("air.host_chain_offset", pre.getUnitAttr());
     issue->setAttr("air.length_bound",
                    pre.getI64IntegerAttr(memrefType.getDimSize(0)));
     return success();

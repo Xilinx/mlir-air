@@ -8026,29 +8026,22 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             found = i;
         return found;
       };
-      auto root = [](Value v) {
-        while (Operation *def = v.getDefiningOp())
-          if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp,
-                  arith::ExtUIOp>(def))
-            v = def->getOperand(0);
-          else
-            break;
-        return v;
-      };
       if (auto aliases =
               tmpl->getAttrOfType<DenseI64ArrayAttr>("air.host_chain_aliases"))
         for (int64_t i = 0; i + 1 < aliases.size(); i += 2) {
           air::ChannelIssueOp alias = issueOf(aliases[i]);
           air::ChannelIssueOp bdIssue = issueOf(aliases[i + 1]);
           if (alias && bdIssue &&
-              root(alias.getLength()) != root(bdIssue.getLength()))
+              air::peelValueCasts(alias.getLength()) !=
+                  air::peelValueCasts(bdIssue.getLength()))
             return alias->emitOpError(
                 "shares a BD of its host chain with a transfer of another "
                 "run-time length");
           if (alias && bdIssue &&
               (bool(alias.getOffset()) != bool(bdIssue.getOffset()) ||
                (alias.getOffset() &&
-                root(alias.getOffset()) != root(bdIssue.getOffset()))))
+                air::peelValueCasts(alias.getOffset()) !=
+                    air::peelValueCasts(bdIssue.getOffset()))))
             return alias->emitOpError(
                 "shares a BD of its host chain with a transfer of another "
                 "run-time offset");

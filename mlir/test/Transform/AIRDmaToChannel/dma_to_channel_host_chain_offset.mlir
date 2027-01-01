@@ -11,8 +11,7 @@
 // length) is a host chain whose issue carries both: the elements the offset
 // adds (the run-time offset times its axis' stride), and the outer length.
 // The transfer keeps the static part of its offset (0 here: the whole
-// buffer, the largest size) and is marked as having a BD of its own
-// (air.host_chain_offset).
+// buffer, the largest size).
 
 // CHECK-LABEL: func.func @offset
 // CHECK: air.segment @seg
@@ -21,7 +20,7 @@
 // CHECK: %[[ELEMS:.*]] = arith.muli %[[OFF]], %c256 : index
 // CHECK: air.channel.issue @kin_l2[] offset(%[[ELEMS]] : index) length(%[[LEN]]) {air.host_chain, air.length_bound = 16 : i64
 // CHECK: scf.for
-// CHECK: air.channel.put @kin_l2[] (%{{.*}}[] [] []) {air.host_chain = {{[0-9]+}} : i64, air.host_chain_offset}
+// CHECK: air.channel.put @kin_l2[] (%{{.*}}[] [] []) {air.host_chain = {{[0-9]+}} : i64}
 module {
   air.channel @kin []
   air.channel @kin_l2 []
@@ -69,7 +68,7 @@ module {
 // CHECK: %[[OFF:.*]] = arith.index_cast %{{.*}} : i32 to index
 // CHECK: %[[ELEMS:.*]] = arith.muli %[[OFF]], %c256 : index
 // CHECK: air.channel.issue @kin_l2[] offset(%[[ELEMS]] : index) length(%c16) {air.host_chain
-// CHECK: air.channel.put @kin_l2[] {{.*}}air.host_chain_offset
+// CHECK: air.channel.put @kin_l2[] {{.*}}air.host_chain =
 module {
   air.channel @kin []
   air.channel @kin_l2 []
@@ -165,7 +164,7 @@ module {
 // the transfer's (4).
 // CHECK-LABEL: func.func @ssa_sizes
 // CHECK: air.channel.issue @kin_l2[] offset(%{{.*}} : index) length(%c4)
-// CHECK: air.channel.put @kin_l2[] (%{{.*}}[] [] []) {air.host_chain = {{[0-9]+}} : i64, air.host_chain_offset}
+// CHECK: air.channel.put @kin_l2[] (%{{.*}}[] [] []) {air.host_chain = {{[0-9]+}} : i64}
 module {
   air.channel @kin []
   air.channel @kin_l2 []
