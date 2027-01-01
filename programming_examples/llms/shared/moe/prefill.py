@@ -20,7 +20,8 @@ from ml_dtypes import bfloat16
 
 from ..fused_prefill import device as D
 from ..fused_prefill import hostops as H
-from ..fused_prefill.engine import TO, Engine, built_max_len, check_prompt
+from ..fused_prefill.engine import TO, Engine, built_max_len
+from ..fused_prefill.prompt_rows import check_prompt
 from ..fused_prefill.packing import row_groups
 from .experts import Experts, prefill_elf
 
