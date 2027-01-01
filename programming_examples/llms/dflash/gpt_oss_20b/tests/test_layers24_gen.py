@@ -119,7 +119,7 @@ class ResidualObject(unittest.TestCase):
 class Array(unittest.TestCase):
     def test_functions(self):
         # each function and mo_step's states (a pass's first block, its end, the SwiGLU pairs after, the down
-        # pass) against layers24_array.cc's logic; the called block functions run their own models
+        # pass) against their models; the called block functions run their own models
         self.assertEqual(L.sim_array_all(), [])
 
     def test_h_tiles_and_add_scaled_are_checked(self):
@@ -143,13 +143,18 @@ class Array(unittest.TestCase):
 
 class DraftArray(unittest.TestCase):
     def test_functions(self):
-        # each function against draft_array.cc's logic; the block functions run their models, the SwiGLU its
+        # each function against its model; the block functions run their models, the SwiGLU its
         # instructions (the accumulations as the hardware rounds them)
         self.assertEqual(L.sim_draft_all(), [])
 
     def test_glu_frame(self):
         # dr_glu keeps the SwiGLU constants on its stack
         self.assertGreaterEqual(L.DR_ARGS["dr_glu"][2], -min(L.X.GLU_AT.values()))
+
+
+class DraftHead(unittest.TestCase):
+    def test_functions(self):
+        self.assertEqual(L.sim_head_all(), [])
 
 
 class Calls(unittest.TestCase):
