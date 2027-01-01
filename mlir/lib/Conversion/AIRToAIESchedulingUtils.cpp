@@ -299,10 +299,17 @@ static air::SegmentOp hostChainSegment(Operation *op) {
     if (StringRef(name).ends_with(suffix))
       name.resize(name.size() - suffix.size());
   }
+  // (not into the devices, which hold most of the module once outlined, nor
+  // into segments)
   air::SegmentOp found;
-  module.walk([&](air::SegmentOp seg) {
-    if (seg.getSymName() != name)
+  module.walk<WalkOrder::PreOrder>([&](Operation *o) {
+    if (isa<AIE::DeviceOp>(o))
+      return WalkResult::skip();
+    auto seg = dyn_cast<air::SegmentOp>(o);
+    if (!seg)
       return WalkResult::advance();
+    if (seg.getSymName() != name)
+      return WalkResult::skip();
     found = seg;
     return WalkResult::interrupt();
   });
@@ -322,12 +329,18 @@ static bool sameHostChainIssue(Operation *a, Operation *b) {
   air::SegmentOp seg = hostChainSegment(a);
   if (!seg)
     return false;
+  // (a host chain's issues are outside the segment's herds)
   air::ChannelIssueOp issueA, issueB;
-  seg.walk([&](air::ChannelIssueOp issue) {
-    if (issue.getIssueId() == static_cast<uint64_t>(idA.getInt()))
-      issueA = issue;
-    else if (issue.getIssueId() == static_cast<uint64_t>(idB.getInt()))
-      issueB = issue;
+  seg.walk<WalkOrder::PreOrder>([&](Operation *o) {
+    if (isa<air::HerdOp>(o))
+      return WalkResult::skip();
+    if (auto issue = dyn_cast<air::ChannelIssueOp>(o)) {
+      if (issue.getIssueId() == static_cast<uint64_t>(idA.getInt()))
+        issueA = issue;
+      else if (issue.getIssueId() == static_cast<uint64_t>(idB.getInt()))
+        issueB = issue;
+    }
+    return issueA && issueB ? WalkResult::interrupt() : WalkResult::advance();
   });
   auto same = [](Value x, Value y) {
     return bool(x) == bool(y) &&
