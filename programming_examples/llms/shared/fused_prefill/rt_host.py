@@ -44,4 +44,5 @@ def host_lib(out_dir, src=None):
     lib.qkv_post_fa.argtypes += [_p, _p, _i, _f, _p, _p, _i, _i, _p, _p, _p, _l]
     lib.qkv_post_fa.argtypes += [_p, _p]
     lib.fa_o_pack.argtypes = [_p] + [_i] * 6 + [_p] + [_i] * 4 + [_p]
+    lib.fa_pack_kv.argtypes = [_p, _p] + [_i] * 4 + [_p, _i, _p]
     return lib

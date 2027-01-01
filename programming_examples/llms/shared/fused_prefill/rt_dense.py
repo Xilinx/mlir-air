@@ -193,6 +193,39 @@ class RtDense(RP.RtPrefill):
         decode."""
         return kb
 
+    def attention_keys(self, kb):
+        """decode_keys' inverse: the decode's K rows as the attention's."""
+        return kb
+
+    def import_kv(self, ids, read):
+        """Takes the keys and values of ids's rows (the tokens of the decode's
+        KV rows) that this prefill did not leave, from the decode: rows from
+        the 64-row block the kept ones end in, read(r0, r1) giving every
+        layer's K and V [r1 - r0, kv_heads * dh] bf16 as the decode holds
+        them. Only after a prefill on this one (its K centring, kshift, is
+        that prefill's)."""
+        ids = [int(t) for t in ids]
+        n = len(ids)
+        if not self.valid or n <= self.valid:
+            return
+        r0 = self.resume_row(ids, n)
+        keys, values = read(r0, n)
+        e, fa = self.desc, self.fa
+        for j in range(len(self.layers)):
+            kb = np.ascontiguousarray(self.attention_keys(np.array(keys[j])), bfloat16)
+            vb = np.ascontiguousarray(values[j], bfloat16)
+            self.lib.fa_pack_kv(
+                kb.ctypes.data, vb.ctypes.data, r0, n - r0, e.kv_heads, e.dh,
+                self.kshift[j].ctypes.data, fa.nb, fa.kvp[j].ctypes.data,
+            )  # fmt: skip
+            fa.sync_kv(j, r0, n)
+            ks, vs = self.kv[j]
+            self.kv[j] = (
+                [np.concatenate(ks)[:r0], np.asarray(keys[j], bfloat16)],
+                [np.concatenate(vs)[:r0], np.asarray(values[j], bfloat16)],
+            )
+        self.ids, self.valid = ids, n
+
     def attention_post(self, j, h, A):
         """The attention's output into the o GEMM's A."""
         import ctypes
@@ -267,6 +300,14 @@ class RtPhi2(RtDense):
         place(kb.reshape(t, e.kv_heads, e.attn_dh).transpose(1, 0, 2), 0, e.dh)
         return kb
 
+    def attention_keys(self, kb):
+        from .phi2 import unplace
+
+        e = self.fd
+        t = kb.shape[0]
+        unplace(kb.reshape(t, e.kv_heads, e.attn_dh).transpose(1, 0, 2), 0, e.dh)
+        return kb
+
 
 class RtLayerPrefill(WrappedPrefill):
     """pf's prefill (a loaded fused prefill) on RtDense for the prompts its
@@ -292,6 +333,7 @@ class RtLayerPrefill(WrappedPrefill):
         they are). The logits are those of ids[past:]."""
         ids = [int(t) for t in np.asarray(ids).reshape(-1)]
         n = len(ids)
+        past = self.continues_from(ids, past)
         # rt's max_len is the build's padded to the attention's step
         if past:
             if n > min(self.rt.max_len, self.pf.max_len):
@@ -311,10 +353,24 @@ class RtLayerPrefill(WrappedPrefill):
         self.last_path = PATH
         return self.logits(x, n - past, logits_from)
 
+    def continues_from(self, ids, past):
+        """past, when a prompt ids whose first past tokens continue the
+        context can run as a continuation: rt still has some of those rows
+        and its attention holds all of ids's keys. Otherwise 0, a whole
+        prompt."""
+        ids = [int(t) for t in np.asarray(ids).reshape(-1)]
+        if not past or not self.rt.resume_row(ids, past):
+            return 0
+        return past if FA.padded(len(ids)) <= FA.caps(self.rt.desc)[1] else 0
+
     def forget(self):
         """The context moves on without rt's kept keys and values (another
         prefill ran the prompt)."""
         self.rt.valid = 0
+
+    def import_kv(self, ids, read):
+        """rt's import_kv (the decode's rows of ids past rt's kept ones)."""
+        self.rt.import_kv(ids, read)
 
     def suspend(self):
         """Close both prefills' hw contexts (as before a decode); prefill

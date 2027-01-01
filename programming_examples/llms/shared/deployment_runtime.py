@@ -151,6 +151,55 @@ def build_fused_prefill(model, out, jobs=4):
     save_json(stamp, dict(key=key, build=record))
 
 
+class RegionKV:
+    """The KV cache of a fused decode (DecodeInstsGen's layout): one host-only
+    buffer, bos[4], of `layers` layers, each 2 * NGRP regions (K's column
+    groups, then V's) of [capacity][REGION_W] bf16. A subclass sets layers and
+    has fd, capacity, bos and the sync directions to / fr."""
+
+    layers = 0
+
+    def seed_kv(self, keys, values, length):
+        """keys / values [layers, rows, kv_dim] (rows [0, length) taken)."""
+        fd = self.fd
+        rw, ng = fd.REGION_W, fd.NGRP
+        stride = self.capacity * rw
+        kv = np.zeros((self.layers, self.capacity * fd.KVSZ_TOK), bfloat16)
+        for layer in range(self.layers):
+            for group in range(ng):
+                kv[layer, group * stride : group * stride + length * rw] = keys[
+                    layer, :length, group * rw : (group + 1) * rw
+                ].ravel()
+                kv[
+                    layer, (ng + group) * stride : (ng + group) * stride + length * rw
+                ] = values[layer, :length, group * rw : (group + 1) * rw].ravel()
+        self.bos[4].write(kv.view(np.int16).ravel(), 0)
+        self.bos[4].sync(self.to)
+
+    def kv_rows(self, r0, r1):
+        """Every layer's K and V rows [r0, r1) as [r1 - r0, kv_dim] bf16
+        (seed_kv's keys / values layout)."""
+        ng, rw = self.fd.NGRP, self.fd.REGION_W
+        # only the rows asked for: one range per layer and region
+        for region in range(self.layers * 2 * ng):
+            start = (region * self.capacity + r0) * rw * 2
+            self.bos[4].sync(self.fr, (r1 - r0) * rw * 2, start)
+        kv = np.frombuffer(
+            self.bos[4].map(),
+            dtype=bfloat16,
+            count=self.layers * self.capacity * self.fd.KVSZ_TOK,
+        ).reshape(self.layers, 2 * ng, self.capacity, rw)
+        keys = [
+            kv[layer, :ng, r0:r1].transpose(1, 0, 2).reshape(r1 - r0, -1).copy()
+            for layer in range(self.layers)
+        ]
+        values = [
+            kv[layer, ng:, r0:r1].transpose(1, 0, 2).reshape(r1 - r0, -1).copy()
+            for layer in range(self.layers)
+        ]
+        return keys, values
+
+
 class _ChunkRows:
     """[layers, rows, cols] of per-layer lists of row chunks, as seed_kv
     indexes it: [layer, :n, c0:c1] copies only that column block."""
@@ -165,8 +214,15 @@ class _ChunkRows:
 
 class FusedPrefillSession:
     """The prefill of an affine-Q4 session on the shared fused prefill. The
-    session provides self.decode (seed_kv), self.capacity and self.vocab, and
-    calls open_prefill() while loading."""
+    session provides self.decode (seed_kv), self.capacity, self.vocab and
+    decode_logits(token, pos), and calls open_prefill() while loading.
+
+    A prompt that begins with the tokens whose keys and values the decode
+    holds (the last prompt, then the tokens decoded after it) continues that
+    context when the prefill can (its `continues_from`): it runs from the rows it
+    still has, taking the decoded tokens' keys and values from the decode
+    (the prefill's import_kv, the decode's kv_rows) rather than computing
+    them again."""
 
     def open_prefill(self, model, directory, q4_root):
         from .fused_prefill import dense
@@ -177,6 +233,8 @@ class FusedPrefillSession:
         self.prefill_dispatches = 0
         self._pending_kv = None
         self.position = None
+        # the tokens of the decode's KV rows, in order
+        self.context = []
 
     def _ids(self, prompt_ids, limit):
         ids = np.asarray(prompt_ids, dtype=np.int64)
@@ -196,12 +254,49 @@ class FusedPrefillSession:
         ids = self._ids(prompt_ids, self.max_prompt)
         self.position = None
         self.request_number += 1
-        logits = self.prefiller.prefill(ids)
+        past = self._past(ids)
+        # the decode's rows past the prefill's own (the decoded tokens) go to
+        # the prefill instead of running again
+        take = getattr(self.prefiller, "import_kv", None)
+        if past and take and self._pending_kv is None:
+            take(ids[:past], self.decode.kv_rows)
+        if past:
+            logits = self.prefiller.prefill(ids, past=past)
+        else:
+            logits = self.prefiller.prefill(ids)
         self.prefill_dispatches += 1
+        self.context = list(ids)
         # the prefiller keeps this prompt's KV rows until its next prefill
         self._pending_kv = len(ids)
         self.position = len(ids)
         return np.asarray(logits, np.float32)
+
+    def _past(self, ids):
+        """The leading tokens of ids the context already holds (at least the
+        last one is prefilled), or 0 when the prefill cannot continue from
+        them (its continues_from)."""
+        resume = getattr(self.prefiller, "continues_from", None)
+        if resume is None:
+            return 0
+        n = 0
+        for a, b in zip(ids[:-1], self.context):
+            if a != b:
+                break
+            n += 1
+        return resume(ids, n)
+
+    def decode_step(self, input_token, current_pos):
+        """The logits after input_token at current_pos, the next position of
+        the active request."""
+        self.finish_prefill()
+        if self.closed or self.position is None or current_pos != self.position:
+            raise ValueError("decode position does not match active request")
+        if not 0 <= input_token < self.vocab or not 0 <= current_pos < self.capacity:
+            raise ValueError("decode token/position out of bounds")
+        logits = self.decode_logits(input_token, current_pos)
+        self.position += 1
+        self.context.append(int(input_token))
+        return logits
 
     def prefill_logits(self, prompt_ids, logits_from):
         """[n - logits_from, vocab] logits of the prompt's rows from logits_from
@@ -211,6 +306,7 @@ class FusedPrefillSession:
         ids = self._ids(prompt_ids, self.prefiller.max_len)
         self.position = None
         self._pending_kv = None
+        self.context = []
         rows = self.prefiller.prefill(ids, logits_from=int(logits_from))
         self.prefill_dispatches += 1
         return np.asarray(rows, np.float32)
