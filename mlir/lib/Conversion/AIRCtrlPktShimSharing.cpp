@@ -416,7 +416,7 @@ struct AIRCtrlPktShimSharingPass
                        ArrayAttr::get(module.getContext(), names));
       }
 
-    // Configured by control packets, a device several funcs drive can stay
+    // Configured by control packets, the devices of several funcs can stay
     // configured between their dispatches.
     xilinx::airrt::addResidentSequences(module);
   }

@@ -5718,10 +5718,16 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         // count stands for that many trips of a loop folded into one task, and
         // its channel's next task follows all of them: woven as one round, a
         // cap wait for it would come before the other channels' feeds for its
-        // later trips, which it needs to finish.
+        // later trips, which it needs to finish. A run-time count (an operand,
+        // or a full ELF's repeat parameter, where repeat_count only bounds it)
+        // is not known here and counts as one trip.
         auto trips = [](const Unit &u) -> unsigned {
           AIEX::DMAConfigureTaskForOp cfg = u.cfg;
-          return cfg.getRepeatCountVal() ? 1 : cfg.getRepeatCount() + 1;
+          auto start = dyn_cast_or_null<AIEX::DMAStartTaskOp>(u.start);
+          if (cfg.getRepeatCountVal() ||
+              (start && start.getRepeatParameterAttr()))
+            return 1;
+          return cfg.getRepeatCount() + 1;
         };
 
         // Cap one channel's in-flight set: before starting task i, await the
@@ -5865,7 +5871,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
               r = std::max(r, before / 2);
             u.round = r;
             before = std::max(before, 2 * r + (u.prefix.empty() ? 1 : 2));
-            rounds = std::max(rounds, r + 1);
+            rounds = std::max(rounds, r + trips(u));
             ch.push_back(u);
             deepestFeed = std::max<unsigned>(deepestFeed, ch.size());
           }
@@ -6001,7 +6007,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                   u.round = r;
                   next[u.chan] = r + trips(u);
                   before = std::max(before, 2 * r + (u.prefix.empty() ? 1 : 2));
-                  rounds = std::max(rounds, r + 1);
+                  rounds = std::max(rounds, r + trips(u));
                 }
                 if (!changed)
                   return true;
