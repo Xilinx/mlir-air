@@ -26,7 +26,7 @@ Tile map (layers24's)
                 (exact integer sums, so the order they arrive in does not
                 change h)
   memtile 6     joins the residual rows for the tile maker
-  (6, 5)        tile maker (layers24_plan.cc's pl24_tiles): x chunks, two
+  (6, 5)        tile maker (layers24_gen.py's pl24_tiles): x chunks, two
                 limbs
 """
 
@@ -86,12 +86,14 @@ K2, K4, K7, K8, K10, K12, K15, K23, K24 = range(16, 25)
 
 def compile_kernels():
     import attn_gen
+    import layers24_gen
 
     attn_gen.kernel_object(".", "draft_attn", attn_gen.DRA_FUNCS)
     attn_gen.kernel_object(".", "draft_pre", attn_gen.DPRE_FUNCS)
+    layers24_gen.kernel_object(".")
     peano = os.environ["PEANO_INSTALL_DIR"]
     inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    for name in ("draft_array", "layers24_res", "layers24_plan"):
+    for name in ("draft_array", "layers24_res"):
         subprocess.run(
             [
                 f"{peano}/bin/clang++",
