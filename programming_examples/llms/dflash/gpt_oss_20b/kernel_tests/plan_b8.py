@@ -31,24 +31,10 @@ XT = XT_TILES * 72
 
 
 def compile_kernel():
-    peano = os.environ["PEANO_INSTALL_DIR"]
-    inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    subprocess.run(
-        [
-            f"{peano}/bin/clang++",
-            "-O2",
-            "-std=c++20",
-            "--target=aie2p-none-unknown-elf",
-            "-DNDEBUG",
-            "-D__AIE_API_AIE_ADF_HPP__",
-            f"-I{inc}",
-            "-c",
-            str(HERE.parent / "kernels" / "plan_b8.cc"),
-            "-o",
-            "plan_b8.o",
-        ],
-        check=True,
-    )
+    """plan_b8.o in the current directory, from the generator (plan_gen.py)"""
+    import plan_gen
+
+    plan_gen.kernel_object(".")
 
 
 def build_module(ebase, nlive):

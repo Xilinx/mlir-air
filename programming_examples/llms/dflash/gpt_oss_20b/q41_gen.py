@@ -496,7 +496,22 @@ def trip_ops():
     return ops
 
 
+def _e2(x):
+    x = np.asarray(x, np.float64)
+    return np.where(x == 0, -(10**6), np.frexp(x)[1])
+
+
+def hw_add(x, y):
+    """the accumulators' fp32 add (vadd.f; vsub.f with -y): both rounded to the grid 24 bits below the larger"""
+    x, y = np.asarray(x, np.float64), np.asarray(y, np.float64)
+    E = np.maximum(_e2(x), _e2(y))
+    g = np.ldexp(1.0, np.where(E < -2000, 0, E) - 24)
+    return (np.rint(x / g) * g + np.rint(y / g) * g).astype(np.float32)
+
+
 class Q41Sim(Sim):
+    EARLY = ("push", "flush", "fill", "pop")
+
     def __init__(self, mem, regs):
         super().__init__(mem, regs)
         self.lf = {"lf0": b"", "lf1": b""}
@@ -506,7 +521,7 @@ class Q41Sim(Sim):
         """sm_gen's Sim.run2, with the fifo ops computed at issue in program order: their pointer is visible a
         cycle after issue, before their fifo state is read"""
         pend, waiting, saved = {}, {}, {}
-        early = ("push", "flush", "fill", "pop")
+        early = self.EARLY
         for T in range(len(bundles) + 24):
             for reg, val in pend.pop(T, []):
                 self.put(reg, val)
@@ -683,6 +698,64 @@ def kernel():
     return schedule(setup + const_ops()), schedule(trip_ops())
 
 
+def trim_loop(body):
+    """A scheduled loop body without the trailing cycles that only wait for its last results: the shortest body
+    whose results still land before the next trip reads or rewrites them, with no pipeline stage of a late op
+    meeting the next trip's. Returns (body, cycles the last trip's results land after the body).
+    """
+    ops = [op for b in body for op in b]
+    lat = lambda op, n: op.it["ops"][n]  # noqa: E731
+
+    def accesses(atom):
+        rd = [
+            op.T + lat(op, n) - 1
+            for op in ops
+            for r, n in op.reads
+            if atom in sm_gen.atoms(r)
+        ]
+        wr = [
+            op.T + lat(op, n)
+            for op in ops
+            for r, n in op.writes
+            if atom in sm_gen.atoms(r)
+        ]
+        return rd, wr
+
+    stores = [op.T + op.it["mem"] + 1 for op in ops if op.it["mem"] and not op.writes]
+    first = max([op.T + 1 for op in ops] + stores)
+    for L in range(first, len(body) + 1):
+        ok, late = True, L
+        for op in ops:
+            for reg, n in op.writes:
+                land = op.T + lat(op, n)
+                late = max(late, land)
+                if land <= L:
+                    continue
+                for a in sm_gen.atoms(reg):
+                    rd, wr = accesses(a)
+                    ok &= all(t + L >= land for t in rd) and all(
+                        t + L > land for t in wr
+                    )
+            for reg, n in op.reads:
+                t = op.T + lat(op, n) - 1
+                if t >= L:
+                    for a in sm_gen.atoms(reg):
+                        ok &= all(w + L > t for w in accesses(a)[1])
+            for u, o in op.it["stages"]:
+                late = max(late, op.T + o + 1)
+                if op.T + o >= L:
+                    ok &= not any(
+                        u == u2 and q.T + o2 + L == op.T + o
+                        for q in ops
+                        for u2, o2 in q.it["stages"]
+                    )
+            if not ok:
+                break
+        if ok:
+            return body[:L], late - L
+    return body, 0
+
+
 def zero_ops():
     """q41_b8_zero(p0 = acc)"""
     return [movxm("r0", 0, True), vbcst16("x0", "r0")] + [
@@ -763,23 +836,37 @@ ARGS = {
 }
 
 
-def function(name, pro, body=None, trips=0):
+class Loop:
+    """A zero-overhead loop's body in a function's bundle list, between .L<key>_ls_<tag> and .L<key>_le_<tag>; the
+    code before it sets ls, le and lc."""
+
+    def __init__(self, body, tag, compact=False):
+        self.body, self.tag, self.compact = body, tag, compact
+
+
+def function(name, pro, body=None, trips=0, epi=(), args=None, key=KEY, rnd=True):
     """One generated function for Peano's AIE2P calling convention (pointer arguments in p0..; r8..r15, p6, p7 and
-    lr callee-saved; ret lr has 5 delay slots), crRnd = 12; body, if any, a zero-overhead loop of trips trips.
+    lr callee-saved; ret lr has 5 delay slots), crRnd = 12 unless rnd is False (no rounding op); body, if any, a
+    zero-overhead loop of trips trips, then epi. A str in pro is emitted as it is, a Loop as a zero-overhead loop.
     """
     import re as _re
 
-    nargs, derive, frame = ARGS[name]
+    nargs, derive, frame = (args or ARGS)[name]
+    items = list(pro) + ([Loop(body, 0)] if body else []) + list(epi)
+    text = [b for b in items if isinstance(b, str)]
     used = set()
-    for b in pro + (body or []):
-        for op in b:
-            for reg, _ in op.reads + op.writes:
-                used.update(sm_gen.atoms(reg))
-    used |= set(_re.findall(r"(?<![\w.])(r\d+|p\d)(?!\w)", " ".join(derive)))
+    for b in items:
+        for bb in b.body if isinstance(b, Loop) else [] if isinstance(b, str) else [b]:
+            for op in bb:
+                for reg, _ in op.reads + op.writes:
+                    used.update(sm_gen.atoms(reg))
+    used |= set(
+        _re.findall(r"(?<![\w.])(r\d+|p\d)(?!\w)", " ".join(list(derive) + text))
+    )
     csr = [r for r in ["r%d" % i for i in range(8, 16)] + ["p6", "p7"] if r in used]
     frame = max(frame, (4 * len(csr) + 63) // 64 * 64)
     out = [
-        "\t.text",
+        "\t.section .text." + name + ',"ax",@progbits',
         "\t.p2align 4",
         "\t.globl " + name,
         "\t.type " + name + ",@function",
@@ -788,14 +875,45 @@ def function(name, pro, body=None, trips=0):
     if frame:
         out += ["paddxm [sp], #%d" % frame]
         out += ["st %s, [sp, #-%d]" % (r, frame - 4 * i) for i, r in enumerate(csr)]
-    out += derive + ["mov crrnd, #12"]
-    out += [bundle_text(b) for b in pro]
-    if body:
-        out += [".p2align 4", ".L%s_ls_0:" % KEY]
-        for i, b in enumerate(body):
-            if i == len(body) - 1:
-                out.append(".L%s_le_0:" % KEY)
-            out.append(full_text(b))
+    out += derive + ["mov crrnd, #12"] * rnd
+    # a leaf with nothing to restore returns from inside its last bundles: they are ret's delay slots
+    early_ret = not frame and not csr and items and isinstance(items[-1], list)
+    if early_ret:
+        # ret goes where its 5 delay slots cover the last issue and every register write has landed when it
+        # takes effect (stores may still be in flight); it takes the alu slot of the first such bundle
+        while items and items[-1] == []:
+            items = items[:-1]
+        ret_at = 0
+        for n, b in enumerate(items):
+            for op in b if isinstance(b, list) else []:
+                lands = [op.it["ops"][w] for r, w in op.writes if not r.startswith("p")]
+                ret_at = max(ret_at, n - 5, n + max(lands, default=1) - 6)
+        while ret_at < len(items) and not (
+            isinstance(items[ret_at], list)
+            and all("alu" not in o.slots() for o in items[ret_at])
+        ):
+            ret_at += 1
+        items = list(items) + [[]] * max(0, ret_at + 6 - len(items))
+    for n, b in enumerate(items):
+        if early_ret and n == ret_at:
+            out.append(
+                "; ".join([bundle_text(b)] * bool(b) + ["ret lr"]) if b else "ret lr"
+            )
+            continue
+        if isinstance(b, Loop):
+            # the loop starts on a 16-byte boundary and ends with a 16-byte bundle that ends on one; a compact
+            # body keeps its bundles' own sizes and aligns its last bundle (padding run once a trip)
+            out += [".p2align 4", ".L%s_ls_%s:" % (key, b.tag)]
+            for i, bb in enumerate(b.body):
+                if i == len(b.body) - 1:
+                    out += [".p2align 4"] * b.compact + [".L%s_le_%s:" % (key, b.tag)]
+                    out.append(full_text(bb))
+                else:
+                    out.append(bundle_text(bb) if b.compact else full_text(bb))
+        else:
+            out.append(b if isinstance(b, str) else bundle_text(b))
+    if early_ret:
+        return "\n".join(out + [".p2align 4"]) + "\n"
     out += ["nop"] * 4
     out += ["lda %s, [sp, #-%d]" % (r, frame - 4 * i) for i, r in enumerate(csr)]
     if csr:

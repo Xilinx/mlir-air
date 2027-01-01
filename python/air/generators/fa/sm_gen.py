@@ -44,6 +44,8 @@ from .itin import itin
 
 def atoms(reg):
     """smallest independently written pieces of a register name"""
+    if ":" in reg:  # a 64-bit scalar pair, high:low
+        return reg.split(":")[::-1]
     if reg.startswith("dm"):
         i = reg[2:]
         return ["bmll" + i, "bmlh" + i, "bmhl" + i, "bmhh" + i]
@@ -443,7 +445,9 @@ NEG = -(10**9)
 
 
 def schedule(ops):
-    vis, lastread = {}, {}
+    # issued: the cycle a register's latest writer issues; a reader never issues before it (in order, a younger
+    # instruction cannot feed an older one, even when the reader's operand cycle comes after the write lands)
+    vis, lastread, issued = {}, {}, {}
     slot_busy, fu_busy, tag_busy = set(), set(), set()
     for op in ops:
         it = op.it
@@ -451,7 +455,7 @@ def schedule(ops):
         for reg, name in op.reads:
             u = it["ops"][name]
             for a in atoms(reg):
-                T0 = max(T0, vis.get(a, NEG) - (u - 1))
+                T0 = max(T0, vis.get(a, NEG) - (u - 1), issued.get(a, NEG))
         for reg, name in op.writes:
             d = it["ops"][name]
             margin = 1 if it["byp"].get(name, "NoBypass") != "NoBypass" else 0
@@ -484,6 +488,7 @@ def schedule(ops):
             d = it["ops"][name]
             for a in atoms(reg):
                 vis[a] = T + d
+                issued[a] = T
                 lastread[a] = NEG
     end = 0
     for op in ops:
@@ -1157,10 +1162,17 @@ class Sim:
                     for a in atoms(reg)
                 ]
             )
+        if ":" in reg:
+            hi, lo = reg.split(":")
+            return (self.R.get(hi, 0) << 32) | self.R.get(lo, 0)
         return self.R.get(reg, 0)
 
     def put(self, reg, val):
         if isinstance(val, (int, np.integer)):
+            if ":" in reg:
+                hi, lo = reg.split(":")
+                self.R[lo], self.R[hi] = int(val) & 0xFFFFFFFF, int(val) >> 32
+                return
             self.R[reg] = int(val)
             return
         off = 0

@@ -18,15 +18,15 @@ Tile map (layers24's)
   XCOL[c]       count-free ring of units [lx (23 x chunks) re-fed 4 times, h
                 path lh (15 chunks)]: unit 1 = x1 (QKV), h path 7 dummies + the
                 pair's 8 o chunks; unit 2 = x2 (FFN), h path the 15 h chunks
-  pair p        pre core (p, 4) (kernels/draft_pre.cc: bias, q/k norm, RoPE)
-                and attention cores (p, 2|3) (kernels/draft_attn.cc:
+  pair p        pre core (p, 4) (attn_gen.py's draft_pre.o: bias, q/k norm, RoPE)
+                and attention cores (p, 2|3) (attn_gen.py's draft_attn.o:
                 non-causal, no sinks), the new rows into the cache tail
   (0, 5) (1, 5) residual cores (layers24_res.cc, unchanged): h float32 across
                 waves, RMSNorm 1 and 2 rows, + bo, + the 4 columns' partials
                 (exact integer sums, so the order they arrive in does not
                 change h)
   memtile 6     joins the residual rows for the tile maker
-  (6, 5)        tile maker (layers24_plan.cc's pl24_tiles): x chunks, two
+  (6, 5)        tile maker (layers24_gen.py's pl24_tiles): x chunks, two
                 limbs
 """
 
@@ -85,15 +85,15 @@ K2, K4, K7, K8, K10, K12, K15, K23, K24 = range(16, 25)
 
 
 def compile_kernels():
+    import attn_gen
+    import layers24_gen
+
+    attn_gen.kernel_object(".", "draft_attn", attn_gen.DRA_FUNCS)
+    attn_gen.kernel_object(".", "draft_pre", attn_gen.DPRE_FUNCS)
+    layers24_gen.kernel_object(".")
     peano = os.environ["PEANO_INSTALL_DIR"]
     inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    for name in (
-        "draft_array",
-        "layers24_res",
-        "layers24_plan",
-        "draft_attn",
-        "draft_pre",
-    ):
+    for name in ("draft_array", "layers24_res"):
         subprocess.run(
             [
                 f"{peano}/bin/clang++",
