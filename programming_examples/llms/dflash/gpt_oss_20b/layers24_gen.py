@@ -1436,12 +1436,12 @@ def kb_ptr(p, r, t, m, base=0, t2="r7"):
     ]
 
 
-def ar_init_items():
+def ar_init_items(W=AW, bounds=AR_K):
     """ar_init(cnt, lay, c, r): the dispatch's first wave clears cnt; the column, row and loop bounds"""
-    ops = st_word("r1", "p0", AW["COL"], "dj0") + st_word("r2", "p0", AW["ROW"], "dj1")
-    ops += [k("r3", 0), *st_word("r3", "p0", AW["HOI"], "dj2")]
-    ops += [k("m0", 4 * AW["K2"]), P.mov_p("p1", "p0"), P.padd_m("p1", "m0")]
-    for i, v in enumerate(AR_K):
+    ops = st_word("r1", "p0", W["COL"], "dj0") + st_word("r2", "p0", W["ROW"], "dj1")
+    ops += [k("r3", 0), *st_word("r3", "p0", W["HOI"], "dj2")]
+    ops += [k("m0", 4 * W["K2"]), P.mov_p("p1", "p0"), P.padd_m("p1", "m0")]
+    for i, v in enumerate(bounds):
         t = "r%d" % (16 + i % 8)
         ops += [k(t, v), P.st_p(t, "p1")]
     zero = [P.mov_p("p1", "p0"), k("r3", 0), P.vbcst32("x0", "r3")]
@@ -1453,20 +1453,20 @@ def ar_init_items():
     ]
 
 
-def ar_ho_items():
-    """ar_ho(x, st, cnt): h feed chunk HOI; 12..19 are the pair's o, into the MoE sum's place. Without a copy it
-    returns straight after the two updates."""
+def ar_ho_items(W=AW, first=12, n=8, sums=ST_SUM):
+    """ar_ho(x, st, cnt): h feed chunk HOI; first .. first + n - 1 are the pair's o, into the sums' place. Without
+    a copy it returns straight after the two updates."""
     # both loads first: constants by movxm keep the load slot free
-    ops = [mova_dj("dj0", 4 * AW["HOI"]), mova_dj("dj1", 4 * AW["XP"])]
+    ops = [mova_dj("dj0", 4 * W["HOI"]), mova_dj("dj1", 4 * W["XP"])]
     ops += [P.lda_j("r1", "p2", "dj0"), P.lda_j("r4", "p2", "dj1")]
-    ops += [movxm("r7", 8), movxm("r2", 1)]
-    ops += [P.addi("r6", "r1", -12), P.a2("ltu", "r7", "r6", "r7")]
+    ops += [movxm("r7", n), movxm("r2", 1)]
+    ops += [P.addi("r6", "r1", -first), P.a2("ltu", "r7", "r6", "r7")]
     ops += [P.a2("add", "r3", "r1", "r2"), P.a2("xor", "r4", "r4", "r2")]
     upd = [P.st_j("r3", "p2", "dj0"), P.st_j("r4", "p2", "dj1")]
     copy = [
         k("r16", CH),
         P.a2("mul", "r17", "r6", "r16"),
-        k("r18", ST_SUM),
+        k("r18", sums),
         P.a2("add", "r17", "r17", "r18"),
         P.movs("m0", "r17"),
         P.padd_m("p1", "m0"),
@@ -1491,7 +1491,7 @@ def ar_tok_items():
     return schedule(ops)
 
 
-def ar_qpass_items():
+def ar_qpass_items(W=AW):
     """ar_qpass(cnt, p): the pass's row groups, 3 3 2 2 from 0 3 6 8"""
     ops = [
         k("r1", 2),
@@ -1502,27 +1502,27 @@ def ar_qpass_items():
         P.a2("eq", "r6", "r0", "r3"),
         P.a2("sub", "r7", "r5", "r6"),
     ]
-    ops += st_word("r4", "p0", AW["NR"], "dj0") + st_word("r7", "p0", AW["R0"], "dj1")
+    ops += st_word("r4", "p0", W["NR"], "dj0") + st_word("r7", "p0", W["R0"], "dj1")
     return schedule(ops)
 
 
-def ar_qblk_items():
+def ar_qblk_items(W=AW):
     """ar_qblk(xc, w, st, cnt, j): q41_b8_block(xc, w, accumulator R0 + j)"""
-    ops = flip("p3", AW["WP"], "r4", "r5", "dj0")
-    ops += lda_word("r1", "p3", AW["R0"], "dj1")
+    ops = flip("p3", W["WP"], "r4", "r5", "dj0")
+    ops += lda_word("r1", "p3", W["R0"], "dj1")
     ops += [P.a2("add", "r2", "r1", "r0"), *kb_ptr("p2", "r2", "r3", "m0")]
     return schedule(ops)
 
 
-def ar_oblk_items():
+def ar_oblk_items(W=AW, sums=ST_SUM):
     """ar_oblk(st, w, cnt, j, k): q41_b8_block(o chunk k, w, accumulator j)"""
-    ops = flip("p2", AW["WP"], "r4", "r5", "dj0")
+    ops = flip("p2", W["WP"], "r4", "r5", "dj0")
     ops += [
         P.mov_p("p3", "p0"),
         *kb_ptr("p3", "r0", "r2", "m0"),
         k("r6", CH),
         P.a2("mul", "r7", "r1", "r6"),
-        k("r16", ST_SUM),
+        k("r16", sums),
         P.a2("add", "r7", "r7", "r16"),
         P.movs("m1", "r7"),
         P.padd_m("p0", "m1"),
@@ -1946,9 +1946,9 @@ def mo_step_items():
     ]
 
 
-def mo_place_items():
+def mo_place_items(W=AW):
     """mo_place(hp, hb, hu, cnt): the core's h piece into row ROW of the column's, which goes on as hu (ar_copy)"""
-    ops = lda_word("r1", "p3", AW["ROW"], "dj0")
+    ops = lda_word("r1", "p3", W["ROW"], "dj0")
     ops += [
         k("r2", HP),
         P.a2("mul", "r3", "r1", "r2"),
@@ -2034,6 +2034,140 @@ def ar_items_of(f):
         "mo_place": mo_place_items,
         "mo_sflush": mo_sflush_items,
         "mo_readplan": lambda: read_plan_items("rp", "p0", "p1", "p2", "r0"),
+    }[f]()
+
+
+# ---------------------------------------------------------------- the drafter's array cores (draft_array.o)
+
+# cnt words of drafter_npu_fused.py's array program
+DW = dict(zip("XP WP NR R0 NH HOI COL ROW".split(), range(8)), K2=16)
+DR_K = (2, 4, 7, 8, 10, 12, 15, 23, 24)  # words K2 on
+# st, bytes: 12 accumulators of 1 KB | h bf16 [8][32] | the down sums [23 rg][1 KB]
+DR_ST_H = 12 * 1024
+DR_ST_SUM = DR_ST_H + 512
+DR_HDUM = 7  # h-path dummies before the pair's 8 o chunks
+
+
+def dr_gpass_items():
+    """dr_gpass(cnt, p): the FFN pass's gate / up row groups, 8 8 8 6, their pairs, from 0"""
+    ops = [
+        k("r1", 3),
+        P.a2("eq", "r2", "r0", "r1"),
+        P.a2("add", "r2", "r2", "r2"),
+        k("r3", 8),
+        P.a2("sub", "r4", "r3", "r2"),
+        k("r5", -1),
+        P.a2("ashl", "r6", "r4", "r5"),
+        k("r7", 0),
+    ]
+    ops += st_word("r4", "p0", DW["NR"], "dj0") + st_word("r6", "p0", DW["NH"], "dj1")
+    return schedule(ops + st_word("r7", "p0", DW["R0"], "dj2"))
+
+
+def dr_dblk_items():
+    """dr_dblk(xc, w, st, cnt, j): q41_b8_block(xc, w, down sum j)"""
+    ops = flip("p3", DW["WP"], "r4", "r5", "dj0")
+    return schedule(ops + kb_ptr("p2", "r0", "r3", "m0", DR_ST_SUM))
+
+
+def dr_sflush_items():
+    """dr_sflush(st, yb, j): q41_b8_flush of down sum j; zeros for j = 23 (O's 24 row groups)"""
+    return [
+        *schedule([k("r1", NRG_DN), P.a2("lt", "r2", "r0", "r1")]),
+        *br("jnz r2", "ds_sum"),
+        *schedule(zero_kb("p1")),
+        "ret lr",
+        *[[]] * 5,
+        *lab("ds_sum"),
+        *schedule(kb_ptr("p0", "r0", "r3", "m0", DR_ST_SUM)),
+    ]
+
+
+def dr_glu_items():
+    """dr_glu(st, hp, q): h = SiLU(gate) up of the pass's row-group pair q (accumulators 2q, 2q + 1) as bf16,
+    then its two-limb tiles into hp"""
+    ptrs = [
+        P.mov_p("p5", "p1"),
+        P.mov_p("p2", "p0"),
+        k("m0", DR_ST_H),
+        P.padd_m("p2", "m0"),
+        k("r1", 11),
+        P.a2("lshl", "r1", "r0", "r1"),
+        P.movs("m1", "r1"),
+        P.padd_m("p0", "m1"),
+        P.mov_p("p1", "p0"),
+        k("m2", 1024),
+        P.padd_m("p1", "m2"),
+        P.mov_p("p3", "p0"),
+        P.mov_p("p4", "p1"),
+        k("m3", 512),
+        P.padd_m("p3", "m3"),
+        P.padd_m("p4", "m3"),
+    ]
+    return [
+        *schedule(ptrs),
+        "mov s0, #7",
+        "mov s1, #0",
+        "mov crupsmode, #0",
+        "mov crsrsmode, #0",
+        *X.glu_items(silu=True),
+        *schedule([P.mov_p("p0", "p2"), P.mov_p("p2", "p5")] + h_tiles_ops()),
+    ]
+
+
+DR_ARGS = {
+    "dr_init": (1, [], 0),
+    "dr_x": (3, [], 0),
+    "dr_ho": (3, [], 0),
+    "dr_dum": (1, [], 0),
+    "dr_qzero": (1, [], 0),
+    "dr_szero": (1, [], 0),
+    "dr_qpass": (1, [], 0),
+    "dr_gpass": (1, [], 0),
+    "dr_qblk": (4, [], 0),
+    "dr_oblk": (3, [], 0),
+    "dr_dblk": (4, [], 0),
+    "dr_qflush": (2, [], 0),
+    "dr_sflush": (2, [], 0),
+    "dr_glu": (2, [], 64 * (len(X.GLU_K) + 1)),
+    "dr_place": (4, [], 0),
+    "dr_copy": (2, [], 0),
+}
+DR_FUNCS = tuple(DR_ARGS)
+DR_RND = ("dr_glu",)
+DR_TAIL = {
+    "dr_x": "dr_copy",
+    "dr_ho": "dr_copy",
+    "dr_place": "dr_copy",
+    "dr_szero": "dr_qzero",
+    "dr_qblk": "q41_b8_block",
+    "dr_oblk": "q41_b8_block",
+    "dr_dblk": "q41_b8_block",
+    "dr_qflush": "q41_b8_flush",
+    "dr_sflush": "q41_b8_flush",
+}
+
+
+def dr_items_of(f):
+    return {
+        "dr_init": lambda: ar_init_items(DW, DR_K),
+        "dr_x": lambda: schedule(flip("p2", DW["XP"], "r1", "r2", "dj0")),
+        "dr_ho": lambda: ar_ho_items(DW, DR_HDUM, 1 << 16, DR_ST_SUM),
+        "dr_dum": lambda: schedule([k("r1", 0), P.st_i("r1", "p0", 0)]),
+        "dr_qzero": lambda: zero_loop("qz", "p0", "r0"),
+        "dr_szero": lambda: schedule(
+            [k("m0", DR_ST_SUM), P.padd_m("p0", "m0"), k("r0", NRG_DN)]
+        ),
+        "dr_qpass": lambda: ar_qpass_items(DW),
+        "dr_gpass": dr_gpass_items,
+        "dr_qblk": lambda: ar_qblk_items(DW),
+        "dr_oblk": lambda: ar_oblk_items(DW, DR_ST_SUM),
+        "dr_dblk": dr_dblk_items,
+        "dr_qflush": ar_qflush_items,
+        "dr_sflush": dr_sflush_items,
+        "dr_glu": dr_glu_items,
+        "dr_place": lambda: mo_place_items(DW),
+        "dr_copy": lambda: copy_loop("cp", "p0", "p1", CH),
     }[f]()
 
 
@@ -2912,27 +3046,29 @@ def step_state(b, p, cb, j, local, pend, step=3):
         cnt[AW[k_]] = v
 
 
-def sim_array(f, b, sc=()):
+def sim_array(f, b, sc=(), core="array"):
     """f's items on the simulator (and its tail function's model) -> the buffers after"""
+    items_of, args, tail, use_of, bufs = CORES[core]
     mem = np.zeros(1 << 17, np.uint8)
     for n, a in AR_AT.items():
-        mem[a : a + AR_BUFS[n]] = b[n]
-    use = AR_USE[f].split()
+        mem[a : a + bufs[n]] = b[n]
+    use = use_of[f].split()
     regs = {"p%d" % i: AR_AT[n] for i, n in enumerate(use)}
     regs.update({"r%d" % i: int(v) for i, v in enumerate(sc)})
-    sim = L24Sim(mem, dict(regs, sp=0x1E000))
+    # s0 / s1: the shifts the SwiGLU's text sets
+    sim = L24Sim(mem, dict(regs, sp=0x1E000, s0=7, s1=0))
     sim.calls = ar_calls()
 
     def run(g):  # g, then its tail while it ends in one
-        while A.run_items(sim, ar_items_of(g)) and g in AR_TAIL:
-            g = AR_TAIL[g]
-            if g not in AR_ARGS:
+        while A.run_items(sim, items_of(g)) and g in tail:
+            g = tail[g]
+            if g not in args:
                 return sim.calls[g](sim)
 
-    for g in AR_ARGS:
+    for g in args:
         sim.calls.setdefault(g, lambda s, g=g: run(g))
     run(f)
-    return {n: mem[a : a + AR_BUFS[n]].copy() for n, a in AR_AT.items()}
+    return {n: mem[a : a + bufs[n]].copy() for n, a in AR_AT.items()}
 
 
 AR_CASES = [  # (function, scalars, cnt words)
@@ -3005,6 +3141,161 @@ def sim_array_all(seed=0):
         if diff:
             bad.append((f, sc, w, state, diff))
     return bad
+
+
+# the drafter's array cores: draft_array.cc's functions, literally
+
+DR_BUFS = dict(AR_BUFS, st=DR_ST_SUM + NRG_DN * 1024)
+DR_USE = {
+    "dr_init": "cnt",
+    "dr_x": "x xc cnt",
+    "dr_ho": "x st cnt",
+    "dr_dum": "hu",
+    "dr_qzero": "st",
+    "dr_szero": "st",
+    "dr_qpass": "cnt",
+    "dr_gpass": "cnt",
+    "dr_qblk": "xc w st cnt",
+    "dr_oblk": "st w cnt",
+    "dr_dblk": "xc w st cnt",
+    "dr_qflush": "st yb",
+    "dr_sflush": "st yb",
+    "dr_glu": "st hp",
+    "dr_place": "hp hb hu cnt",
+}
+
+
+def dr_model(f, b, sc=()):
+    """f on the buffers b (name -> uint8 arrays, changed in place), scalars sc"""
+    cnt, st = b["cnt"].view(np.int32), b["st"].view(np.float32)
+    W = lambda n: int(cnt[DW[n]])  # noqa: E731
+    acc = lambda off: st[off // 4 : off // 4 + 256]  # noqa: E731
+
+    def block(xt, off):
+        acc(off)[:] = Q.model(b["w"][None], xt[None], acc(off))
+        cnt[DW["WP"]] ^= 1
+
+    if f == "dr_init":
+        lay, c, r = sc
+        if lay == 0:
+            cnt[:] = 0
+        cnt[DW["COL"]], cnt[DW["ROW"]], cnt[DW["HOI"]] = c, r, 0
+        cnt[DW["K2"] : DW["K2"] + len(DR_K)] = DR_K
+    elif f == "dr_x":
+        b["xc"][:] = b["x"]
+        cnt[DW["XP"]] ^= 1
+    elif f == "dr_ho":
+        i = W("HOI")
+        cnt[DW["HOI"]] += 1
+        if i >= DR_HDUM:
+            at = DR_ST_SUM + (i - DR_HDUM) * CH
+            b["st"][at : at + CH] = b["x"]
+        cnt[DW["XP"]] ^= 1
+    elif f == "dr_dum":
+        b["hu"].view(np.int32)[0] = 0
+    elif f == "dr_qzero":
+        st[: sc[0] * 256] = 0
+    elif f == "dr_szero":
+        st[DR_ST_SUM // 4 :] = 0
+    elif f == "dr_qpass":
+        cnt[DW["NR"]], cnt[DW["R0"]] = (3, 3, 2, 2)[sc[0]], (0, 3, 6, 8)[sc[0]]
+    elif f == "dr_gpass":
+        nr = (8, 8, 8, 6)[sc[0]]
+        cnt[DW["NR"]], cnt[DW["NH"]], cnt[DW["R0"]] = nr, nr // 2, 0
+    elif f == "dr_qblk":
+        block(b["xc"], 1024 * (W("R0") + sc[0]))
+    elif f == "dr_oblk":
+        at = DR_ST_SUM + sc[1] * CH
+        block(b["st"][at : at + CH].copy(), 1024 * sc[0])
+    elif f == "dr_dblk":
+        block(b["xc"], DR_ST_SUM + 1024 * sc[0])
+    elif f == "dr_qflush":
+        b["yb"].view(np.float32)[:] = ar_flush_model(acc(1024 * sc[0]))
+    elif f == "dr_sflush":
+        j = sc[0]
+        y = b["yb"].view(np.float32)
+        y[:] = ar_flush_model(acc(DR_ST_SUM + 1024 * j)) if j < NRG_DN else 0
+    elif f == "dr_glu":
+        q = sc[0]
+        h = X.glu_model(
+            acc(2048 * q),
+            acc(2048 * q + 1024),
+            silu=True,
+            mac=lambda c, a, b_: A.hw_mac(c, a, b_),
+            msc=lambda c, a, b_: A.hw_mac(c, a, b_, -1.0),
+        )
+        b["st"][DR_ST_H : DR_ST_H + 512] = np.asarray(h, np.uint16).view(np.uint8)
+        b["hp"][:] = h_tiles_model(h)
+    elif f == "dr_place":
+        r = W("ROW")
+        b["hb"][r * HP : (r + 1) * HP] = b["hp"]
+        b["hu"][:] = b["hb"]
+
+
+def dr_inputs(rng, f, words=None):
+    """ar_inputs' buffers for draft_array: its st and cnt words"""
+    b = ar_inputs(rng, "ar_oblk" if f == "dr_oblk" else "ar_qblk")
+    o = b["st"][ST_SUM : ST_SUM + 8 * CH].copy()
+    b["st"] = b["st"][: DR_BUFS["st"]].copy()
+    if f == "dr_oblk":  # the o chunks where draft_array keeps them
+        b["st"][DR_ST_SUM : DR_ST_SUM + 8 * CH] = o
+    cnt = np.zeros(64, np.int32)
+    cnt[DW["COL"]], cnt[DW["ROW"]] = rng.integers(0, 4), rng.integers(0, 4)
+    cnt[DW["K2"] : DW["K2"] + len(DR_K)] = DR_K
+    cnt[DW["XP"]], cnt[DW["WP"]] = rng.integers(0, 2, 2)
+    cnt[DW["R0"]], cnt[DW["HOI"]] = rng.integers(0, 9), rng.integers(0, 16)
+    for n, v in (words or {}).items():
+        cnt[DW[n]] = v
+    b["cnt"] = cnt.view(np.uint8).copy()
+    return b
+
+
+DR_CASES = [  # (function, scalars, cnt words)
+    ("dr_init", (0, 2, 3), {}),
+    ("dr_init", (5, 1, 0), {}),
+    ("dr_x", (), {}),
+    ("dr_ho", (), {"HOI": 3}),
+    ("dr_ho", (), {"HOI": 7}),
+    ("dr_ho", (), {"HOI": 14}),
+    ("dr_dum", (), {}),
+    ("dr_qzero", (10,), {}),
+    ("dr_qzero", (8,), {}),
+    ("dr_szero", (), {}),
+    ("dr_qpass", (0,), {}),
+    ("dr_qpass", (3,), {}),
+    ("dr_gpass", (0,), {}),
+    ("dr_gpass", (3,), {}),
+    ("dr_qblk", (1,), {}),
+    ("dr_oblk", (5, 3), {}),
+    ("dr_dblk", (17,), {}),
+    ("dr_qflush", (4,), {}),
+    ("dr_sflush", (5,), {}),
+    ("dr_sflush", (23,), {}),
+    ("dr_glu", (0,), {}),
+    ("dr_glu", (3,), {}),
+    ("dr_place", (), {}),
+]
+
+
+def sim_draft_all(seed=0):
+    """every case (some several times, over random cnt words) -> the failing ones"""
+    bad = []
+    rng = np.random.default_rng(seed)
+    for f, sc, w in [c for c in DR_CASES for _ in range(2)]:
+        b = dr_inputs(rng, f, w)
+        want = {n: v.copy() for n, v in b.items()}
+        dr_model(f, want, sc)
+        got = sim_array(f, b, sc, "draft")
+        diff = [n for n in DR_BUFS if not np.array_equal(got[n], want[n])]
+        if diff:
+            bad.append((f, sc, w, diff))
+    return bad
+
+
+CORES = {
+    "array": (lambda f: ar_items_of(f), AR_ARGS, AR_TAIL, AR_USE, AR_BUFS),
+    "draft": (lambda f: dr_items_of(f), DR_ARGS, DR_TAIL, DR_USE, DR_BUFS),
+}
 
 
 # ---------------------------------------------------------------- functions
@@ -3149,6 +3440,21 @@ def kernel_object(directory, name="layers24_plan", funcs=PLAN_FUNCS):
                 # the core's program memory holds all of it only with the smaller MXFP4 loops
                 + X.emit(grow, probe, ("mx_b8_block", "mx_b8_glu"), small=True)
             )
+        if name == "draft_array":
+            text = "".join(
+                Q.function(
+                    f,
+                    dr_items_of(f),
+                    args=DR_ARGS,
+                    key=KEY,
+                    rnd=f in DR_RND,
+                    tail=DR_TAIL.get(f),
+                    grow=grow.get(f, set()),
+                    probe=probe,
+                )
+                for f in funcs
+            )
+            return text + Q.emit(grow, probe, ("q41_b8_flush", "q41_b8_block"))
         # pl24_plan's loops are pl_plan's, labelled with plan_gen's key
         text = "".join(
             Q.function(

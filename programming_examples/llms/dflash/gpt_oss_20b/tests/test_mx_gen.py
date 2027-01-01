@@ -72,6 +72,17 @@ class MxGenTests(unittest.TestCase):
                 bad, _, _ = X.glu_sim(bundles, seed)
                 self.assertEqual(list(bad), [])
 
+    def test_silu_glu_matches_model_bit_for_bit(self):
+        # draft_array's SwiGLU, flat and a pair a loop trip
+        for small in (False, True):
+            bundles = []
+            for b in X.glu_items(small=small, silu=True):
+                bundles += b.body * 4 if isinstance(b, X.Q.Loop) else [b]
+            for seed in (0, 1):
+                with self.subTest(small=small, seed=seed):
+                    bad, _, _ = X.glu_sim(bundles, seed, silu=True)
+                    self.assertEqual(list(bad), [])
+
     def test_trip(self):
         # per group: 4 column tiles x 4 row tiles x 2 limbs; 7 ALU ops per 64 codes
         _, _, body, _ = X.kernel()
@@ -103,8 +114,13 @@ class MxGenTests(unittest.TestCase):
         self.assertEqual((r["p3"], r["p4"]), (g + 512, u + 512))
 
     def test_glu_constants_fit_the_frame(self):
+        # mx_b8_glu's frame holds the constants it stores; all of them fit 64 B more than the table
         frame = X.ARGS["mx_b8_glu"][2]
-        self.assertTrue(all(-frame < at < 0 for at in X.GLU_AT.values()))
+        self.assertTrue(all(-frame < X.GLU_AT[k] < 0 for k in X.MX_GLU))
+        self.assertTrue(
+            all(-64 * (len(X.GLU_K) + 1) < at < 0 for at in X.GLU_AT.values())
+        )
+        self.assertLessEqual(set(X.SILU_GLU), set(X.GLU_K))
 
     def test_branch_target_and_loop_setup(self):
         text = X.block_function()

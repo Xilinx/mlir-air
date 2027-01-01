@@ -6,7 +6,7 @@ without the MoE (no router, planner plan or controller): norms, residuals and
 the FFN on the device; then the target's LM head program.
 
 Tile map (layers24's)
-  (2..5, 2..5)  the array (kernels/draft_array.cc): per wave QKV (4 passes over
+  (2..5, 2..5)  the array (layers24_gen.py's draft_array.o): per wave QKV (4 passes over
                 x1), the O partial over the column's attention pair's 8 o
                 chunks, the FFN quarter of the column (gate/up 4 passes over
                 x2, SiLU(gate) up into the column's h path, down over the 15 h
@@ -32,8 +32,6 @@ Tile map (layers24's)
 
 import argparse
 import json
-import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -80,7 +78,7 @@ NPRM = 45 + 6 + 12 + 6
 RING = 1 << 20
 LAYERS = PD.LAYERS
 STP = DN.STP
-# cnt words of the array program (draft_array.cc)
+# cnt words of the array program (layers24_gen.DW)
 XP, WP, NR, NH = 0, 1, 2, 4
 K2, K4, K7, K8, K10, K12, K15, K23, K24 = range(16, 25)
 
@@ -93,29 +91,7 @@ def compile_kernels():
     attn_gen.kernel_object(".", "draft_pre", attn_gen.DPRE_FUNCS)
     layers24_gen.kernel_object(".")
     layers24_gen.kernel_object(".", "layers24_res", layers24_gen.RES_FUNCS)
-    peano = os.environ["PEANO_INSTALL_DIR"]
-    inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    for name in ("draft_array",):
-        subprocess.run(
-            [
-                f"{peano}/bin/clang++",
-                "-O2",
-                "-std=c++20",
-                "--target=aie2p-none-unknown-elf",
-                "-DNDEBUG",
-                "-D__AIE_API_AIE_ADF_HPP__",
-                "-Wno-parentheses",
-                "-Wno-deprecated-declarations",
-                "-Wno-unused-function",
-                f"-I{inc}",
-                f"-I{HERE / 'kernels'}",
-                "-c",
-                str(HERE / "kernels" / f"{name}.cc"),
-                "-o",
-                f"{name}.o",
-            ],
-            check=True,
-        )
+    layers24_gen.kernel_object(".", "draft_array", layers24_gen.DR_FUNCS)
 
 
 def build_module(nl):

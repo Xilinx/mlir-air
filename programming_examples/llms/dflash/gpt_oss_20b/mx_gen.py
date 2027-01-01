@@ -444,8 +444,13 @@ GLU_K = {  # bf16 (or int16) bits
     "p1": 0xBF31,  # 2^-r ~ 1 - 0.69140625 r + 0.2421875 r^2 - 0.054931640625 r^3
     "p2": 0x3E78,
     "p3": 0x3D61,
+    "m1": 0xBF80,  # SiLU's: -1, the exp argument's range [-87, 55]
+    "k55": 0x425C,
+    "km87": 0xC2AE,
 }
 GLU_AT = {k: -64 * (i + 1) for i, k in enumerate(GLU_K)}  # sp offsets
+MX_GLU = tuple(GLU_K)[:13]  # the constants mx_b8_glu stores
+SILU_GLU = ("magic", "l2h", "l2l", "rb", "nrb", "p1", "p2", "p3", "m1", "k55", "km87")
 CFG_GLU = "r0"  # 828
 
 
@@ -505,9 +510,11 @@ def ld_k(k, x="x2", y=False):
     return [Q.ld_sp(t, GLU_AT[k]) for t in xs]
 
 
-def glu_const_ops():
+def glu_const_ops(keys=MX_GLU):
     ops = [movxm(CFG_GLU, 828), movxm("r1", 0x3F80)]
     for i, (k, v) in enumerate(GLU_K.items()):
+        if k not in keys:
+            continue
         r, x = "r%d" % (2 + i % 4), "x%d" % (2 + i % 4)
         ops += [movxm(r, v), vbcst16(x, r), Q.st_sp(x, GLU_AT[k])]
     ops += [vbcst16("x0", "r1"), vbcst16("x1", "r1")]
@@ -526,9 +533,10 @@ def padd(p, m, v):
     )
 
 
-def glu_pair_ops(q=None):
+def glu_pair_ops(q=None, silu=False):
     """tokens 2q, 2q + 1 (q None: the next two, each pointer moving on to the next pair). p0 / p1 gate / up, p3 /
-    p4 the same + 512, p2 y. Lanes: [row tile][token][row]."""
+    p4 the same + 512, p2 y. Lanes: [row tile][token][row]. silu: y = SiLU(g) u, draft_array's (g and u
+    unclamped, the exp's argument -g inside [-87, 55])."""
     at = 0 if q is None else q
     A, B, U = "dm1", "dm2", "dm3"
     yy = lambda d, a, b: sm_gen.vmul_yy(d, a, b, CFG_GLU)  # noqa: E731
@@ -552,10 +560,15 @@ def glu_pair_ops(q=None):
         return [f(a, a, *args), f(b, b, *args)]
 
     ops = load(U, ("p0", "p3")) + conv("y2", U)  # g
-    ops += ld_k("k7") + both(vmin_bf16, "y2", "x2")  # gv = min(g, 7)
-    ops += ld_k("c0", y=True) + [yy(A, "y2", "y1")]
-    ops += ld_k("c1", y=True) + [mac(A, A, "y2", "y1")]
-    ops += conv("y3", A) + ld_k("k80") + both(vmin_bf16, "y3", "x2")  # z
+    if silu:
+        ops += ld_k("m1", y=True) + [yy(A, "y2", "y1")] + conv("y3", A)  # -g
+        ops += ld_k("km87") + both(sm_gen.vmax, "y3", "x2")
+        ops += ld_k("k55") + both(vmin_bf16, "y3", "x2")  # z
+    else:
+        ops += ld_k("k7") + both(vmin_bf16, "y2", "x2")  # gv = min(g, 7)
+        ops += ld_k("c0", y=True) + [yy(A, "y2", "y1")]
+        ops += ld_k("c1", y=True) + [mac(A, A, "y2", "y1")]
+        ops += conv("y3", A) + ld_k("k80") + both(vmin_bf16, "y3", "x2")  # z
     # exp(-z): biased = z log2e + 1.5 * 2^23, n its low 16 bits, r = biased - 1.5 * 2^23 - z log2e
     ops += ld_k("l2h", y=True) + [yy(A, "y3", "y1")]
     ops += ld_k("l2l", y=True) + [mac(A, A, "y3", "y1")]
@@ -591,9 +604,10 @@ def glu_pair_ops(q=None):
         ops += [msc(B, "dm0", "y5", "y3"), yy(A, "y3", "y0")] + conv("y4", B)
         ops += [mac(A, A, "y3", "y4")] + conv("y3", A)
     ops += load(U, ("p1", "p4")) + conv("y4", U)  # u
-    ops += ld_k("k7") + both(vmin_bf16, "y4", "x2")
-    ops += ld_k("km7") + both(sm_gen.vmax, "y4", "x2")
-    ops += [yy(B, "y4", "y0"), mac(B, B, "y0", "y0")] + conv("y4", B)  # u + 1
+    if not silu:
+        ops += ld_k("k7") + both(vmin_bf16, "y4", "x2")
+        ops += ld_k("km7") + both(sm_gen.vmax, "y4", "x2")
+        ops += [yy(B, "y4", "y0"), mac(B, B, "y0", "y0")] + conv("y4", B)  # u + 1
     ops += [yy(A, "y2", "y3")] + conv("y2", A)  # g sig
     ops += [yy(A, "y2", "y4")] + conv("y5", A)
     # rows back in token order: [tile][token] pieces of 8 -> [token][tile]
@@ -611,21 +625,26 @@ def glu_pair_ops(q=None):
     )
 
 
-def glu_ops():
-    ops = glu_const_ops() + [
+def glu_ops(silu=False):
+    ops = glu_const_ops(SILU_GLU if silu else MX_GLU) + [
         movxm("r12", 2, True),
         movxm("r13", 8, True),
         movxm("r14", 9, True),
     ]
     for q in range(4):
-        ops += glu_pair_ops(q)
+        ops += glu_pair_ops(q, silu)
     return ops
 
 
-def glu_items(small=False):
+def glu_items(small=False, silu=False):
     """the flat schedule; small: a loop of a pair a trip, no overlap between the pairs"""
-    if not small:
+    if not small and not silu:
         return schedule(glu_ops())
+    if not small:
+        # the constants' stores land before the first pair loads one (the scheduler does not order memory)
+        ops = glu_ops(silu)
+        n = 4 * len(glu_pair_ops(0, silu))
+        return schedule(ops[:-n]) + schedule(ops[-n:])
     setup = [
         movxm_lbl("ls", ".L%s_ls_glu" % KEY),
         movxm_lbl("le", ".L%s_le_glu" % KEY),
@@ -636,13 +655,14 @@ def glu_items(small=False):
         movxm("r13", 8, True),
         movxm("r14", 9, True),
     ]
-    body, late = Q.trim_loop(schedule(glu_pair_ops()))
-    pro = schedule(setup + glu_const_ops())
+    body, late = Q.trim_loop(schedule(glu_pair_ops(None, silu)))
+    pro = schedule(setup + glu_const_ops(SILU_GLU if silu else MX_GLU))
     return pro + [Q.Loop(body, "glu", compact=True)] + [[]] * late
 
 
-def glu_model(gate, up):
-    """numpy, the kernel's arithmetic: gate, up [256] f32 in acc's layout -> y [8 tokens][32] bf16 bits"""
+def glu_model(gate, up, silu=False, mac=None, msc=None):
+    """numpy, the kernel's arithmetic: gate, up [256] f32 in acc's layout -> y [8 tokens][32] bf16 bits; mac /
+    msc the accumulation (c +- a b) if not f32's"""
     f = np.float32
     bf = lambda a: bytes_bf16(bf16_bytes(np.asarray(a, f)))  # noqa: E731
     k = {
@@ -650,12 +670,16 @@ def glu_model(gate, up):
         for n, v in GLU_K.items()
     }
     mul = lambda a, b: (np.asarray(a, f) * np.asarray(b, f)).astype(f)  # noqa: E731
-    mac = lambda c, a, b: (np.asarray(c, f) + mul(a, b)).astype(f)  # noqa: E731
-    msc = lambda c, a, b: (np.asarray(c, f) - mul(a, b)).astype(f)  # noqa: E731
+    mac = mac or (lambda c, a, b: (np.asarray(c, f) + mul(a, b)).astype(f))
+    msc = msc or (lambda c, a, b: (np.asarray(c, f) - mul(a, b)).astype(f))
     i16 = lambda a: bf16_bytes(np.asarray(a, f)).view(np.int16)  # noqa: E731
     tok = lambda a: a.reshape(4, 8, 8).transpose(1, 0, 2).reshape(8, 32)  # noqa: E731
-    g = np.minimum(bf(tok(gate)), k["k7"])
-    z = np.minimum(bf(mac(mul(g, k["c0"]), g, k["c1"])), k["k80"])
+    if silu:
+        g = bf(tok(gate))
+        z = np.minimum(np.maximum(bf(mul(g, k["m1"])), k["km87"]), k["k55"])
+    else:
+        g = np.minimum(bf(tok(gate)), k["k7"])
+        z = np.minimum(bf(mac(mul(g, k["c0"]), g, k["c1"])), k["k80"])
     biased = mac(mac(mul(z, k["l2h"]), z, k["l2l"]), 1, k["rb"])
     n = biased.view(np.int32).astype(np.int16)
     r = bf(msc(msc(mac(biased, 1, k["nrb"]), z, k["l2h"]), z, k["l2l"]))
@@ -671,13 +695,16 @@ def glu_model(gate, up):
     for _ in range(2):
         eb = bf(msc(np.ones_like(d), d, s))
         s = bf(mac(mul(s, 1), s, eb))
-    u = np.maximum(np.minimum(bf(tok(up)), k["k7"]), k["km7"])
-    u1 = bf(mac(mul(u, 1), 1, 1))
+    if silu:
+        u1 = bf(tok(up))
+    else:
+        u = np.maximum(np.minimum(bf(tok(up)), k["k7"]), k["km7"])
+        u1 = bf(mac(mul(u, 1), 1, 1))
     act = bf(mul(g, s))
     return bf16_bytes(mul(act, u1)).view(np.uint16).reshape(-1)
 
 
-def glu_sim(bundles, seed=0):
+def glu_sim(bundles, seed=0, silu=False):
     rng = np.random.default_rng(seed)
     gate = (rng.standard_normal(256) * 4).astype(np.float32)
     up = (rng.standard_normal(256) * 4).astype(np.float32)
@@ -688,7 +715,7 @@ def glu_sim(bundles, seed=0):
     s = MxSim(mem, dict(p0=G, p1=U, p2=Y, p3=G + 512, p4=U + 512, sp=SP, s0=7, s1=0))
     s.run2(bundles)
     got = mem[Y : Y + 512].view(np.uint16)
-    want = glu_model(gate, up)
+    want = glu_model(gate, up, silu)
     return np.flatnonzero(got != want), got, want
 
 
@@ -906,7 +933,7 @@ ARGS = {
             "mov crupsmode, #0",
             "mov crsrsmode, #0",
         ],
-        64 * (len(GLU_K) + 1),
+        64 * (len(MX_GLU) + 1),
     ),
 }
 

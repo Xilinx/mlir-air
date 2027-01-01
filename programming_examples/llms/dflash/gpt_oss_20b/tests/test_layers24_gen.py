@@ -141,6 +141,17 @@ class Array(unittest.TestCase):
         self.assertEqual(len(labels), len(set(labels)))
 
 
+class DraftArray(unittest.TestCase):
+    def test_functions(self):
+        # each function against draft_array.cc's logic; the block functions run their models, the SwiGLU its
+        # instructions (the accumulations as the hardware rounds them)
+        self.assertEqual(L.sim_draft_all(), [])
+
+    def test_glu_frame(self):
+        # dr_glu keeps the SwiGLU constants on its stack
+        self.assertGreaterEqual(L.DR_ARGS["dr_glu"][2], -min(L.X.GLU_AT.values()))
+
+
 class Calls(unittest.TestCase):
     """run_items: a call runs the callee's model and leaves only callee-saved registers; a ret runs its delay
     slots, then ends the function"""
