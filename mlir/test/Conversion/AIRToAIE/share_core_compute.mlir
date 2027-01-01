@@ -808,3 +808,98 @@ aie.device(npu2) @twice_17_ops {
     aie.end
   }
 }
+
+// -----
+
+// Each core's loop reads and writes a view of its buffer that drops the
+// buffer's leading unit dims: the view's strided layout is the identity's
+// (strides 8 and 1, offset 0), so it crosses the call as a plain memref<2x8>.
+// One shared func; each core casts its view to the identity layout, then to
+// the default memory space.
+
+// CHECK-LABEL: aie.device(npu2) @contiguous_view
+// CHECK:     aie.core
+// CHECK-NOT: scf.for
+// CHECK:       %[[V0:.*]] = memref.subview
+// CHECK:       %[[C0:.*]] = memref.cast %[[V0]] : memref<2x8xi32, strided<[8, 1]>, 2 : i32> to memref<2x8xi32, 2 : i32>
+// CHECK:       %[[S0:.*]] = memref.memory_space_cast %[[C0]]
+// CHECK:       func.call @__air_core_compute_shared_0(%[[S0]]) : (memref<2x8xi32>) -> ()
+// CHECK:     aie.core
+// CHECK-NOT: scf.for
+// CHECK:       func.call @__air_core_compute_shared_0
+// CHECK:     func.func private @__air_core_compute_shared_0(%[[A:.*]]: memref<2x8xi32>)
+// CHECK:       %[[B:.*]] = memref.cast %[[A]] : memref<2x8xi32> to memref<2x8xi32, strided<[8, 1]>>
+// CHECK:       scf.for
+// CHECK:         memref.load %[[B]]
+aie.device(npu2) @contiguous_view {
+  %t02 = aie.tile(0, 2)
+  %t03 = aie.tile(0, 3)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<1x1x2x8xi32, 2 : i32>
+  %a1 = aie.buffer(%t03) {sym_name = "a1"} : memref<1x1x2x8xi32, 2 : i32>
+  %c0 = aie.core(%t02) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 8 : index
+    %one = arith.constant 1 : index
+    %two = arith.constant 2 : i32
+    %v = memref.subview %a0[0, 0, 0, 0] [1, 1, 2, 8] [1, 1, 1, 1] : memref<1x1x2x8xi32, 2 : i32> to memref<2x8xi32, strided<[8, 1]>, 2 : i32>
+    scf.for %i = %lo to %hi step %one {
+      %x = memref.load %v[%one, %i] : memref<2x8xi32, strided<[8, 1]>, 2 : i32>
+      %y = arith.muli %x, %two : i32
+      memref.store %y, %v[%lo, %i] : memref<2x8xi32, strided<[8, 1]>, 2 : i32>
+    }
+    aie.end
+  }
+  %c1 = aie.core(%t03) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 8 : index
+    %one = arith.constant 1 : index
+    %two = arith.constant 2 : i32
+    %v = memref.subview %a1[0, 0, 0, 0] [1, 1, 2, 8] [1, 1, 1, 1] : memref<1x1x2x8xi32, 2 : i32> to memref<2x8xi32, strided<[8, 1]>, 2 : i32>
+    scf.for %i = %lo to %hi step %one {
+      %x = memref.load %v[%one, %i] : memref<2x8xi32, strided<[8, 1]>, 2 : i32>
+      %y = arith.muli %x, %two : i32
+      memref.store %y, %v[%lo, %i] : memref<2x8xi32, strided<[8, 1]>, 2 : i32>
+    }
+    aie.end
+  }
+}
+
+// -----
+
+// The view starts 8 elements into the buffer. A call passes the buffer's
+// base pointer, which would lose the offset, so the cores keep their loops.
+
+// CHECK-LABEL: aie.device(npu2) @offset_view
+// CHECK-NOT: __air_core_compute_shared
+// CHECK: scf.for
+// CHECK-NOT: __air_core_compute_shared
+// CHECK: scf.for
+// CHECK-NOT: __air_core_compute_shared
+aie.device(npu2) @offset_view {
+  %t02 = aie.tile(0, 2)
+  %t03 = aie.tile(0, 3)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<1x2x8xi32, 2 : i32>
+  %a1 = aie.buffer(%t03) {sym_name = "a1"} : memref<1x2x8xi32, 2 : i32>
+  %c0 = aie.core(%t02) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 8 : index
+    %one = arith.constant 1 : index
+    %v = memref.subview %a0[0, 1, 0] [1, 1, 8] [1, 1, 1] : memref<1x2x8xi32, 2 : i32> to memref<8xi32, strided<[1], offset: 8>, 2 : i32>
+    scf.for %i = %lo to %hi step %one {
+      %x = memref.load %v[%i] : memref<8xi32, strided<[1], offset: 8>, 2 : i32>
+      memref.store %x, %v[%i] : memref<8xi32, strided<[1], offset: 8>, 2 : i32>
+    }
+    aie.end
+  }
+  %c1 = aie.core(%t03) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 8 : index
+    %one = arith.constant 1 : index
+    %v = memref.subview %a1[0, 1, 0] [1, 1, 8] [1, 1, 1] : memref<1x2x8xi32, 2 : i32> to memref<8xi32, strided<[1], offset: 8>, 2 : i32>
+    scf.for %i = %lo to %hi step %one {
+      %x = memref.load %v[%i] : memref<8xi32, strided<[1], offset: 8>, 2 : i32>
+      memref.store %x, %v[%i] : memref<8xi32, strided<[1], offset: 8>, 2 : i32>
+    }
+    aie.end
+  }
+}
