@@ -805,6 +805,39 @@ static StringAttr declareRuleParameter(ModuleOp module, OpBuilder &builder,
   return attr;
 }
 
+// The task queue's repeat field for a run count of `(fixed + sum of counts) /
+// div`, as a rule in one sequence argument: the counts must be rules of that
+// argument without a floor division of their own.
+static std::optional<SeqArgRule> repeatFieldRule(ArrayRef<Value> counts,
+                                                 int64_t fixed, int64_t div) {
+  SeqArgRule r;
+  int64_t scale = 0, addend = fixed;
+  for (Value c : counts) {
+    std::optional<SeqArgRule> cr = seqArgRule(c);
+    if (!cr || cr->div != 1 || (r.arg && cr->arg != r.arg))
+      return std::nullopt;
+    r.arg = cr->arg;
+    scale += cr->scale;
+    addend += cr->addend;
+  }
+  if (!r.arg || scale <= 0 || div <= 0)
+    return std::nullopt;
+  if (scale % div == 0) {
+    // floor((k div x + a) / div) = k x + floor(a / div)
+    r.scale = scale / div;
+    r.addend = llvm::divideFloorSigned(addend, div) - 1;
+  } else if (scale == 1) {
+    // floor((x + a) / div) = floor((x + pre) / div) + q, 0 <= pre < div
+    int64_t q = llvm::divideFloorSigned(addend, div);
+    r.div = div;
+    r.pre = addend - q * div;
+    r.addend = q - 1;
+  } else {
+    return std::nullopt;
+  }
+  return r;
+}
+
 // Each (argument, scale, addend, most) in `air.ctrl_bounds` asks the host to
 // keep `scale * argument + addend` within [1, most]: a runtime size that the
 // descriptor cannot hold the transfer to by itself.
@@ -3352,9 +3385,11 @@ struct PendingMainDevice {
   SmallVector<std::string> sequenceNames;
 };
 
-// A device that several funcs drive (one runtime sequence each on a shared
-// configuration, see moveFuncOpToEndOfDeviceOp) can stay configured across
-// their dispatches. For each such device the main device gets:
+// In an ELF of several funcs, each device can stay configured across the
+// dispatches that run on it: several funcs may drive one device (one runtime
+// sequence each on a shared configuration, see moveFuncOpToEndOfDeviceOp),
+// and a host alternating between devices switches instead of configuring each
+// dispatch. For each device the main device gets:
 //   cfg_<device>  configure the device and keep the configuration
 //   td_<device>   tear the kept configuration down
 //   run_<seq>     beside each of the device's main sequences <seq>: run it on
@@ -3386,9 +3421,13 @@ void xilinx::airrt::addResidentSequences(ModuleOp module) {
   auto configureOf = [](AIE::RuntimeSequenceOp seq) {
     return cast<AIEX::ConfigureOp>(seq.getBody().front().front());
   };
+  // (an ELF of one func keeps its plain sequence)
+  size_t total = 0;
+  for (auto &entry : byDevice)
+    total += entry.second.size();
+  if (total < 2)
+    return;
   for (auto &[device, seqs] : byDevice) {
-    if (seqs.size() < 2)
-      continue;
     // The configuration alone, with the first sequence's arguments (the host
     // binds its buffers; it moves no data).
     auto cfg = cast<AIE::RuntimeSequenceOp>(b.clone(*seqs.front()));
@@ -5292,6 +5331,18 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     // transfers and waits in their final order.
     if (failed(placeHostChainSegments(module)))
       return signalPassFailure();
+    // A host chain's run-time repeat count in a full ELF (lowerHostChains):
+    // every start of the task takes it from the scratchpad.
+    module.walk([](AIEX::DMAStartTaskOp start) {
+      auto task = start.getTask().getDefiningOp<AIEX::DMAConfigureTaskOp>();
+      if (auto rp = task ? task->getAttrOfType<FlatSymbolRefAttr>(
+                               "air.host_chain_repeat")
+                         : nullptr)
+        start.setRepeatParameterAttr(rp);
+    });
+    module.walk([](AIEX::DMAConfigureTaskOp t) {
+      t->removeAttr("air.host_chain_repeat");
+    });
 
     // Strip the internal per-op wave index now that all per-wave ordering
     // (paced segmentation, RTP/set_lock hoist, output-S2MM hoist) has consumed
@@ -5663,6 +5714,16 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         llvm::SmallPtrSet<Operation *, 8> travelling;
         SmallVector<Operation *> staleFrees;
 
+        // The rounds a feed takes in the weave. A task with a constant repeat
+        // count stands for that many trips of a loop folded into one task, and
+        // its channel's next task follows all of them: woven as one round, a
+        // cap wait for it would come before the other channels' feeds for its
+        // later trips, which it needs to finish.
+        auto trips = [](const Unit &u) -> unsigned {
+          AIEX::DMAConfigureTaskForOp cfg = u.cfg;
+          return cfg.getRepeatCountVal() ? 1 : cfg.getRepeatCount() + 1;
+        };
+
         // Cap one channel's in-flight set: before starting task i, await the
         // token from task i-burstLimit, which cannot have retired any later
         // than that. The await lands at `at(i)`.
@@ -5794,9 +5855,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
               run, [](const Unit &u) { return !u.prefix.empty(); });
           unsigned rounds = 0;
           unsigned before = 0;
+          unsigned deepestFeed = 0;
           for (Unit &u : run) {
             auto &ch = byChan[u.chan];
-            unsigned r = ch.empty() ? 0 : ch.back().round + 1;
+            unsigned r = ch.empty() ? 0 : ch.back().round + trips(ch.back());
             u.baseRound = ch.size();
             u.before = before;
             if (!u.prefix.empty())
@@ -5805,6 +5867,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             before = std::max(before, 2 * r + (u.prefix.empty() ? 1 : 2));
             rounds = std::max(rounds, r + 1);
             ch.push_back(u);
+            deepestFeed = std::max<unsigned>(deepestFeed, ch.size());
           }
           llvm::MapVector<StringRef, SmallVector<Unit>> drainsByChan;
           for (const Unit &u : drains)
@@ -5817,7 +5880,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           for (auto &kv : drainsByChan)
             deepestDrain = std::max<unsigned>(deepestDrain, kv.second.size());
           bool weaveDrains = deepestDrain > burstLimit;
-          if (rounds <= burstLimit && !weaveDrains && !readsBack &&
+          if (deepestFeed <= burstLimit && !weaveDrains && !readsBack &&
               midDrains.empty()) {
             // Every task of the burst fits its channel's queue and nothing in
             // it waits, so the control program issues all of it without
@@ -5936,7 +5999,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                   }
                   changed |= r != u.round;
                   u.round = r;
-                  next[u.chan] = r + 1;
+                  next[u.chan] = r + trips(u);
                   before = std::max(before, 2 * r + (u.prefix.empty() ? 1 : 2));
                   rounds = std::max(rounds, r + 1);
                 }
@@ -7992,6 +8055,43 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         task->removeAttr("air.host_chain_aliases");
         // A run-time repeat count: the runs per dispatch of the transfers its
         // first BD stands for (their issues' counts), over the BD's copies.
+        if (auto from = task->getAttrOfType<DenseI64ArrayAttr>(
+                "air.host_chain_runs_from")) {
+          auto div =
+              task->getAttrOfType<IntegerAttr>("air.host_chain_runs_div");
+          OpBuilder rb(task);
+          auto fixed =
+              task->getAttrOfType<IntegerAttr>("air.host_chain_runs_static");
+          // A full ELF holds no computed task word: the host writes the
+          // repeat field to the scratchpad, and the task's own count is the
+          // most the queue takes.
+          if (clOutputElf) {
+            SmallVector<Value> counts;
+            for (int64_t id : from.asArrayRef()) {
+              air::ChannelIssueOp issue = issueOf(id);
+              if (!issue || !issue.getCount())
+                return LogicalResult(
+                    task->emitOpError("of a host chain has no run-time count "
+                                      "for transfer ")
+                    << id);
+              counts.push_back(issue.getCount());
+            }
+            std::optional<SeqArgRule> rep = repeatFieldRule(
+                counts, fixed ? fixed.getInt() : 0, div ? div.getInt() : 1);
+            if (!rep)
+              return LogicalResult(task->emitOpError(
+                  "of a host chain has a run-time repeat count that a full "
+                  "ELF cannot hold: its runs must be one rule in one "
+                  "sequence argument"));
+            StringAttr rp =
+                declareRuleParameter(module, rb, "__air_param_argrep", *rep);
+            task.setRepeatCount(255);
+            task->setAttr("air.host_chain_repeat", FlatSymbolRefAttr::get(rp));
+            task->removeAttr("air.host_chain_runs_from");
+            task->removeAttr("air.host_chain_runs_div");
+            task->removeAttr("air.host_chain_runs_static");
+          }
+        }
         if (auto from = task->getAttrOfType<DenseI64ArrayAttr>(
                 "air.host_chain_runs_from")) {
           auto div =

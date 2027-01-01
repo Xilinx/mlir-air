@@ -2681,6 +2681,53 @@ pairChannels(air::SegmentOp a, air::SegmentOp b) {
   return fwd;
 }
 
+// The host chains of `b` numbered as `a`'s in the same places: each
+// compilation numbers the issues of its host chains (air.channel.issue's
+// issue_id, and air.host_chain on the transfers they issue) on its own.
+// Fails unless the pairing is one to one.
+static FailureOr<DenseMap<int64_t, int64_t>> pairHostChains(air::SegmentOp a,
+                                                            air::SegmentOp b) {
+  auto ids = [](air::SegmentOp s) {
+    SmallVector<int64_t> out;
+    s.walk([&](Operation *op) {
+      if (auto issue = dyn_cast<air::ChannelIssueOp>(op))
+        out.push_back(issue.getIssueId());
+      else if (auto h = op->getAttrOfType<IntegerAttr>("air.host_chain"))
+        out.push_back(h.getInt());
+    });
+    return out;
+  };
+  SmallVector<int64_t> ia = ids(a), ib = ids(b);
+  if (ia.size() != ib.size())
+    return failure();
+  DenseMap<int64_t, int64_t> fwd, back;
+  for (auto [x, y] : llvm::zip(ia, ib)) {
+    auto [it, freshF] = fwd.try_emplace(y, x);
+    auto [jt, freshB] = back.try_emplace(x, y);
+    if (it->second != x || jt->second != y)
+      return failure();
+  }
+  return fwd;
+}
+
+// Renumber the host chains under `root` by `ids` (pairHostChains').
+static void renumberHostChains(Operation *root,
+                               const DenseMap<int64_t, int64_t> &ids) {
+  root->walk([&](Operation *op) {
+    if (auto issue = dyn_cast<air::ChannelIssueOp>(op)) {
+      auto it = ids.find(issue.getIssueId());
+      if (it != ids.end())
+        issue.setIssueIdAttr(
+            IntegerAttr::get(issue.getIssueIdAttr().getType(), it->second));
+    } else if (auto h = op->getAttrOfType<IntegerAttr>("air.host_chain")) {
+      auto it = ids.find(h.getInt());
+      if (it != ids.end())
+        op->setAttr("air.host_chain",
+                    IntegerAttr::get(h.getType(), it->second));
+    }
+  });
+}
+
 // Point every channel op under `root`, outside `skip`, named in `names` at
 // its new name.
 static void renameChannels(Operation *root,
@@ -2693,11 +2740,20 @@ static void renameChannels(Operation *root,
     if (it != names.end())
       c->setAttr("chan_name", FlatSymbolRefAttr::get(it->second));
   });
+  // (a host chain's issue names the channel of the transfers it issues)
+  root->walk([&](air::ChannelIssueOp issue) {
+    if (skip && skip->isAncestor(issue))
+      return;
+    auto it = names.find(issue.getChanNameAttr().getAttr());
+    if (it != names.end())
+      issue.setChanNameAttr(FlatSymbolRefAttr::get(it->second));
+  });
 }
 
-// Whether `seg` repeats `body`, up to the names of its channels. If so, the
-// channels of `seg`'s func are renamed to `body`'s, so its launch drives the
-// device's channels.
+// Whether `seg` repeats `body`, up to the names of its channels and the
+// numbers of its host chains. If so, the channels of `seg`'s func are renamed
+// to `body`'s, so its launch drives the device's channels, and its host chains
+// renumbered to `body`'s, so its issues write the device's chains.
 static bool repeatsBody(air::SegmentOp body, air::SegmentOp seg) {
   // The channels are renamed throughout seg's func, which must not hold the
   // body it repeats.
@@ -2705,14 +2761,20 @@ static bool repeatsBody(air::SegmentOp body, air::SegmentOp seg) {
       seg->getParentOfType<func::FuncOp>())
     return false;
   auto names = pairChannels(body, seg);
-  if (failed(names))
+  auto chains = pairHostChains(body, seg);
+  if (failed(names) || failed(chains))
     return false;
   DenseMap<StringAttr, StringAttr> undo;
   for (auto [from, to] : *names)
     undo[to] = from;
+  DenseMap<int64_t, int64_t> unchain;
+  for (auto [from, to] : *chains)
+    unchain[to] = from;
   renameChannels(seg, *names);
+  renumberHostChains(seg, *chains);
   if (!isSameSegment(body, seg)) {
     renameChannels(seg, undo);
+    renumberHostChains(seg, unchain);
     return false;
   }
   if (auto f = seg->getParentOfType<func::FuncOp>())

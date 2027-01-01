@@ -133,3 +133,64 @@ module {
     return
   }
 }
+
+// -----
+
+// A feed whose loop was folded into one task (repeat_count 5: six trips) takes
+// six rounds of the weave, not one. The channel's next task, and the cap wait
+// on the folded one before A's fifth task, come after the other channel's feeds
+// for those six trips. Woven as one round, the wait would come while B had only
+// its first few tasks out, and the folded task could never finish.
+
+// CHECK-LABEL: aie.runtime_sequence @folded_burst
+// CHECK: %[[F0:.*]] = aiex.dma_configure_task_for @foldA
+// CHECK: repeat_count = 5
+// CHECK: aiex.dma_start_task(%[[F0]])
+// CHECK-COUNT-6: aiex.dma_start_task
+// CHECK-NOT: @foldA
+// CHECK: %[[F1:.*]] = aiex.dma_configure_task_for @foldA
+// CHECK: aiex.dma_start_task(%[[F1]])
+// CHECK: %[[B6:.*]] = aiex.dma_configure_task_for @foldB
+// CHECK: aiex.dma_start_task(%[[B6]])
+// CHECK: %[[F2:.*]] = aiex.dma_configure_task_for @foldA
+// CHECK: aiex.dma_start_task(%[[F2]])
+// CHECK: %[[B7:.*]] = aiex.dma_configure_task_for @foldB
+// CHECK: aiex.dma_start_task(%[[B7]])
+// CHECK: %[[F3:.*]] = aiex.dma_configure_task_for @foldA
+// CHECK: aiex.dma_start_task(%[[F3]])
+// CHECK: %[[F4:.*]] = aiex.dma_configure_task_for @foldA
+// CHECK: aiex.dma_await_task(%[[F0]])
+// CHECK-NEXT: aiex.dma_start_task(%[[F4]])
+module {
+  aie.device(npu1) {
+    %shim_noc_tile_0_0 = aie.tile(0, 0)
+    %shim_noc_tile_1_0 = aie.tile(1, 0)
+    aie.shim_dma_allocation @foldA(%shim_noc_tile_0_0, MM2S, 0)
+    aie.shim_dma_allocation @foldB(%shim_noc_tile_1_0, MM2S, 0)
+  } {sym_name = "fold_seg"}
+  airrt.module_metadata{}
+  func.func @folded_burst(%arg0: memref<64xi32>, %arg1: memref<64xi32>) {
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c6_i64 = arith.constant 6 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %c2_i32 = arith.constant 2 : i32
+    %c3_i32 = arith.constant 3 : i32
+    %p = airrt.segment_load "fold_seg" : i64
+    %0 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c6_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @foldA} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %1 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @foldA} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %2 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @foldA} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %3 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @foldA} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %4 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @foldA} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %5 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @foldB} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %6 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @foldB} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %7 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @foldB} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %8 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @foldB} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %9 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @foldB} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %10 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @foldB} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %11 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @foldB} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %12 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @foldB} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    airrt.wait_all %0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12
+    return
+  }
+}
