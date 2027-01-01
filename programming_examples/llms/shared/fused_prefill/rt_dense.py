@@ -317,9 +317,6 @@ class RtLayerPrefill(WrappedPrefill):
     its prompts too, for a prefill wrapped around this one that runs the
     short prompts on kernels of its own (layer.py's)."""
 
-    # prefill takes past: a prompt that continues the context of the last one
-    continues = True
-
     def __init__(self, pf, build_dir, idle=False, min_len=1):
         super().__init__(pf)
         cls = RtPhi2 if pf.desc.family == "phi2" else RtDense
@@ -336,12 +333,7 @@ class RtLayerPrefill(WrappedPrefill):
         they are). The logits are those of ids[past:]."""
         ids = [int(t) for t in np.asarray(ids).reshape(-1)]
         n = len(ids)
-        # A continuation with no rows to keep, or past the keys the run-time
-        # attention holds, is a whole prompt.
-        if past and (
-            not self.rt.resume_row(ids, past) or FA.padded(n) > FA.caps(self.rt.desc)[1]
-        ):
-            past = 0
+        past = self.continues_from(ids, past)
         # rt's max_len is the build's padded to the attention's step
         if past:
             if n > min(self.rt.max_len, self.pf.max_len):
@@ -360,6 +352,16 @@ class RtLayerPrefill(WrappedPrefill):
         self.current_context_length = n
         self.last_path = PATH
         return self.logits(x, n - past, logits_from)
+
+    def continues_from(self, ids, past):
+        """past, when a prompt ids whose first past tokens continue the
+        context can run as a continuation: rt still has some of those rows
+        and its attention holds all of ids's keys. Otherwise 0, a whole
+        prompt."""
+        ids = [int(t) for t in np.asarray(ids).reshape(-1)]
+        if not past or not self.rt.resume_row(ids, past):
+            return 0
+        return past if FA.padded(len(ids)) <= FA.caps(self.rt.desc)[1] else 0
 
     def forget(self):
         """The context moves on without rt's kept keys and values (another

@@ -219,7 +219,7 @@ class FusedPrefillSession:
 
     A prompt that begins with the tokens whose keys and values the decode
     holds (the last prompt, then the tokens decoded after it) continues that
-    context when the prefill can (its `continues`): it runs from the rows it
+    context when the prefill can (its `continues_from`): it runs from the rows it
     still has, taking the decoded tokens' keys and values from the decode
     (the prefill's import_kv, the decode's kv_rows) rather than computing
     them again."""
@@ -273,15 +273,17 @@ class FusedPrefillSession:
 
     def _past(self, ids):
         """The leading tokens of ids the context already holds (at least the
-        last one is prefilled), or 0 when the prefill cannot continue."""
-        if not getattr(self.prefiller, "continues", False):
+        last one is prefilled), or 0 when the prefill cannot continue from
+        them (its continues_from)."""
+        resume = getattr(self.prefiller, "continues_from", None)
+        if resume is None:
             return 0
         n = 0
         for a, b in zip(ids[:-1], self.context):
             if a != b:
                 break
             n += 1
-        return n
+        return resume(ids, n)
 
     def decode_step(self, input_token, current_pos):
         """The logits after input_token at current_pos, the next position of
