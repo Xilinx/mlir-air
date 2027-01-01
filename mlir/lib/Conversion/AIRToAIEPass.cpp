@@ -797,6 +797,15 @@ static void collectCaptures(Operation *op, SmallVectorImpl<Value> &args,
     constants->append(cloned.begin(), cloned.end());
 }
 
+// The type a value crosses a call as. A memref whose strided layout is the
+// identity's (a view that only drops unit dims of a buffer) crosses with the
+// identity layout, which describes the same memory.
+static Type callType(Type t) {
+  if (auto m = dyn_cast<MemRefType>(t))
+    return m.canonicalizeStridedLayout();
+  return t;
+}
+
 // A core calls a func through bare pointers, which carry no layout, offset or
 // dynamic size; a memref crossing the call must be fully described by its type.
 // A vector of rank above 1 crosses as an LLVM array, which the backend packs
@@ -804,7 +813,7 @@ static void collectCaptures(Operation *op, SmallVectorImpl<Value> &args,
 static bool crossesCall(Type t) {
   if (auto v = dyn_cast<VectorType>(t))
     return v.getRank() <= 1;
-  auto m = dyn_cast<MemRefType>(t);
+  auto m = dyn_cast<MemRefType>(callType(t));
   return !m || (m.getLayout().isIdentity() && m.hasStaticShape());
 }
 
@@ -816,19 +825,28 @@ static bool outlineShareCandidate(ShareCandidate &cand, OpBuilder &builder,
   SmallVector<Operation *> constants;
   collectCaptures(op, cand.args, &constants);
   if (!llvm::all_of(ValueRange(cand.args).getTypes(), crossesCall) ||
-      !llvm::all_of(op->getResultTypes(), crossesCall))
+      !llvm::all_of(op->getResultTypes(),
+                    [](Type t) { return crossesCall(t) && callType(t) == t; }))
     return false;
 
-  auto type = builder.getFunctionType(ValueRange(cand.args).getTypes(),
-                                      op->getResultTypes());
+  SmallVector<Type> argTypes;
+  for (Value v : cand.args)
+    argTypes.push_back(callType(v.getType()));
+  auto type = builder.getFunctionType(argTypes, op->getResultTypes());
   cand.func = func::FuncOp::create(
       builder, op->getLoc(), ("__air_core_compute_" + Twine(id)).str(), type);
   cand.func.setPrivate();
   Block *entry = cand.func.addEntryBlock();
   OpBuilder body = OpBuilder::atBlockEnd(entry);
   IRMapping mapping;
+  // The region keeps the types it was written with: an argument that crosses
+  // with another layout is cast back to its own.
   for (auto [v, arg] : llvm::zip(cand.args, entry->getArguments()))
-    mapping.map(v, arg);
+    mapping.map(
+        v, v.getType() == arg.getType()
+               ? Value(arg)
+               : memref::CastOp::create(body, op->getLoc(), v.getType(), arg)
+                     .getResult());
   for (Operation *def : constants)
     body.clone(*def, mapping);
   Operation *clone = body.clone(*op, mapping);
@@ -949,6 +967,10 @@ static void shareInDevice(AIE::DeviceOp device, unsigned &shared) {
       SmallVector<Value> args;
       collectCaptures(cand->op, args);
       OpBuilder at(cand->op);
+      // (the layout here; matchCallToCallee casts the memory space)
+      for (Value &arg : args)
+        if (Type t = callType(arg.getType()); t != arg.getType())
+          arg = memref::CastOp::create(at, cand->op->getLoc(), t, arg);
       auto call = func::CallOp::create(at, cand->op->getLoc(), rep.getSymName(),
                                        cand->op->getResultTypes(), args);
       cand->op->replaceAllUsesWith(call.getResults());
