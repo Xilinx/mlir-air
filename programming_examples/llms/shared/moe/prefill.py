@@ -21,18 +21,11 @@ from ml_dtypes import bfloat16
 from ..fused_prefill import device as D
 from ..fused_prefill import hostops as H
 from ..fused_prefill.engine import TO, Engine, built_max_len, check_prompt
+from ..fused_prefill.packing import row_groups
 from .experts import Experts, prefill_elf
 
 HOST_THREADS = 16
 BB = D.Q4K_BYTES
-
-
-def row_groups(blocks):
-    """A projection's row blocks [rows / 32, column blocks, BB] -> its row
-    groups' column blocks [rows / 128 * column blocks, 4, BB]."""
-    nb, ncb, _ = blocks.shape
-    t = blocks.reshape(nb // 4, 4, ncb, BB).transpose(0, 2, 1, 3)
-    return np.ascontiguousarray(t).reshape(-1, 4, BB)
 
 
 class MoEPrefill(Engine):
