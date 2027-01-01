@@ -39,13 +39,18 @@ def _cwd(d):
         os.chdir(old)
 
 
+# the generators of the objects and the generator modules they use
+_FA = Path(__import__("air.generators.fa.sm_gen", fromlist=["x"]).__file__).parent
+GENERATED = (
+    ("q4k_gen.py",)
+    + tuple(
+        str(HERE.parent / "gpt_oss_20b" / n)
+        for n in ("q41_gen.py", "attn_gen.py", "plan_gen.py", "mx_gen.py")
+    )
+    + tuple(str(_FA / n) for n in ("itin.py", "shuffle.py", "sm_gen.py"))
+)
 SOURCES = {
-    "lm_head": (
-        "verify_b8.py",
-        "lm_head_b8.py",
-        "kernels/q8_b8.cc",
-        "kernels/q4k_b8.cc",
-    ),
+    "lm_head": ("verify_b8.py", "lm_head_b8.py") + GENERATED,
     "layers": (
         "verify_b8.py",
         "layers_b8.py",

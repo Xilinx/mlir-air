@@ -5,8 +5,6 @@
 # column of four cores: each core takes one 32-row block of a group of four,
 # its blocks as stored, and the x chunk of each block alongside it.
 import argparse
-import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -26,30 +24,13 @@ from air.api import bf16, f32, ui8  # noqa: E402
 R, RB, CB, BB, TOK = 4, 32, 256, 4736, 8
 # the bfp16 x chunk and the unpacked block
 SCRATCH = 32 * 72 + 4 * 32 * 72
-PREFILL_KERNELS = LLMS / "shared" / "fused_prefill" / "kernels"
 
 
 def compile_kernel():
-    peano = os.environ["PEANO_INSTALL_DIR"]
-    inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    subprocess.run(
-        [
-            f"{peano}/bin/clang++",
-            "-O2",
-            "-std=c++20",
-            "--target=aie2p-none-unknown-elf",
-            "-DNDEBUG",
-            "-D__AIE_API_AIE_ADF_HPP__",
-            "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
-            f"-I{inc}",
-            f"-I{PREFILL_KERNELS}",
-            "-c",
-            str(HERE.parent / "kernels" / "q4k_b8.cc"),
-            "-o",
-            "q4k_b8.o",
-        ],
-        check=True,
-    )
+    """q4k_b8.o in the current directory, from the generator (q4k_gen.py)"""
+    import q4k_gen
+
+    q4k_gen.kernel_object(".")
 
 
 def build_module(nrg, ncb):
