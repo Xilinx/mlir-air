@@ -1105,13 +1105,14 @@ void rs_untile(const uint16_t *c, int gnc, int rounds, int mg, int hr, int ty0,
 
 // out[rows[r0[j] + i], :n] += w[r0[j] + i] y_j[i, :n] for the t[j] rows of
 // each job j, y_j the row-split GEMM's tile-ordered output (rs_untile's c)
-// at c + coff[j] with mg[j] groups: in one parallel region over the output
+// at c + coff[j] with mg[j] groups, laid out for mgl[j] (>= mg[j]: a slot
+// of a run whose jobs' mg vary): in one parallel region over the output
 // rows, each adding its jobs' rows in job order (no races; the sums'
 // order fixed). nout: out's rows.
 void rs_scatter_n(float *out, int ldo, int nout, int n, const uint16_t *c,
                   int gnc, int rounds, int hr, int nj, const int64_t *coff,
-                  const int32_t *mg, const int32_t *t, const int64_t *r0,
-                  const int64_t *rows, const float *w) {
+                  const int32_t *mg, const int32_t *mgl, const int32_t *t,
+                  const int64_t *r0, const int64_t *rows, const float *w) {
   long tot = r0[nj - 1] + t[nj - 1];
   int *cnt = calloc(nout + 1, sizeof(int)), *pos = malloc(tot * sizeof(int));
   int *job = malloc(tot * sizeof(int));
@@ -1131,14 +1132,14 @@ void rs_scatter_n(float *out, int ldo, int nout, int n, const uint16_t *c,
     float *o = out + (long)r * ldo;
     for (int e = cnt[r]; e < cnt[r + 1]; e++) {
       const long q = pos[e];
-      const int j = job[q], i = (int)(q - r0[j]), m = mg[j];
+      const int j = job[q], i = (int)(q - r0[j]), m = mg[j], ml = mgl[j];
       const int ty = i / (16 * m), g = (i % (16 * m)) / 16, ii = i % 16;
       const float wi = w[q];
       for (int p = 0; p < gnc * rounds && p * 64 < n; p++) {
         const int rr = p / gnc, tx = p % gnc;
         const uint16_t *src =
             c + coff[j] +
-            ((((long)tx * rounds + rr) * m + g) * hr + ty) * 1024 + ii * 64;
+            ((((long)tx * rounds + rr) * ml + g) * hr + ty) * 1024 + ii * 64;
         const int wd = n - p * 64 < 64 ? n - p * 64 : 64;
         int k = 0;
 #ifdef __AVX512F__

@@ -47,9 +47,10 @@ from air_examples.llms.shared.fused_prefill.engine import (  # noqa: E402
     Engine,
     built_max_len,
 )
-from air_examples.llms.shared.moe.experts import Experts  # noqa: E402
+from air_examples.llms.shared.moe.experts import Experts, prefill_elf  # noqa: E402
 
 HOST_THREADS = 16
+SPEC = "air_examples.llms.qwen3_coder_30b_a3b_q4k.fused_spec"
 BB = D.Q4K_BYTES
 NCB_O = S.DQ // D.Q4K_COLS  # column blocks of the o projection
 
@@ -78,19 +79,10 @@ class Q3CPrefill(Engine):
     def __init__(self, build_dir, w, layers=None, we=None):
         H.build(build_dir, HOST_THREADS)
         max_len = built_max_len(build_dir, S.max_len)
-        super().__init__(build_dir, S.config(max_len), max_len)
-        # the routed experts' device, built into build_dir/experts by fused_build.py
-        self.xeng = Experts(Path(build_dir) / "experts", S.D_MODEL, S.I, HOST_THREADS)
-        self.w = w
-        self.layers = list(range(W.N_LAYERS)) if layers is None else list(layers)
-        inv = 1.0 / W.THETA ** (np.arange(0, W.DH, 2) / W.DH)
-        ang = np.arange(self.max_len)[:, None] * inv[None]
-        self.cs = np.ascontiguousarray(np.cos(ang), np.float32)
-        self.sn = np.ascontiguousarray(np.sin(ang), np.float32)
-        self.times = {}
-        self._load(we)
         from air_examples.llms.shared.fused_prefill.attn_o import AttnO
 
+        self.w = w
+        self.layers = list(range(W.N_LAYERS)) if layers is None else list(layers)
         self.attn_o = AttnO(
             Path(build_dir) / "attn_o_bfp16",
             S.D_MODEL,
@@ -101,6 +93,26 @@ class Q3CPrefill(Engine):
             W.THETA,
             lambda j: (w.norms(self.layers[j])[0], *w.attn(self.layers[j])),
         )
+        # the fused prefill device, the routed experts' (built into build_dir/experts by fused_build.py) and the
+        # attention kernel in one ELF on one hw_context
+        spec = SPEC if max_len == S.max_len else f"{SPEC}:{max_len}"
+        held = 1 if we == "stream" else len(self.layers)
+        self.elf = prefill_elf(
+            build_dir, spec, S.D_MODEL, S.I, held, MB.E, [self.attn_o.module()]
+        )
+        self.attn_o.elf = self.elf
+        super().__init__(build_dir, S.config(max_len), max_len, elf=self.elf)
+        self.xeng = Experts(
+            Path(build_dir) / "experts", S.D_MODEL, S.I, HOST_THREADS, elf=self.elf
+        )
+        inv = 1.0 / W.THETA ** (np.arange(0, W.DH, 2) / W.DH)
+        ang = np.arange(self.max_len)[:, None] * inv[None]
+        self.cs = np.ascontiguousarray(np.cos(ang), np.float32)
+        self.sn = np.ascontiguousarray(np.sin(ang), np.float32)
+        self.times = {}
+        self._load(we)
+        # nothing resident while the context idles (elf_ctx)
+        self.elf.park()
 
     def suspend(self):
         """The engines' contexts and the attention kernel's released (weights stay on the device)."""
@@ -167,6 +179,12 @@ class Q3CPrefill(Engine):
 
     def prefill(self, ids):
         """The prompt's hidden states after the last layer, float32 [n, D]."""
+        try:
+            return self._prefill(ids)
+        finally:
+            self.elf.park()  # nothing resident while the context idles (elf_ctx)
+
+    def _prefill(self, ids):
         self.resume()
         ids = [int(t) for t in np.asarray(ids).reshape(-1)]
         n = len(ids)

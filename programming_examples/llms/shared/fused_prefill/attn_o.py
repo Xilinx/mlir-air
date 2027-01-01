@@ -36,11 +36,17 @@ class AttnO:
     ROWS tokens. weights(L) gives layer L's (input norm, q [heads * dh][d], k, v, o
     [d][heads * dh], q_norm, k_norm) as the model stores them (y = W x)."""
 
-    def __init__(self, cache_dir, d, heads, kv_heads, dh, eps, theta, weights):
+    def __init__(
+        self, cache_dir, d, heads, kv_heads, dh, eps, theta, weights, elf=None
+    ):
+        """elf: the model's prefill ELF (elf_ctx.ElfCtx) with this kernel's func (module()) in it: the kernel runs
+        there, after the ELF's resident device is torn down (its segments configure themselves and end torn down).
+        """
         from air_examples.llms.shared.infra.cache import KernelCache
         from llama32_1b_prefill import _bfp16_layer, _compile_bfp16_layer
         from llama32_1b_weights import LlamaConfig
 
+        self.elf = elf
         c = self.config = LlamaConfig()
         c.emb_dim, c.n_heads, c.n_kv_heads, c.head_dim = d, heads, kv_heads, dh
         c.hidden_dim = None  # no dense FFN: attn_o_bfp16
@@ -67,6 +73,7 @@ class AttnO:
                     _compile_bfp16_layer(self.cache, c, S, "norm", name, eps)
                     self.cache._save_manifest()
                 self.buckets[S] = (name, shapes)
+        self.build_dir, self.eps = build, eps
         # layer -> {index: (shape, dtype)} of its args written to its device buffers
         self.static = {}
         self.args = {}  # (rows, layer) -> the kernel's args
@@ -74,6 +81,24 @@ class AttnO:
         self.x = {}
         # layer -> (its K | V blocks, rows, prompt length) of the last run
         self.kvb = {}
+
+    def module(self):
+        """The kernel's module, for the prefill ELF (build.build_elf), with the directory of the objects its cores link
+        and the aircc options it is built with beyond the ELF's."""
+        from llama32_1b_prefill import _bfp16_backend, _bfp16_layer_config
+        from air_examples.llms.shared.builders.attn_o_bfp16 import build_attn_o_bfp16
+        from air_examples.llms.shared.builders.bfp16_parts import kernel_objects
+
+        q, o = self.buckets[ROWS][1]
+        c = _bfp16_layer_config(self.config)
+        with _cwd(self.build_dir):
+            kernel_objects(c.emb_dim, o.tiles | q.tiles)
+            mod = build_attn_o_bfp16(
+                ROWS, c.emb_dim, c.n_heads, c.n_kv_heads, c.head_dim, "norm", self.eps
+            )
+        opts = _bfp16_backend("layer")
+        opts = {k: opts[k] for k in ("runtime_loop_tiling_sizes", "omit_pingpong")}
+        return str(mod), self.build_dir, opts
 
     def suspend(self):
         """Release the kernel's hardware context (its weights stay on the device): the decode runs faster with
@@ -138,6 +163,10 @@ class AttnO:
             self.x[S] = np.zeros((S, d), bfloat16)
         H.f32_to_bf16(np.ascontiguousarray(x, np.float32), self.x[S][:n])
         a[0] = self.x[S]
+        if self.elf is not None:
+            if name not in self.cache._loaded:
+                self.cache.adopt(name, self.elf.dev, self.elf.kernel("layer"))
+            self.elf.free()
         r = _bfp16_attn_call(self.cache, a, L, name)
         static = A.STATIC | {A.PRM}
         if (

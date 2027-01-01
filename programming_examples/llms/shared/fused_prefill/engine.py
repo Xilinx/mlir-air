@@ -24,6 +24,7 @@ from . import device as D
 from . import hostops as H
 from . import packing as P
 from . import txn_batch as TB
+from .elf_ctx import Prog
 
 TO, FROM = (
     xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE,
@@ -110,7 +111,9 @@ def expert_slack(dn):
 
 
 class Engine:
-    def __init__(self, build_dir, cfg, max_len=2048):
+    def __init__(self, build_dir, cfg, max_len=2048, elf=None):
+        """elf: the prefill ELF (elf_ctx.ElfCtx) holding this device, which
+        then runs there instead of on its xclbin's hw_context."""
         self.dir = Path(build_dir)
         self.cfg = cfg
         self.man = json.loads((self.dir / "manifest.json").read_text())
@@ -140,9 +143,13 @@ class Engine:
         self.nargs = 3 + 3 * len(cfg.attn)
         H.load(str(self.dir))
         self.dev = xrt.device(0)
-        self.fp = Ctx(self.dev, self.dir / "fused_prefill.xclbin")
-        # every op's runtime sequence of the device, as C++ that builds its insts
-        self.txn = TxnBuilder(str(self.dir / "fused_prefill.txn.h"))
+        if elf is not None:
+            self.fp, self.txn = elf, None
+        else:
+            self.fp = Ctx(self.dev, self.dir / "fused_prefill.xclbin")
+            # every op's runtime sequence of the device, as C++ that builds its
+            # insts
+            self.txn = TxnBuilder(str(self.dir / "fused_prefill.txn.h"))
         self.dev_t, self.by_op = 0.0, {}
         self.suspended = False
         self.dummy = [self.fp.bo(4096, i) for i in range(self.nargs)]
@@ -154,7 +161,10 @@ class Engine:
     # ---- device plumbing ----
 
     def _insts(self, name, *args):
-        """The insts of op `name`'s runtime sequence, for its run-time args."""
+        """The insts of op `name`'s runtime sequence, for its run-time args (on
+        the prefill ELF: its func and the args, elf_ctx.Prog)."""
+        if self.txn is None:
+            return Prog(name, args)
         return np.asarray(self.txn(f"seg_{name}", *args), np.uint32)
 
     def _go(self, run, tag, out):
