@@ -866,7 +866,7 @@ def function(name, pro, body=None, trips=0, epi=(), args=None, key=KEY, rnd=True
     csr = [r for r in ["r%d" % i for i in range(8, 16)] + ["p6", "p7"] if r in used]
     frame = max(frame, (4 * len(csr) + 63) // 64 * 64)
     out = [
-        "\t.text",
+        "\t.section .text." + name + ',"ax",@progbits',
         "\t.p2align 4",
         "\t.globl " + name,
         "\t.type " + name + ",@function",

@@ -8,6 +8,8 @@ import sys
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import attn_gen as A  # noqa: E402
@@ -87,6 +89,13 @@ class Glue(unittest.TestCase):
 
     def test_draft_attn(self):
         self.assertEqual(A.sim_dra_small(), [])
+
+    def test_draft_pre(self):
+        self.assertEqual(list(A.sim_pre_blob(0, 1, A.DP_BSTR)), [])
+        for seed, j in ((0, 1), (1, 0)):
+            with self.subTest(seed=seed, j=j):
+                kn, qb = A.sim_dpre_head(seed, j)
+                self.assertEqual((list(kn), list(qb)), ([], []))
 
     def test_layers24_attn(self):
         self.assertEqual(A.sim_a24_small(), [])
@@ -174,7 +183,14 @@ class Rules(unittest.TestCase):
 
     def test_branches_test_a_written_register(self):
         # a raw jz / jnz names its register as text: the ops before it must write that register
-        for f in A.FUNCS + A.A16_FUNCS + A.PRE_FUNCS + A.DRA_FUNCS + A.LA_FUNCS:
+        for f in (
+            A.FUNCS
+            + A.A16_FUNCS
+            + A.PRE_FUNCS
+            + A.DRA_FUNCS
+            + A.LA_FUNCS
+            + A.DPRE_FUNCS
+        ):
             written = set()
             for it in A.items_of(f):
                 if isinstance(it, list):
@@ -182,6 +198,29 @@ class Rules(unittest.TestCase):
                 elif isinstance(it, str) and it.startswith(("jz ", "jnz ")):
                     with self.subTest(f=f, branch=it):
                         self.assertIn(it.split()[1].rstrip(","), written)
+
+    def test_reader_issues_after_its_writer(self):
+        # vadd.f reads its accumulators late: it would fit a cycle before the vmov that writes one, which in order
+        # cannot feed it
+        ops = [
+            P.vbcst32("x0", "r3"),
+            A.sm_gen.vmov_bm("bmll0", "x0"),
+            P.vfadd("add", "dm1", "dm0", "dm2", "r1"),
+        ]
+        A.sm_gen.schedule(ops)
+        self.assertGreaterEqual(ops[2].T, ops[1].T)
+
+    def test_configuration_guard(self):
+        mem = np.zeros(1 << 12, np.uint8)
+        with self.assertRaises(AssertionError):
+            A.run_items(
+                A.AttnSim(mem, dict(r1=5)),
+                A.sm_gen.schedule([P.vfadd("add", "dm1", "dm0", "dm2", "r1")]),
+            )
+        A.run_items(
+            A.AttnSim(mem, dict(r1=60)),
+            A.sm_gen.schedule([P.vfadd("add", "dm1", "dm0", "dm2", "r1")]),
+        )
 
     def test_vsel16_is_not_a_scalar_select(self):
         self.assertEqual(A.vsel16("x0", "x1", "x2", "r18").sem[0], "vsel16")

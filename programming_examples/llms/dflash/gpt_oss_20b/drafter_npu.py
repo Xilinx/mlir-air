@@ -5,7 +5,7 @@ Drafter, same interface).
 
 Per layer three dispatches of persistent, bound runs (verify_b8's way):
   draft_attn  attn16's program with the drafter's cores: QKV (Q4_1) -> pre
-              core (kernels/draft_pre.cc: + bias, q_norm / k_norm per head,
+              core (attn_gen.py's draft_pre.o: + bias, q_norm / k_norm per head,
               RoPE at P + t, 1/8) -> the 8 rows' K/V into the drafter's
               device cache at P .. P + 7 -> NON-causal attention over keys 0
               .. P + 7, no sinks (attn_gen.py's draft_attn.o) -> O (no bias)
@@ -51,7 +51,7 @@ CAP, CAPB = A.CAP, A.CAPB
 CW, YW, QB, KN, UNIT = A.CW, A.YW, A.QB, A.KN, A.UNIT
 NPIECE, RING = A.NPIECE, A.RING
 LAYERS, FFN = PD.LAYERS, PD.FFN
-STP = 3392  # the pre core's st (draft_pre.cc)
+STP = 3392  # the pre core's st (attn_gen.DP_*)
 SINK = -30000.0  # disables the sinks: e^(sink - m) underflows
 BUILD = M.BUILD / "drafter"
 HEAD_ROOT = str(M.BUILD / "verify_b8")
@@ -65,35 +65,13 @@ BL_N = 4 * UNIT * 2
 
 
 def compile_kernels():
-    """q41_b8.o, draft_pre.o, draft_attn.o in the current directory."""
-    import subprocess
-
+    """q41_b8.o, draft_pre.o, draft_attn.o in the current directory, from their generators."""
     import attn_gen
     from q41_b8 import compile_kernel
 
     compile_kernel()
     attn_gen.kernel_object(".", "draft_attn", attn_gen.DRA_FUNCS)
-    peano = os.environ["PEANO_INSTALL_DIR"]
-    inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    subprocess.run(
-        [
-            f"{peano}/bin/clang++",
-            "-O2",
-            "-std=c++20",
-            "--target=aie2p-none-unknown-elf",
-            "-DNDEBUG",
-            "-D__AIE_API_AIE_ADF_HPP__",
-            "-Wno-deprecated-declarations",
-            "-Wno-unused-function",
-            f"-I{inc}",
-            f"-I{HERE / 'kernels'}",
-            "-c",
-            str(HERE / "kernels" / "draft_pre.cc"),
-            "-o",
-            "draft_pre.o",
-        ],
-        check=True,
-    )
+    attn_gen.kernel_object(".", "draft_pre", attn_gen.DPRE_FUNCS)
 
 
 def build_attn():

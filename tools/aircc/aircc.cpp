@@ -1524,7 +1524,7 @@ static LogicalResult runAieCompilation() {
     return failure();
   bool keptConfiguration = false;
   npuModule->walk([&](xilinx::AIEX::ConfigureOp configure) {
-    keptConfiguration |= configure->hasAttr("keep");
+    keptConfiguration |= configure.getKeep();
   });
   if (failed(writeHostSidecars(npuModule.get())))
     return failure();
