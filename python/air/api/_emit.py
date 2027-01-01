@@ -112,6 +112,10 @@ _FLOAT_UNARY_OPS = {
 # carry fastmath<afn>, which permits the approximation.
 _AFN_UNARY_OPS = {"npu3": ("tanh", "exp", "exp2", "rsqrt")}
 
+# Targets whose float divisions carry fastmath<afn>, which lets the lowering use
+# the approximate reciprocal instruction for 1.0 / x.
+_AFN_DIVISION = ("npu3",)
+
 # Transcendental widths for targets whose lowering is not the AIE2 one.
 # npu3's approximate forms take a fixed width.
 _TRANSCENDENTAL_WIDTH = {"npu3": 32}
@@ -2344,7 +2348,13 @@ def _eval(node, ivs, region, regions, vectorized, load, reads=None):
                 f"elementwise operator '{node.op}' is not supported for dtype "
                 f"{'float' if ops is _FLOAT_OPS else 'integer'}"
             )
-        return _result(_rounded(op(recur(node.args[0]), recur(node.args[1]))))
+        kwargs = {}
+        if node.op == "div" and ops is _FLOAT_OPS:
+            from ._trace import current_target
+
+            if current_target() in _AFN_DIVISION:
+                kwargs["fastmath"] = Attribute.parse("#arith.fastmath<afn>")
+        return _result(_rounded(op(recur(node.args[0]), recur(node.args[1]), **kwargs)))
 
     if node.kind == "reduce":
         # Reached only when a reduction is *nested*: emit_elementwise dispatches
