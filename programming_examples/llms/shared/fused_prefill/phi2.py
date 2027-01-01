@@ -60,6 +60,15 @@ def place(a, h0, dh):
         a[i, :, :o] = 0
 
 
+def unplace(a, h0, dh):
+    """place's inverse: each head back to column 0 of its slot."""
+    off = ((h0 + np.arange(a.shape[0])) * dh) % 32
+    for o in np.unique(off[off > 0]):
+        i = np.flatnonzero(off == o)
+        a[i, :, :dh] = a[i, :, o : o + dh].copy()
+        a[i, :, dh:] = 0
+
+
 def _f32(a):
     return np.ascontiguousarray(a, np.float32)
 

@@ -406,6 +406,71 @@ static void rms_cols(uint16_t *row, int n, const float *bias, const float *w,
     row[j] = f2bf(v[j] * inv * w[j]);
 }
 
+// The attention's K and V^T of rows R + r, r in [0, t), from bf16 k_out /
+// v_out ([t, nkv dh]) into kvp [nkv][nb][K | V^T][OP B] (qkv_post_fa's
+// layout), K less kshift when given; the rest of the rows' 64-row blocks
+// zero. R is a multiple of 8 (V^T groups 8 keys).
+void fa_pack_kv(const uint16_t *k_out, const uint16_t *v_out, int R, int t,
+                int nkv, int dh, const float *kshift, int nb, uint8_t *kvp) {
+  const int nr = (t + 63) / 64 * 64, ng = dh / 8;
+  const long OP = 64L * dh * 9 / 8;
+  // K
+#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
+  for (int r = 0; r < nr; r++) {
+    const int row = R + r, b = row / 64, rr = row % 64;
+    uint16_t kr[nkv * dh];
+    for (int i = 0; i < nkv * dh; i++) {
+      uint16_t k = r < t ? k_out[(long)r * nkv * dh + i] : 0;
+      kr[i] = kshift && r < t ? f2bf(bf_f(k) - kshift[i]) : k;
+    }
+#ifdef __AVX512F__
+    float kf[nkv * dh];
+    for (int i = 0; i < nkv * dh; i++)
+      kf[i] = bf_f(kr[i]);
+    for (int h = 0; h < nkv; h++)
+      bfp_row_avx512(kf + h * dh, ng,
+                     kvp + (h * (long)nb + b) * 2 * OP + fa_off(rr, 0, ng, 0),
+                     144);
+#else
+    for (int h = 0; h < nkv; h++)
+      for (int k1 = 0; k1 < ng; k1++)
+        bfp_group(kr + h * dh + 8 * k1, 1,
+                  kvp + (h * (long)nb + b) * 2 * OP + fa_off(rr, k1, ng, 0));
+#endif
+  }
+  // V^T: a group is 8 keys of one column, so 8 rows at a time
+#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
+  for (int r8 = 0; r8 < nr; r8 += 8) {
+    const int row = R + r8, b = row / 64, k1 = row % 64 / 8;
+    for (int h = 0; h < nkv; h++) {
+      uint8_t *vd = kvp + ((h * (long)nb + b) * 2 + 1) * OP;
+#ifdef __AVX512F__
+      // 8 columns' groups (8 keys each) are one 72-byte tile: the 8 rows
+      // transposed, then bfp_row_avx512 over the 8 groups, 9 bytes apart
+      for (int d0 = 0; d0 < dh; d0 += 8) {
+        float blk[64];
+        for (int c = 0; c < 8; c++)
+          for (int i = 0; i < 8; i++)
+            blk[c * 8 + i] =
+                r8 + i < t
+                    ? bf_f(v_out[(long)(r8 + i) * nkv * dh + h * dh + d0 + c])
+                    : 0.f;
+        bfp_row_avx512(blk, 8, vd + d0 / 64 * 4608 + fa_off(d0 % 64, k1, 8, 0),
+                       9);
+      }
+#else
+      for (int d = 0; d < dh; d++) {
+        uint16_t col[8];
+        for (int i = 0; i < 8; i++)
+          col[i] =
+              r8 + i < t ? v_out[(long)(r8 + i) * nkv * dh + h * dh + d] : 0;
+        bfp_group(col, 1, vd + d / 64 * 4608 + fa_off(d % 64, k1, 8, 0));
+      }
+#endif
+    }
+  }
+}
+
 // qkv_post for flash_attn_bfp16: the chunk's rows (rows r0 + r of the nk C
 // buffers, psum_run's, rows R + r of the prompt, [0, t); the rest of the
 // chunk's 64-row blocks zero) summed into qg (w columns: q at 0, k at kc, v
@@ -497,61 +562,9 @@ void qkv_post_fa(const float *acc, const uint16_t *const *srcs, int nk, long mp,
       kshift[i] = fabsf(mean) > dev ? mean : 0.f;
     }
   }
-  // K, from k_out once the chunk's keys (and so kshift) are known
-#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
-  for (int r = 0; r < nr; r++) {
-    const int row = R + r, b = row / 64, rr = row % 64;
-    uint16_t kr[nkv * dh];
-    for (int i = 0; i < nkv * dh; i++) {
-      uint16_t k = r < t ? k_out[(long)r * nkv * dh + i] : 0;
-      kr[i] = kshift && r < t ? f2bf(bf_f(k) - kshift[i]) : k;
-    }
-#ifdef __AVX512F__
-    float kf[nkv * dh];
-    for (int i = 0; i < nkv * dh; i++)
-      kf[i] = bf_f(kr[i]);
-    for (int h = 0; h < nkv; h++)
-      bfp_row_avx512(kf + h * dh, ng,
-                     kvp + (h * (long)nb + b) * 2 * OP + fa_off(rr, 0, ng, 0),
-                     144);
-#else
-    for (int h = 0; h < nkv; h++)
-      for (int k1 = 0; k1 < ng; k1++)
-        bfp_group(kr + h * dh + 8 * k1, 1,
-                  kvp + (h * (long)nb + b) * 2 * OP + fa_off(rr, k1, ng, 0));
-#endif
-  }
-  // V^T: a group is 8 keys of one column, so 8 rows at a time
-#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
-  for (int r8 = 0; r8 < nr; r8 += 8) {
-    const int row = R + r8, b = row / 64, k1 = row % 64 / 8;
-    for (int h = 0; h < nkv; h++) {
-      uint8_t *vd = kvp + ((h * (long)nb + b) * 2 + 1) * OP;
-#ifdef __AVX512F__
-      // 8 columns' groups (8 keys each) are one 72-byte tile: the 8 rows
-      // transposed, then bfp_row_avx512 over the 8 groups, 9 bytes apart
-      for (int d0 = 0; d0 < dh; d0 += 8) {
-        float blk[64];
-        for (int c = 0; c < 8; c++)
-          for (int i = 0; i < 8; i++)
-            blk[c * 8 + i] =
-                r8 + i < t
-                    ? bf_f(v_out[(long)(r8 + i) * nkv * dh + h * dh + d0 + c])
-                    : 0.f;
-        bfp_row_avx512(blk, 8, vd + d0 / 64 * 4608 + fa_off(d0 % 64, k1, 8, 0),
-                       9);
-      }
-#else
-      for (int d = 0; d < dh; d++) {
-        uint16_t col[8];
-        for (int i = 0; i < 8; i++)
-          col[i] =
-              r8 + i < t ? v_out[(long)(r8 + i) * nkv * dh + h * dh + d] : 0;
-        bfp_group(col, 1, vd + d / 64 * 4608 + fa_off(d % 64, k1, 8, 0));
-      }
-#endif
-    }
-  }
+  // K and V^T, from k_out and v_out once the chunk's keys (and so kshift)
+  // are known
+  fa_pack_kv(k_out, v_out, R, t, nkv, dh, kshift, nb, kvp);
 }
 
 // flash_attn_bfp16's output pa ([nb][nq][dh / 64][4608 B], the O GEMM's

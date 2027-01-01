@@ -367,6 +367,11 @@ class FaAttn:
         b0, b1, OP = r0 // 64, -(-r1 // 64), self.op
         for h in range(self.desc.heads):
             self.bos[0].sync(TO, (b1 - b0) * OP, (h * self.nb + b0) * OP)
+        self.sync_kv(j, r0, r1)
+
+    def sync_kv(self, j, r0, r1):
+        """Layer j's kvp's 64-row blocks of rows [r0, r1) to the device."""
+        b0, b1, OP = r0 // 64, -(-r1 // 64), self.op
         for h in range(self.desc.kv_heads):
             self.kv_bos[j].sync(TO, (b1 - b0) * 2 * OP, (h * self.nb + b0) * 2 * OP)
 

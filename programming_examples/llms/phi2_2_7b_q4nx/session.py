@@ -16,7 +16,12 @@ import numpy as np
 from ml_dtypes import bfloat16
 from .common import REVISION, save_json, file_hash
 from .build import decode_module
-from ..shared.deployment_runtime import FusedPrefillSession, read_bf16, load_cache
+from ..shared.deployment_runtime import (
+    FusedPrefillSession,
+    RegionKV,
+    load_cache,
+    read_bf16,
+)
 
 
 def rope_lut(capacity):
@@ -28,7 +33,9 @@ def rope_lut(capacity):
 MODEL = "phi2_2_7b_q4nx"
 
 
-class FusedDecode:
+class FusedDecode(RegionKV):
+    layers = 32
+
     def __init__(self, artifacts, weights, lut, capacity=1024):
         import pyxrt as xrt
         from air_examples.fused_decode.decode_insts_gen import DecodeInstsGen
@@ -77,22 +84,6 @@ class FusedDecode:
         self.bos[2].write(rms.view(np.int16), 0)
         self.bos[2].sync(self.to)
         self.submissions = 0
-
-    def seed_kv(self, keys, values, length):
-        fd = self.fd
-        rw, ng = fd.REGION_W, fd.NGRP
-        stride = self.capacity * rw
-        kv = np.zeros((32, self.capacity * fd.KVSZ_TOK), bfloat16)
-        for layer in range(32):
-            for group in range(ng):
-                kv[layer, group * stride : group * stride + length * rw] = keys[
-                    layer, :length, group * rw : (group + 1) * rw
-                ].ravel()
-                kv[
-                    layer, (ng + group) * stride : (ng + group) * stride + length * rw
-                ] = values[layer, :length, group * rw : (group + 1) * rw].ravel()
-        self.bos[4].write(kv.view(np.int16).ravel(), 0)
-        self.bos[4].sync(self.to)
 
     def step(self, token, pos):
         from air_examples.fused_decode.decode_staircase import patch_insts
@@ -188,15 +179,8 @@ class PhiSession(FusedPrefillSession):
         self.head_submissions += 1
         return np.concatenate([ret[i] for i in outs]).astype(np.float32)
 
-    def decode_step(self, input_token, current_pos):
-        self.finish_prefill()
-        if self.closed or self.position is None or current_pos != self.position:
-            raise ValueError("decode position does not match active request")
-        if not 0 <= input_token < self.vocab or not 0 <= current_pos < self.capacity:
-            raise ValueError("decode token/position out of bounds")
-        logits = self.head(self.decode.step(input_token, current_pos))
-        self.position += 1
-        return logits
+    def decode_logits(self, input_token, current_pos):
+        return self.head(self.decode.step(input_token, current_pos))
 
     def synchronize(self):
         # Every submit waits and reads back before returning logits.
