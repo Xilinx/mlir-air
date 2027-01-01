@@ -175,6 +175,16 @@ class Functions(unittest.TestCase):
                     self.assertEqual(text[n - 1], ".p2align 4", line)
 
 
+class Immediates(unittest.TestCase):
+    def test_add_immediate_range(self):
+        # the assembler wraps an add immediate past 7 bits to its low bits without an error
+        for imm in (-64, 0, 63):
+            P.addi("r1", "r1", imm)
+        for imm in (-65, 64, 256):
+            with self.assertRaises(AssertionError):
+                P.addi("r1", "r1", imm)
+
+
 class DeviceAdd(unittest.TestCase):
     """vadd.f / vsub.f round both addends to the larger one's grid before adding: at a tie this differs from
     IEEE (0x3f40017d + 0xb3000000 keeps 0x3f40017d), and the simulator and the model must add as the device

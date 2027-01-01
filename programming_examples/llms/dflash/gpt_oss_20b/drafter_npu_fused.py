@@ -21,7 +21,7 @@ Tile map (layers24's)
   pair p        pre core (p, 4) (attn_gen.py's draft_pre.o: bias, q/k norm, RoPE)
                 and attention cores (p, 2|3) (attn_gen.py's draft_attn.o:
                 non-causal, no sinks), the new rows into the cache tail
-  (0, 5) (1, 5) residual cores (layers24_res.cc, unchanged): h float32 across
+  (0, 5) (1, 5) residual cores (layers24_gen.py's layers24_res.o): h float32 across
                 waves, RMSNorm 1 and 2 rows, + bo, + the 4 columns' partials
                 (exact integer sums, so the order they arrive in does not
                 change h)
@@ -51,6 +51,7 @@ import attn16 as A  # noqa: E402
 import verify_b8 as V  # noqa: E402
 import prepare_draft as PD  # noqa: E402
 import drafter_npu as DN  # noqa: E402
+import layers24_gen  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i32, ui8  # noqa: E402
 from air.api._index import coerce_index  # noqa: E402
@@ -91,9 +92,10 @@ def compile_kernels():
     attn_gen.kernel_object(".", "draft_attn", attn_gen.DRA_FUNCS)
     attn_gen.kernel_object(".", "draft_pre", attn_gen.DPRE_FUNCS)
     layers24_gen.kernel_object(".")
+    layers24_gen.kernel_object(".", "layers24_res", layers24_gen.RES_FUNCS)
     peano = os.environ["PEANO_INSTALL_DIR"]
     inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    for name in ("draft_array", "layers24_res"):
+    for name in ("draft_array",):
         subprocess.run(
             [
                 f"{peano}/bin/clang++",
@@ -139,9 +141,9 @@ def build_module(nl):
     res_n1, res_rstd = k_("res_n1", RS), k_("res_rstd", RS)
     res_x1, res_x2 = k_("res_x1", RS, [i32]), k_("res_x2", RS, [i32])
     res_bo, res_n2 = k_("res_bo", RS, [i32]), k_("res_n2", RS, [i32])
-    res_gadd = k_("res_gadd", RS, [i32, i32, i32])
+    res_gadd = k_("res_gadd", RS, [i32])
     res_grid, res_ungrid = k_("res_grid", RS), k_("res_ungrid", RS)
-    res_fwd, res_gaddc = k_("res_fwd", RS), k_("res_gaddc", RS, [i32, i32])
+    res_fwd, res_gaddc = k_("res_fwd", RS), k_("res_gaddc", RS, [i32])
     pl_tiles = k_("pl24_tiles", PL)
     a_setup = k_("dra_setup", AT, [i32])
     a_init, a_tail, a_mark = k_("dra_init", AT), k_("dra_tail", AT), k_("dra_mark", AT)
@@ -295,20 +297,20 @@ def build_module(nl):
                             cnt = air.alloc([16], i32, scope=p)
                             gs = air.alloc([4 * (D // 32)], f32, scope=p)
 
-                            def partials(n, nrg):
+                            def partials(n):
                                 # the columns' partials arrive in any
                                 # order: added as integers on a grid, exactly
                                 res_grid(hh, gs)
                                 with air.ops.branch(tx == 0) as a_:
                                     for k in air.sequential(0, n):
                                         yr.get(yp)
-                                        res_gadd(yp, hh, gs, k, 0, nrg)
+                                        res_gadd(yp, hh, gs, k)
                                         res_fwd(yp, cb)
                                         rcasc.put(cb, indices=[0])
                                 with a_.otherwise():
                                     for k in air.sequential(0, n):
                                         rcasc.get(cr, indices=[0])
-                                        res_gaddc(cr, hh, gs, k, nrg)
+                                        res_gaddc(cr, hh, gs, k)
                                 res_ungrid(hh, gs)
 
                             res_init(cnt, lay)
@@ -328,12 +330,12 @@ def build_module(nl):
                             for k in air.sequential(0, 6):
                                 prm.get(stg, indices=[tx])
                                 res_n2(stg, n2, k)
-                            partials(4 * 4 * 24, 24)
+                            partials(4 * 4 * layers24_gen.GADD_NRG)
                             res_rstd(hh, cnt)
                             for k in air.sequential(0, NCB):
                                 res_x2(hh, n2, cnt, xr, k)
                                 x_row.put(xr, indices=[tx])
-                            partials(4 * 4 * 24, 24)
+                            partials(4 * 4 * layers24_gen.GADD_NRG)
                             h_o.put(hh, indices=[tx])
 
                     # ================= tile maker

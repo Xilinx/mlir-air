@@ -41,6 +41,7 @@ sys.path.insert(0, str(HERE / "kernel_tests"))
 
 import model_b8 as M  # noqa: E402
 import attn16 as A  # noqa: E402
+import layers24_gen  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i32, ui8  # noqa: E402
 from air.api._index import coerce_index  # noqa: E402
@@ -79,9 +80,10 @@ def compile_kernels():
     attn_gen.kernel_object(".", "attn16pre", attn_gen.PRE_FUNCS)
     attn_gen.kernel_object(".", "layers24_attn", attn_gen.LA_FUNCS)
     layers24_gen.kernel_object(".")
+    layers24_gen.kernel_object(".", "layers24_res", layers24_gen.RES_FUNCS)
     peano = os.environ["PEANO_INSTALL_DIR"]
     inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    for name in ("layers24_array", "layers24_res"):
+    for name in ("layers24_array",):
         subprocess.run(
             [
                 f"{peano}/bin/clang++",
@@ -130,7 +132,7 @@ def build_module(nl):
         k_("res_x2", RS, [i32]),
     )
     res_bo, res_n2 = k_("res_bo", RS, [i32]), k_("res_n2", RS, [i32])
-    res_gadd = k_("res_gadd", RS, [i32, i32, i32])
+    res_gadd = k_("res_gadd", RS, [i32])
     res_grid, res_ungrid = k_("res_grid", RS), k_("res_ungrid", RS)
     res_lg0, res_lg, res_lgout = (
         k_("res_lg0", RS),
@@ -138,7 +140,7 @@ def build_module(nl):
         k_("res_lgout", RS),
     )
     res_plan = k_("res_plan", RS)
-    res_fwd, res_gaddc = k_("res_fwd", RS), k_("res_gaddc", RS, [i32, i32])
+    res_fwd, res_gaddc = k_("res_fwd", RS), k_("res_gaddc", RS, [i32])
     res_tfwd, res_tget = k_("res_tfwd", RS), k_("res_tget", RS)
     pl_tiles, pl_hqkv, pl_hcopy = (
         k_("pl24_tiles", PL),
@@ -332,20 +334,20 @@ def build_module(nl):
                             lg = air.alloc([128], f32, scope=p)
                             cnt = air.alloc([16], i32, scope=p)
 
-                            def partials(n, nrg):
+                            def partials(n):
                                 # the columns' partials arrive in completion
                                 # order: added as integers on a grid, exactly
                                 res_grid(hh, gs)
                                 with air.ops.branch(tx == 0) as a_:
                                     for k in air.sequential(0, n):
                                         yr.get(yp)
-                                        res_gadd(yp, hh, gs, k, 0, nrg)
+                                        res_gadd(yp, hh, gs, k)
                                         res_fwd(yp, cb)
                                         rcasc.put(cb, indices=[0])
                                 with a_.otherwise():
                                     for k in air.sequential(0, n):
                                         rcasc.get(cr, indices=[0])
-                                        res_gaddc(cr, hh, gs, k, nrg)
+                                        res_gaddc(cr, hh, gs, k)
                                 res_ungrid(hh, gs)
 
                             res_init(cnt, lay)
@@ -365,7 +367,7 @@ def build_module(nl):
                             for k in air.sequential(0, 6):
                                 prm.get(stg, indices=[tx])
                                 res_n2(stg, n2, k)
-                            partials(4 * 4 * 24, 24)
+                            partials(4 * 4 * layers24_gen.GADD_NRG)
                             res_rstd(hh, cnt)
                             res_lg0(n2, lg)
                             for k in air.sequential(0, 180):
@@ -385,7 +387,7 @@ def build_module(nl):
                                 for k in air.sequential(0, NCB):
                                     res_x2(hh, n2, cnt, xr, k)
                                     x_row.put(xr, indices=[tx])
-                            partials(4 * 4 * 24, 24)
+                            partials(4 * 4 * layers24_gen.GADD_NRG)
                             h_o.put(hh, indices=[tx])
 
                     # ================= planner

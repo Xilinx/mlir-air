@@ -53,7 +53,7 @@ CHUNK = (CB // 8) * TOK * 9  # one column block of 8 rows as bfp16 tiles: 1152 B
 CHUNK2 = 2 * CHUNK  # the same in two limbs, hi then lo
 BFP_SHIFT = 6  # a mantissa is value * 2^(BFP_SHIFT - exponent)
 # The residual cores add the columns' partials as int32 multiples of a grid
-# (kernels/layers24_res.cc, residual_sum); a term too large for it makes h NaN.
+# (layers24_gen.py, residual_sum); a term too large for it makes h NaN.
 SUM_OVERFLOW = "a residual sum term was too large for its grid: h is NaN"
 
 
@@ -231,7 +231,7 @@ def _bits_f32(b):
 
 
 def sum_grid(h):
-    """layers24_res.cc res_grid: G's exponent field per dim of h [rows, D]
+    """layers24_gen.py res_grid: G's exponent field per dim of h [rows, D]
     (2^-16 of each 8 dims' largest value, no finer than 2^-24 of the row's)."""
     h = np.abs(np.asarray(h, np.float32))
     e_of = lambda a: (_f32_bits(a) >> 23) & 0xFF
@@ -242,7 +242,7 @@ def sum_grid(h):
 
 
 def to_sum_grid(v, ge):
-    """layers24_res.cc to_grid: v as int64 multiples of 2^(ge - 127) using
+    """layers24_gen.py to_grid: v as int64 multiples of 2^(ge - 127) using
     float32 adds as the core does; None where a term is out of range."""
     v = np.asarray(v, np.float32)
     mb = ((ge + 23) << 23) | 0x400000
@@ -257,7 +257,7 @@ def to_sum_grid(v, ge):
 
 
 def from_sum_grid(n, ge):
-    """layers24_res.cc from_grid: back to float32, NaN for an out-of-range term."""
+    """layers24_gen.py from_grid: back to float32, NaN for an out-of-range term."""
     mb = ((ge + 23) << 23) | 0x400000
     m2b = mb + (SUM_SPLIT << 23)
     bad = n == np.iinfo(np.int64).min

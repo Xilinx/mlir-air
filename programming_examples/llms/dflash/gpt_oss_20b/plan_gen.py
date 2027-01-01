@@ -410,6 +410,38 @@ for _k, _v in {
         [],
         None,
     ),
+    "VBAND": (
+        "II_VBAND",
+        "mv",
+        {"d": 2, "s1": 1, "s2": 1},
+        {"d": "MV_Bypass", "s1": "MV_Bypass", "s2": "MV_Bypass"},
+        [],
+        None,
+    ),
+    "VMIN_GE_32_vaddSign1": (
+        "II_VMIN_GE_32_vaddSign1",
+        "mv",
+        {"d": 2, "cmp": 2, "s1": 1, "s2": 1, "vaddSign1": 1},
+        {"d": "MV_Bypass", "cmp": "NoBypass", "s1": "MV_Bypass", "s2": "MV_Bypass"},
+        [("L_WM_PORT", 1)],
+        None,
+    ),
+    "VSHIFT": (
+        "II_VSHIFT",
+        "mv",
+        {"d": 2, "s1": 1, "s2": 1, "shift": 1},
+        {"d": "MV_Bypass", "s1": "MV_Bypass", "s2": "MV_Bypass", "shift": "NoBypass"},
+        [("L_RM_PORT", 0)],
+        None,
+    ),
+    "VEXTBCST_32_vec_extract_broadcast_imm": (
+        "II_VEXTBCST_32_vec_extract_broadcast_imm",
+        "mv",
+        {"dst": 2, "s1": 1, "idx": 1},
+        {"dst": "MV_Bypass", "s1": "MV_Bypass", "idx": "NoBypass"},
+        [],
+        None,
+    ),
     "VBCST_32": (
         "II_VBCST_32",
         "mv",
@@ -999,6 +1031,8 @@ def fmul_ops(K, out, ea, a1_, a0, eb, b1, b0, t):
 
 
 def addi(d, x, imm):
+    # a 7-bit signed immediate; the assembler wraps a larger one without a word
+    assert -64 <= imm < 64, "add #%d: out of range" % imm
     return Op(
         "ADD_add_r_ri",
         f"add {d}, {x}, #{imm}",
@@ -1246,8 +1280,8 @@ def vop(defn, text, reads, writes, sem):
 
 
 def v2(name, d, x, y):
-    defn = {"sub": "VSUB_32", "add": "VADD_32", "bor": "VBOR"}[name]
-    t = "vbor" if name == "bor" else f"v{name}.32"
+    defn = {"sub": "VSUB_32", "add": "VADD_32", "bor": "VBOR", "band": "VBAND"}[name]
+    t = "v" + name if name in ("bor", "band") else f"v{name}.32"
     return Op(
         defn, f"{t} {d}, {x}, {y}", [(x, "s1"), (y, "s2")], [(d, "d")], ("v32", name, d)
     )
@@ -1260,6 +1294,60 @@ def vmax32(d, x, y):
         [(x, "s1"), (y, "s2")],
         [(d, "d"), ("r16", "cmp")],
         ("v32", "max", d),
+    )
+
+
+def vmin32(d, x, y):
+    return Op(
+        "VMIN_GE_32_vaddSign1",
+        f"vmin_ge.32 {d}, r16, {x}, {y}, vaddsign1",
+        [(x, "s1"), (y, "s2")],
+        [(d, "d"), ("r16", "cmp")],
+        ("v32", "min", d),
+    )
+
+
+def vshift(d, x, y, r):
+    """d = bytes r .. r + 63 of x : y"""
+    return Op(
+        "VSHIFT",
+        f"vshift {d}, {x}, {y}, {r}",
+        [(x, "s1"), (y, "s2"), (r, "shift")],
+        [(d, "d")],
+        ("vshift", d),
+    )
+
+
+def vextbcst32(d, x, i):
+    """d = 16 copies of x's 32-bit lane i"""
+    return Op(
+        "VEXTBCST_32_vec_extract_broadcast_imm",
+        f"vextbcst.32 {d}, {x}, #{i}",
+        [(x, "s1")],
+        [(d, "dst")],
+        ("eb32", d, i),
+    )
+
+
+def vups64(cm, x, s):
+    """cm = x's 16 int32 lanes as 64-bit lanes, shifted up by s (crUPSMode = 1)"""
+    return Op(
+        "VUPS_2x_mv_ups_x2c_upsSign1",
+        f"vups.2x {cm}, {x}, {s}, upssign1",
+        [(x, "src"), (s, "su")],
+        [(cm, "dst")],
+        ("ups64", cm),
+    )
+
+
+def vsrs64(x, cm, s):
+    """x = cm's 16 64-bit lanes shifted down by s, saturated to int32 (crSRSMode = 1; crRnd 0 floors)"""
+    return Op(
+        "VSRS_2x_mv_x_srs_cm_srsSign1",
+        f"vsrs.2x {x}, {cm}, {s}, srssign1",
+        [(cm, "src"), (s, "su")],
+        [(x, "dst")],
+        ("srs64", x),
     )
 
 
@@ -1959,10 +2047,30 @@ class PlanSim(Q.Q41Sim):
         mask16 = lambda b: int(sum(1 << i for i in range(16) if b[i]))  # noqa: E731
         if k == "v32":
             a, b = i32(v["s1"]), i32(v["s2"])
-            r = {"sub": a - b, "add": a + b, "bor": a | b, "max": np.maximum(a, b)}[
-                op.sem[1]
-            ]
+            r = {
+                "sub": a - b,
+                "add": a + b,
+                "bor": a | b,
+                "band": a & b,
+                "max": np.maximum(a, b),
+                "min": np.minimum(a, b),
+            }[op.sem[1]]
             return [(op.sem[2], o32(r), d("d"))]
+        if k == "ups64":
+            a = i32(v["src"]).astype(np.int64) << int(v["su"])
+            return [(op.sem[1], a.view(np.uint8), d("dst"))]
+        if k == "srs64":
+            a = np.asarray(v["src"][:128], np.uint8).view(np.int64) >> int(v["su"])
+            return [(op.sem[1], o32(np.clip(a, -(2**31), 2**31 - 1)), d("dst"))]
+        if k == "vshift":
+            cat = np.concatenate(
+                [np.asarray(v["s1"][:64], np.uint8), np.asarray(v["s2"][:64], np.uint8)]
+            )
+            sh = int(v["shift"]) & 127
+            return [(op.sem[1], np.concatenate([cat, cat])[sh : sh + 64], d("d"))]
+        if k == "eb32":
+            lane = i32(v["s1"])[op.sem[2]]
+            return [(op.sem[1], o32(np.full(16, lane)), d("dst"))]
         if k == "bneg32":
             a = i32(v["s2"])
             return [(op.sem[1], o32(~a), d("d")), ("r16", mask16(a < 0), d("cmp"))]
@@ -2136,25 +2244,24 @@ RODATA = (
 
 def kernel_object(directory, name="plan_b8"):
     """Writes directory/<name>.o (needs Peano) and returns its path."""
-    import subprocess
+    items = {
+        "rt_b8_init": lambda: schedule(init_ops()),
+        "rt_b8_blk": blk_items,
+        "pl_tiles": lambda: schedule(tiles_ops()),
+        "pl_pad": pad_items,
+        "pl_plan": plan_items,
+    }
 
-    text = (
-        Q.function("rt_b8_init", schedule(init_ops()), args=ARGS, key=KEY)
-        + Q.function("rt_b8_blk", blk_items(), args=ARGS, key=KEY)
-        + Q.function("pl_tiles", schedule(tiles_ops()), args=ARGS, key=KEY)
-        + Q.function("pl_pad", pad_items(), args=ARGS, key=KEY)
-        + Q.function("pl_plan", plan_items(), args=ARGS, key=KEY)
-        + RODATA
-    )
-    src = os.path.join(directory, name + ".s")
-    obj = os.path.join(directory, name + ".o")
-    with open(src, "w") as f:
-        f.write(text)
-    clang = os.path.join(os.environ["PEANO_INSTALL_DIR"], "bin", "clang")
-    subprocess.check_call(
-        [clang, "--target=aie2p-none-unknown-elf", "-c", src, "-o", obj]
-    )
-    return obj
+    def emit(grow, probe):
+        text = "".join(
+            Q.function(
+                f, it(), args=ARGS, key=KEY, grow=grow.get(f, set()), probe=probe
+            )
+            for f, it in items.items()
+        )
+        return text + RODATA
+
+    return Q.assemble(directory, name, emit)
 
 
 def main():

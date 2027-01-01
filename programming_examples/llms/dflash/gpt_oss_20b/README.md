@@ -164,7 +164,7 @@ reference the NPU drafter is checked against.
 | `mx_gen.py` | The same for the MXFP4 8-row kernel (`mx_b8.o`): block, block pair and clamped SwiGLU |
 | `plan_gen.py` | The same for the MoE planner (`plan_b8.o`): router logits, the rows' bfp16 tiles, top 4 and the plan |
 | `attn_gen.py` | The same for attention on 8 token rows (`attn_b8.o`): q tiles, key blocks with online softmax, the output tiles; and the attention programs' cores around them (`attn16.o`, `attn16pre.o`, `layers24_attn.o`, `draft_attn.o`, `draft_pre.o`) |
-| `layers24_gen.py` | The same for the one-dispatch program's planner and controller (`layers24_plan.o`) |
+| `layers24_gen.py` | The same for the one-dispatch program's planner and controller (`layers24_plan.o`) and its residual cores (`layers24_res.o`) |
 | `baseline.py`, `build_baseline.py` | The B1 decode of `gpt_oss_20b_q4nx` for the paired studies |
 | `kernel_tests/`, `stage_b8.py`, `check_reference.py` | Development: one device test per kernel and per dispatch; the verify with the device's matmuls and host glue; the float64 layer against the CPU model |
 | `stage_dflare.py`, `stage_dflare24.py`, `drafter_npu_stage.py`, `tests/check_drafter.py` | Development: the speculative loop before the shared framework; the NPU drafter's checks against torch |
