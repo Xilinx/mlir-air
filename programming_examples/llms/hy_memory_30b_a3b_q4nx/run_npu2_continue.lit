@@ -3,7 +3,8 @@
 //
 // Hy-Memory-30B-A3B prefill continuation: prefill(ids, past) on the fused prefill
 // device against a prefill of the whole prompt, the returned rows and every
-// layer's K and V bit for bit (shared/moe/check_continuation.py).
+// layer's K and V bit for bit, and an attn_o prompt continued
+// (shared/moe/check_continuation.py).
 //
 // REQUIRES: ryzen_ai_npu2, peano, hfweights_fastflowlm_hy_memory_30b_a3b_npu2
 //
@@ -14,4 +15,5 @@
 // CHECK: 1000 tokens from past 129: bit-exact
 // CHECK: 2070 tokens from past 2060: bit-exact
 // CHECK: 1000 tokens in three prefills: bit-exact
+// CHECK: 1500 tokens from an attn_o prompt of 1400: ok
 // CHECK: PASS

@@ -22,7 +22,7 @@ from ml_dtypes import bfloat16
 from ..fused_prefill import device as D
 from ..fused_prefill import hostops as H
 from ..fused_prefill.engine import TO, Engine, built_max_len
-from ..fused_prefill.prompt_rows import check_prompt, resume_from
+from ..fused_prefill.prompt_rows import check_prompt, import_rows, resume_from
 from ..fused_prefill.packing import row_groups
 from .experts import Experts, prefill_elf
 
@@ -238,12 +238,13 @@ class MoEPrefill(Engine):
         KV rows) that this prefill did not leave, from the decode: rows from
         the 128-row chunk the kept ones end in, read(r0, r1) giving every
         layer's K and V [r1 - r0, NKV * DH] bf16 as the decode holds them
-        (KVRows.kv_rows)."""
+        (KVRows.kv_rows). Raises, before the kept rows change, when ids is
+        longer than max_len."""
         ids = [int(t) for t in ids]
-        n = len(ids)
-        if not self.valid or n <= self.valid:
+        rows = import_rows(self.ids, self.valid, ids, self.max_len, D.M)
+        if rows is None:
             return
-        r0 = resume_from(self.ids, self.valid, ids, n, D.M)
+        r0, n = rows
         self._keep(r0)
         self.valid = r0  # until the decode's rows are in
         keys, values = read(r0, n)
