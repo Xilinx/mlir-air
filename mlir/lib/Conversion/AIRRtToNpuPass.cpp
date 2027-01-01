@@ -5913,9 +5913,14 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                 }
                 w.push_back(*b);
               }
-              if (w.empty())
-                for (Unit *u : kv.second)
-                  w.push_back(trips(*u));
+              if (w.empty()) {
+                unsigned r = 0;
+                for (Unit *u : kv.second) {
+                  place[u->cfg] = {r, trips(*u)};
+                  r += trips(*u);
+                }
+                continue;
+              }
               uint64_t total = 0;
               for (uint64_t v : w)
                 total += v;
