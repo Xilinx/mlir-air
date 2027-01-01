@@ -47,7 +47,7 @@ import numpy as np
 from . import hostops as H
 from . import rt_attn as FA
 from . import rt_gemm as G
-from .engine import check_prompt, resume_from
+from .prompt_rows import check_prompt, resume_from
 from .rt_host import host_lib
 from .rt_models import spec, unit_cols
 
