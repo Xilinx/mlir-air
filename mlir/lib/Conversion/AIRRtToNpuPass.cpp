@@ -9623,10 +9623,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     }
   }
 
-  // A host loop whose trips each send several buffers in turn on one shim
-  // channel, each from an address that moves by a fixed amount every trip
-  // (air-opt-shim-dma-bds keeps such a loop rolled), is issued as one task:
-  // a chain of one descriptor per buffer, repeated once per trip, each
+  // A host loop whose trips each send several transfers in turn on one shim
+  // channel, each from an address that moves by a fixed amount (or zero) every
+  // trip (air-opt-shim-dma-bds keeps such a loop rolled), is issued as one
+  // task: a chain of one descriptor per transfer, repeated once per trip, each
   // descriptor stepping by its own amount in its iteration dimension. Here
   // each transfer of such a loop is replaced, ahead of the loop, by one whose
   // outermost dimension is the loop's trips, marked with the loop's chain;
@@ -9682,11 +9682,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         continue;
       // Each transfer's address advance per trip, in elements.
       SmallVector<int64_t> advances;
-      llvm::SmallPtrSet<Value, 4> memrefs;
       for (airrt::DmaMemcpyNdOp dma : dmas) {
-        if (dma->getAttr("metadata") != symbol ||
-            !memrefs.insert(dma.getMemref()).second ||
-            inBody(dma.getMemref()) ||
+        if (dma->getAttr("metadata") != symbol || inBody(dma.getMemref()) ||
             llvm::any_of(dma->getAttrs(), [](NamedAttribute a) {
               StringRef n = a.getName().getValue();
               return n == air::attrs::PreserveShimDmaOrder ||
