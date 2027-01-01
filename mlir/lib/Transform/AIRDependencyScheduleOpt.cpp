@@ -4638,7 +4638,7 @@ public:
       collect(memcpy.getMixedSrcStrides());
     }
     if (memcpy.getDstMemref()) {
-      collect(memcpy.getMixedDstOffsets(), ownSliceDims(dma_op));
+      collect(memcpy.getMixedDstOffsets(), air::dmaDstOwnSliceDims(dma_op));
       collect(memcpy.getMixedDstSizes());
       collect(memcpy.getMixedDstStrides());
     }
@@ -4646,48 +4646,6 @@ public:
       if (aif->getParentOfType<air::HerdOp>())
         candidates.append(aif->operand_begin(), aif->operand_end());
     return candidates;
-  }
-
-  // The leading destination dimensions of a copy that select the core's own
-  // slice of a buffer partitioned by tile index: the destination is an L1
-  // buffer the herd takes, and each of these dimensions has size 1 and an
-  // offset computed from the herd ids alone.
-  unsigned ownSliceDims(air::DmaMemcpyNdOp dma_op) {
-    auto herd = dma_op->getParentOfType<air::HerdOp>();
-    auto arg = dyn_cast<BlockArgument>(dma_op.getDstMemref());
-    if (!herd || !arg || !herd.getTiedKernelOperand(arg))
-      return 0;
-    auto fromHerdIds = [&](Value v) {
-      SmallVector<Value> worklist{v};
-      llvm::SmallPtrSet<Value, 8> seen;
-      bool anyId = false;
-      while (!worklist.empty()) {
-        Value w = worklist.pop_back_val();
-        if (!seen.insert(w).second)
-          continue;
-        if (llvm::is_contained(herd.getIds(), w)) {
-          anyId = true;
-          continue;
-        }
-        Operation *def = w.getDefiningOp();
-        if (!def || !herd->isProperAncestor(def) || def->getNumRegions() ||
-            !mlir::isPure(def))
-          return false;
-        worklist.append(def->operand_begin(), def->operand_end());
-      }
-      return anyId;
-    };
-    auto memcpy = cast<MemcpyInterface>(dma_op.getOperation());
-    SmallVector<OpFoldResult> offsets = memcpy.getMixedDstOffsets();
-    SmallVector<OpFoldResult> sizes = memcpy.getMixedDstSizes();
-    unsigned dims = 0;
-    for (auto [offset, size] : llvm::zip(offsets, sizes)) {
-      auto v = dyn_cast_if_present<Value>(offset);
-      if (getConstantIntValue(size) != 1 || !v || !fromHerdIds(v))
-        break;
-      dims++;
-    }
-    return dims;
   }
 
   // A dma under a condition on the herd ids runs only on the cores that meet
