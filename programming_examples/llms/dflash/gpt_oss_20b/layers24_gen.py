@@ -79,6 +79,21 @@ def vextbcst16(d, s1, i):
 
 
 class L24Sim(A.AttnSim):
+    calls = {}  # function -> its model on the simulator's state
+
+    def call(self, f):
+        """f's model, then the registers a callee may change scrambled"""
+        self.calls[f](self)
+        rng = np.random.default_rng(len(f))
+        keep = {"r%d" % i for i in range(8, 16)} | {"p6", "p7", "sp", "lr"}
+        for a, v in list(self.R.items()):
+            if a in keep or a.startswith(("cr", "l")):
+                continue
+            if not isinstance(v, (int, np.integer)):
+                self.R[a] = rng.integers(0, 256, np.size(v), dtype=np.uint8)
+            else:
+                self.R[a] = int(rng.integers(0, 1 << 31))
+
     def compute(self, op, v):
         if op.sem[0] == "eb16":
             lane = np.asarray(v["s1"][:64], np.uint8).view(np.uint16)[op.sem[2]]
@@ -1340,6 +1355,688 @@ def res_gadd_items(tag):
 # ---------------------------------------------------------------- models and simulator checks
 
 
+# ---------------------------------------------------------------- the array cores (layers24_array.o)
+
+# cnt words of the array program: moe16's step machine, the wave's x / weight buffer parities, the run-time loop bounds
+AW = {n: i for i, n in enumerate("XA0 XA1 XB0 XB1 CX HF DONE".split())}
+AW.update(
+    {
+        n: 8 + i
+        for i, n in enumerate(
+            "STEP TURN NTURN XP HDR PEND COL ROW DBGS PASS CB J NROWS LOCAL".split()
+        )
+    }
+)
+AW.update({n: 24 + i for i, n in enumerate("WP TALL NR R0 SKIP LIVE UIDX HOI".split())})
+AW["K2"] = 40
+AR_K = (2, 4, 8, 10, 11, 12, 23, 96, 119, 69 * 23, 24)  # words K2 on
+# st, bytes: 12 accumulators of 1 KB | the down block | h bf16 [8][32] | the scores' bf16 limbs | the MoE sum
+ST_T, ST_H, ST_SC, ST_SUM = 12 * 1024, 13 * 1024, 13 * 1024 + 512, 14 * 1024
+NRG_DN = 23
+HP = 2 * 4 * 72  # h's tiles, hi then lo
+CFG_AF = "r24"  # 60: f32 add / sub
+M_T128, M_T128H, M_T256, M_T256H = "r20", "r21", "r22", "r23"  # vshuffle 12, 13, 10, 11
+
+
+def call(f):
+    """jl f from a 16-byte boundary, its delay slots 16-byte bundles: the return address is aligned too"""
+    nop16 = sm_gen.full_text([])
+    return [".p2align 4", "nopa ; nopb ; nops ; jl #%s ; nopv" % f] + [nop16] * 5
+
+
+def flip(p, at, t, one, dj):
+    """word at of [p] ^= 1"""
+    return [
+        *lda_word(t, p, at, dj),
+        k(one, 1),
+        P.a2("xor", t, t, one),
+        *st_word(t, p, at, dj),
+    ]
+
+
+def copy_loop(tag, src, dst, n, per=384):
+    """n bytes, per a trip of a zero-overhead loop"""
+    body, late = Q.trim_loop(schedule(xcopy(src, dst, per)))
+    return [
+        *schedule(P.loop_setup(tag, n // per, KEY)),
+        P.Loop(body, tag),
+        *[[]] * late,
+    ]
+
+
+def zero_kb(p, x="x0", t="r1"):
+    """1 KB of zeros from p"""
+    return [k(t, 0), P.vbcst32(x, t)] + [sm_gen.vst_x(x, p) for _ in range(16)]
+
+
+def zero_loop(tag, p, trips):
+    """trips (a register) KB of zeros from p"""
+    return [
+        *schedule(
+            [
+                k("r1", 0),
+                P.vbcst32("x0", "r1"),
+                sm_gen.movxm_lbl("ls", ".L%s_ls_%s" % (KEY, tag)),
+                sm_gen.movxm_lbl("le", ".L%s_le_%s" % (KEY, tag)),
+                A.lc_from(trips),
+            ]
+        ),
+        P.Loop(schedule([sm_gen.vst_x("x0", p) for _ in range(16)]), tag),
+    ]
+
+
+def kb_ptr(p, r, t, m, base=0, t2="r7"):
+    """p += base + 1 KB r"""
+    return [
+        k(t, 10),
+        P.a2("lshl", t, r, t),
+        *([k(t2, base), P.a2("add", t, t, t2)] if base else []),
+        P.movs(m, t),
+        P.padd_m(p, m),
+    ]
+
+
+def ar_init_items():
+    """ar_init(cnt, lay, c, r): the dispatch's first wave clears cnt; the column, row and loop bounds"""
+    ops = st_word("r1", "p0", AW["COL"], "dj0") + st_word("r2", "p0", AW["ROW"], "dj1")
+    ops += [k("r3", 0), *st_word("r3", "p0", AW["HOI"], "dj2")]
+    ops += [k("m0", 4 * AW["K2"]), P.mov_p("p1", "p0"), P.padd_m("p1", "m0")]
+    for i, v in enumerate(AR_K):
+        t = "r%d" % (16 + i % 8)
+        ops += [k(t, v), P.st_p(t, "p1")]
+    zero = [P.mov_p("p1", "p0"), k("r3", 0), P.vbcst32("x0", "r3")]
+    return [
+        *br("jnz r0", "ai_keep"),
+        *schedule(zero + [sm_gen.vst_x("x0", "p1") for _ in range(4)]),
+        *lab("ai_keep"),
+        *schedule(ops),
+    ]
+
+
+def ar_ho_items():
+    """ar_ho(x, st, cnt): h feed chunk HOI; 12..19 are the pair's o, into the MoE sum's place. Without a copy it
+    returns straight after the two updates."""
+    # both loads first: constants by movxm keep the load slot free
+    ops = [mova_dj("dj0", 4 * AW["HOI"]), mova_dj("dj1", 4 * AW["XP"])]
+    ops += [P.lda_j("r1", "p2", "dj0"), P.lda_j("r4", "p2", "dj1")]
+    ops += [movxm("r7", 8), movxm("r2", 1)]
+    ops += [P.addi("r6", "r1", -12), P.a2("ltu", "r7", "r6", "r7")]
+    ops += [P.a2("add", "r3", "r1", "r2"), P.a2("xor", "r4", "r4", "r2")]
+    upd = [P.st_j("r3", "p2", "dj0"), P.st_j("r4", "p2", "dj1")]
+    copy = [
+        k("r16", CH),
+        P.a2("mul", "r17", "r6", "r16"),
+        k("r18", ST_SUM),
+        P.a2("add", "r17", "r17", "r18"),
+        P.movs("m0", "r17"),
+        P.padd_m("p1", "m0"),
+    ]
+    return [
+        *schedule(ops),
+        *br("jnz r7", "ho_copy"),
+        "ret lr",  # the updates in its delay slots
+        *(schedule(upd)[:2] + [[]] * 3),
+        *lab("ho_copy"),
+        *schedule(upd + copy),
+    ]
+
+
+def ar_tok_items():
+    """ar_tok(hu, cnt): the token piece, words 0, 1 and 6"""
+    ops = lda_word("r1", "p1", AW["COL"], "dj0") + lda_word(
+        "r4", "p1", AW["UIDX"], "dj1"
+    )
+    ops += [movxm("r2", TOKEN), P.a2("or", "r3", "r1", "r2"), k("r5", 0)]
+    ops += [P.st_i("r3", "p0", 0), P.st_i("r4", "p0", 4), P.st_i("r5", "p0", 24)]
+    return schedule(ops)
+
+
+def ar_qpass_items():
+    """ar_qpass(cnt, p): the pass's row groups, 3 3 2 2 from 0 3 6 8"""
+    ops = [
+        k("r1", 2),
+        P.a2("ge", "r2", "r0", "r1"),
+        k("r3", 3),
+        P.a2("sub", "r4", "r3", "r2"),
+        P.a2("mul", "r5", "r0", "r3"),
+        P.a2("eq", "r6", "r0", "r3"),
+        P.a2("sub", "r7", "r5", "r6"),
+    ]
+    ops += st_word("r4", "p0", AW["NR"], "dj0") + st_word("r7", "p0", AW["R0"], "dj1")
+    return schedule(ops)
+
+
+def ar_qblk_items():
+    """ar_qblk(xc, w, st, cnt, j): q41_b8_block(xc, w, accumulator R0 + j)"""
+    ops = flip("p3", AW["WP"], "r4", "r5", "dj0")
+    ops += lda_word("r1", "p3", AW["R0"], "dj1")
+    ops += [P.a2("add", "r2", "r1", "r0"), *kb_ptr("p2", "r2", "r3", "m0")]
+    return schedule(ops)
+
+
+def ar_oblk_items():
+    """ar_oblk(st, w, cnt, j, k): q41_b8_block(o chunk k, w, accumulator j)"""
+    ops = flip("p2", AW["WP"], "r4", "r5", "dj0")
+    ops += [
+        P.mov_p("p3", "p0"),
+        *kb_ptr("p3", "r0", "r2", "m0"),
+        k("r6", CH),
+        P.a2("mul", "r7", "r1", "r6"),
+        k("r16", ST_SUM),
+        P.a2("add", "r7", "r7", "r16"),
+        P.movs("m1", "r7"),
+        P.padd_m("p0", "m1"),
+        P.mov_p("p2", "p3"),
+    ]
+    return schedule(ops)
+
+
+def ar_qflush_items():
+    """ar_qflush(st, yb, j): q41_b8_flush(accumulator j, yb)"""
+    return schedule(kb_ptr("p0", "r0", "r1", "m0"))
+
+
+def read_plan_items(tag, px, ps, pc, rt):
+    """mo_readplan(x, st, cnt, t), moe16's read_plan with the turn t in rt: NTURN, the turn's 8 scores (slot
+    4 t + c) as bf16 limbs, and on turn 0 the MoE sum cleared (by ar_qzero)"""
+    ops = lda_word("r1", pc, AW["COL"], "dj0")
+    ops += [
+        k("r2", 2),
+        P.a2("lshl", "r3", "r1", "r2"),
+        P.addi("r3", "r3", 4),
+        P.movs("dj1", "r3"),
+        P.lda_j("r4", px, "dj1"),
+        *st_word("r4", pc, AW["NTURN"], "dj2"),
+        # the scores: x + 256 + 32 (4 t + c), twice into x0 (32 lanes of four copies)
+        P.a2("lshl", "r5", rt, "r2"),
+        P.a2("add", "r5", "r5", "r1"),
+        k("r6", 5),
+        P.a2("lshl", "r5", "r5", "r6"),
+        k("r7", 4 * PL_SC),
+        P.a2("add", "r5", "r5", "r7"),
+        P.movs("m0", "r5"),
+        P.mov_p("p5", px),
+        P.padd_m("p5", "m0"),
+        A.ld_w_i("wl0", "p5", 0),
+        A.ldb_w_i("wh0", "p5", 0),
+        sm_gen.vmov_bm("bmll0", "x0"),
+        sm_gen.vmov_bm("bmlh0", "x0"),
+        sm_gen.vconv_tox("x1", "cml0"),
+        sm_gen.vconv_toacc("cml1", "x1"),
+        movxm(CFG_AF, 60, True),
+        P.vfadd("sub", "dm2", "dm0", "dm1", CFG_AF),
+        sm_gen.vconv_tox("x2", "cml2"),
+        # sh (lanes 24-31 of the hi limbs), then sl
+        k("r16", 48),
+        P.vshift("x3", "x1", "x2", "r16"),
+        k("m1", ST_SC),
+        P.mov_p("p4", ps),
+        P.padd_m("p4", "m1"),
+        P.st_w_i("wl3", "p4", 0),
+    ]
+    clear = [k("m2", ST_SUM), P.mov_p("p0", ps), P.padd_m("p0", "m2"), k("r0", NRG_DN)]
+    return [
+        *schedule(ops),
+        *br("jz " + rt, tag + "_clear"),
+        "ret lr",
+        *[[]] * 5,
+        *lab(tag + "_clear"),
+        *schedule(clear),  # ar_qzero
+    ]
+
+
+def mo_plan0_items():
+    """mo_plan0(x, st, cnt): T, turn 0's plan (mo_readplan); the step machine skips this chunk"""
+    ops = [A.lda_i("r1", "p0", 0), *st_word("r1", "p2", AW["TALL"], "dj0"), k("r2", 0)]
+    ops += st_word("r2", "p2", AW["TURN"], "dj1") + st_word(
+        "r2", "p2", AW["UIDX"], "dj2"
+    )
+    ops += [k("r3", 1), *st_word("r3", "p2", AW["SKIP"], "dj3")]
+    ops += flip("p2", AW["XP"], "r4", "r5", "dj0")
+    return schedule(ops + [k("r0", 0)])
+
+
+def mo_unit_items():
+    """mo_unit(cnt): live turn or not; the step machine's start"""
+    ops = lda_word("r1", "p0", AW["TURN"], "dj0") + lda_word(
+        "r2", "p0", AW["NTURN"], "dj1"
+    )
+    ops += [P.a2("lt", "r3", "r1", "r2"), *st_word("r3", "p0", AW["LIVE"], "dj2")]
+    ops += [k("r4", 0), k("r5", 12)]
+    for n in ("STEP", "PASS", "CB", "J", "LOCAL", "PEND", "HDR"):
+        ops += st_word("r4", "p0", AW[n], "dj3")
+    return schedule(ops + st_word("r5", "p0", AW["NROWS"], "dj0"))
+
+
+def mo_next_items():
+    """mo_next(cnt): the next turn"""
+    ops = [mova_dj("dj0", 4 * AW["TURN"]), movxm("dj1", 4 * AW["UIDX"])]
+    ops += [P.lda_j("r1", "p0", "dj0"), P.lda_j("r2", "p0", "dj1")]
+    ops += [P.addi("r1", "r1", 1), P.addi("r2", "r2", 1)]
+    return schedule(ops + [P.st_j("r1", "p0", "dj0"), P.st_j("r2", "p0", "dj1")])
+
+
+def mo_pre_items():
+    """mo_pre(cnt): the x chunks the step takes (XA0 / XA1 / XB0 / XB1, the copy's CX), XP the next buffer"""
+    ld = []
+    for n, r in (
+        ("J", "r1"),
+        ("CB", "r2"),
+        ("PASS", "r3"),
+        ("SKIP", "r4"),
+        ("XP", "r5"),
+        ("HDR", "r6"),
+    ):
+        ld += lda_word(r, "p0", AW[n], "dj0")
+    ops = [
+        k("r7", 0),
+        k("r16", 1),
+        k("r17", 4),
+        P.a2("eq", "r18", "r1", "r7"),  # need
+        P.a2("eq", "r19", "r2", "r7"),
+        P.a2("lt", "r20", "r3", "r17"),
+        P.a2("and", "r19", "r19", "r20"),
+        P.a2("and", "r19", "r19", "r18"),  # plan before SKIP
+        P.a2("eq", "r20", "r4", "r7"),
+        P.a2("and", "r21", "r19", "r20"),  # plan
+        P.a2("xor", "r22", "r19", "r16"),
+        P.a2("and", "r4", "r4", "r22"),  # SKIP
+        P.a2("xor", "r22", "r21", "r16"),
+        P.a2("and", "r22", "r22", "r18"),  # a plain chunk: CX = XP, XP flips
+        P.a2("eq", "r23", "r5", "r7"),
+        P.a2("and", "r25", "r18", "r23"),  # XA0
+        P.a2("xor", "r26", "r23", "r16"),
+        P.a2("and", "r26", "r18", "r26"),  # XA1
+        P.a2("and", "r28", "r21", "r26"),  # XB0
+        P.a2("and", "r29", "r21", "r23"),  # XB1
+        P.a2("xor", "r30", "r22", "r16"),
+        P.a2("xor", "r30", "r30", "r5"),  # CX
+        P.a2("xor", "r5", "r5", "r22"),
+        P.a2("or", "r6", "r6", "r21"),
+    ]
+    st = [
+        P.st_i(r, "p0", 4 * i)
+        for i, r in enumerate(("r25", "r26", "r28", "r29", "r30", "r7"))
+    ]
+    for n, r in (("SKIP", "r4"), ("XP", "r5"), ("HDR", "r6")):
+        st += st_word(r, "p0", AW[n], "dj1")
+    return schedule(ld + ops + st)
+
+
+def mo_xin_items():
+    """mo_xin(x, xc, st, cnt): an x chunk into xc, or a plan chunk's header (mo_readplan on the unit's first)"""
+    ret = ["ret lr", *[[]] * 5]
+    return [
+        *schedule(lda_word("r1", "p3", AW["HDR"], "dj0")),
+        *br("jnz r1", "xi_hdr"),
+        "j #ar_copy",
+        *[[]] * 5,
+        *lab("xi_hdr"),
+        *schedule(
+            [k("r2", 0), *st_word("r2", "p3", AW["HDR"], "dj0")]
+            + lda_word("r3", "p3", AW["STEP"], "dj1")
+            + lda_word("r0", "p3", AW["TURN"], "dj2")
+        ),
+        *br("jz r3", "xi_plan"),
+        *ret,
+        *lab("xi_plan"),
+        *schedule([P.mov_p("p1", "p2"), P.mov_p("p2", "p3")]),
+    ]
+
+
+def h_tiles_ops():
+    """moe16's h_tiles: h bf16 [8 tokens][32] (p0) -> 4 column tiles of [token][8], their hi limbs then their lo
+    limbs, one stream from p2"""
+    ops = ni_ops() + [movxm(A.CFG_B, 780), k("r26", 0)]
+    ops += [k(M_T128, 12), k(M_T128H, 13), k(M_T256, 10), k(M_T256H, 11)]
+    xs = ["x0", "x1", "x2", "x3", "x5", "x6", "x7", "x10"]
+    ops += [sm_gen.vlda_x(x, "p0") for x in xs]
+    # per token pair, 16-byte pieces [t j, t' j, t j+1, t' j+1]: columns 0-1, then 2-3
+    R = A.Ring(["x8", "x9", "x11", "x0", "x1", "x2", "x3", "x5", "x6", "x7", "x10"])
+    a, b = [], []
+    for q in range(4):
+        s1, s2 = xs[2 * q], xs[2 * q + 1]
+        a.append(R.get())
+        b.append(R.get())
+        ops += [
+            sm_gen.vshuffle(a[-1], s1, s2, M_T128),
+            sm_gen.vshuffle(b[-1], s1, s2, M_T128H),
+        ]
+    # tile j's tokens 0-3 and 4-7 from pairs (0, 1) and (2, 3)
+    for j in range(4):
+        src = a if j < 2 else b
+        m = M_T256 if j % 2 == 0 else M_T256H
+        lo, hi = R.get(), R.get()
+        ops += [
+            sm_gen.vshuffle(lo, src[0], src[1], m),
+            sm_gen.vshuffle(hi, src[2], src[3], m),
+            sm_gen.vconv_toacc("cml%d" % j, lo),
+            sm_gen.vconv_toacc("cmh%d" % j, hi),
+        ]
+        R.put(lo)
+        R.put(hi)
+        if j % 2 == 1:
+            for r in (src[0], src[1], src[2], src[3]):
+                R.put(r)
+    ex = ["ex0", "ex1", "ex2", "ex3"]
+    for j in range(4):
+        ops += [sm_gen.vconv_bfp(ex[j], "dm%d" % j), sm_gen.push(ex[j]), sm_gen.flush()]
+    for j in range(4):
+        ops += [
+            sm_gen.vmac_bfp("dm4", "dm%d" % j, ex[j], "ex4", A.CFG_B),
+            P.push_conv("dm4"),
+            P.flush_conv(),
+        ]
+    return ops
+
+
+def add_scaled_items(pa, ps, pm):
+    """moe16's add_scaled: sum[t][32] (pm) += (ah + al) (sh[t] + sl[t]), four bf16 MACs in that order; a the down
+    block's accumulator ([4 row tiles][8 tokens][8], pa) and its bf16 limbs, sh / sl the scores' limbs (ps). A
+    loop over token pairs, two tokens to a 64-lane accumulator; the scores move down two lanes a trip. Uses p1 p3
+    p4 p5 for the row tiles."""
+    tiles = ["p1", "p3", "p4", "p5"]
+    setup = [
+        movxm(A.CFG_BF, 828, True),
+        movxm("r1", 0x3F80),
+        k(M_T256, 10),
+        k(M_T256H, 11),
+        k("r2", 4),
+        sm_gen.vlda_x("x9", ps, 0),
+        sm_gen.vbcst16("x10", "r1"),
+        sm_gen.vbcst16("x11", "r1"),
+        k("m4", -256),
+        *P.loop_setup("as", 4, KEY),
+    ]
+    for j, p in enumerate(tiles):
+        setup += [
+            P.mov_p(p, pa),
+            *([k("m%d" % j, 256 * j), P.padd_m(p, "m%d" % j)] if j else []),
+        ]
+    L = ["x4", "x5", "x6", "x7"]
+    ops = [sm_gen.vlda_x(x, p) for x, p in zip(L, tiles)]
+    ops += [
+        sm_gen.vshuffle("x8", "x4", "x5", M_T256),
+        sm_gen.vshuffle("x0", "x4", "x5", M_T256H),
+        sm_gen.vshuffle("x1", "x6", "x7", M_T256),
+        sm_gen.vshuffle("x2", "x6", "x7", M_T256H),
+        sm_gen.vmov_bm("bmll0", "x8"),
+        sm_gen.vmov_bm("bmlh0", "x1"),
+        sm_gen.vmov_bm("bmhl0", "x0"),
+        sm_gen.vmov_bm("bmhh0", "x2"),
+    ]
+    ops += limbs_ops("y0", "y1", "dm0", "y5")
+    ops += [sm_gen.vlda_bm(bm, pm) for bm in Q.bm4("dm1")]
+    ops += [
+        vextbcst16("x4", "x9", 0),
+        vextbcst16("x5", "x9", 1),
+        vextbcst16("x6", "x9", 8),
+        vextbcst16("x7", "x9", 9),
+        P.vshift("x9", "x9", "x9", "r2"),
+    ]
+    for a, s_ in (("y0", "y2"), ("y0", "y3"), ("y1", "y2"), ("y1", "y3")):
+        ops += [sm_gen.vmac_yy("dm1", "dm1", a, s_, A.CFG_BF)]
+    ops += [P.padd_m(pm, "m4")]
+    ops += [sm_gen.vst_bm(bm, pm) for bm in Q.bm4("dm1")]
+    body, late = Q.trim_loop(schedule(ops))
+    return [*schedule(setup), P.Loop(body, "as"), *[[]] * late]
+
+
+def mo_step_items():
+    """mo_step(x, w, st, hp, cnt): moe16's step. The step machine's words first (they depend only on cnt), then a
+    pending SwiGLU pair and its h tiles, the accumulator cleared on a pass's first column block, the block, and on
+    the down pass add_scaled into the MoE sum"""
+    W = lambda n: 4 * AW[n] - 4 * AW["PASS"]  # noqa: E731  (p5 = cnt + PASS)
+    ld = [k("m0", 4 * AW["PASS"]), P.mov_p("p5", "p4"), P.padd_m("p5", "m0")]
+    ld += lda_word("r16", "p4", AW["STEP"], "dj0") + lda_word(
+        "r22", "p4", AW["PEND"], "dj1"
+    )
+    for n, r in (
+        ("PASS", "r17"),
+        ("CB", "r18"),
+        ("J", "r19"),
+        ("NROWS", "r20"),
+        ("LOCAL", "r21"),
+        ("WP", "r23"),
+    ):
+        ld += [A.lda_i(r, "p5", W(n))]
+    a2, sel = P.a2, P.sel
+
+    def pick(d, c, x, y):  # d = c ? x : y
+        return [P.mov_p("r27", c), sel(d, x, y)]
+
+    ops = [
+        k("r0", 1),
+        k("r30", 0),
+        k("r1", 4),
+        a2("lt", "r8", "r17", "r1"),  # gu
+        k("r2", 22),
+        a2("eq", "r3", "r18", "r2"),
+        P.addi("r4", "r20", -1),
+        a2("eq", "r5", "r19", "r4"),
+        a2("and", "r3", "r3", "r5"),  # pass end
+        k("r6", -1),
+        a2("ashl", "r7", "r21", "r6"),  # q
+        a2("and", "r28", "r21", "r0"),
+        a2("xor", "r28", "r28", "r0"),
+        a2("lt", "r29", "r7", "r22"),
+        a2("ne", "r31", "r22", "r30"),
+        a2("and", "r29", "r29", "r31"),
+        a2("and", "r29", "r29", "r28"),  # a SwiGLU pair
+        P.addi("r4", "r22", -1),
+        a2("eq", "r5", "r7", "r4"),
+        a2("and", "r5", "r5", "r29"),  # the last one
+        *pick("r6", "r5", "r30", "r22"),
+        a2("and", "r2", "r8", "r3"),
+        k("r1", 3),
+        a2("eq", "r4", "r17", "r1"),
+        k("r1", 6),
+        a2("sub", "r4", "r1", "r4"),  # PASS_ROWS[p] / 2
+        *pick("r6", "r2", "r4", "r6"),  # PEND
+        a2("add", "r1", "r19", "r0"),
+        a2("ge", "r2", "r1", "r20"),  # the column block's last row group
+        *pick("r3", "r2", "r30", "r1"),  # J
+        a2("add", "r4", "r18", "r0"),
+        k("r5", 23),
+        a2("ge", "r5", "r4", "r5"),
+        *pick("r4", "r5", "r30", "r4"),
+        a2("and", "r5", "r5", "r2"),  # the pass's end
+        *pick("r4", "r2", "r4", "r18"),  # CB
+        a2("add", "r24", "r21", "r0"),
+        *pick("r24", "r5", "r30", "r24"),  # LOCAL
+        a2("add", "r25", "r17", "r0"),
+        k("r26", 5),
+        a2("eq", "r26", "r25", "r26"),
+        *pick("r25", "r26", "r30", "r25"),
+        k("r26", 3),
+        a2("eq", "r26", "r25", "r26"),
+        a2("add", "r26", "r26", "r26"),
+        k("r28", 12),
+        a2("sub", "r26", "r28", "r26"),
+        k("r28", 4),
+        a2("lt", "r28", "r25", "r28"),
+        k("r31", NRG_DN),
+        *pick("r26", "r28", "r26", "r31"),
+        *pick("r26", "r5", "r26", "r20"),  # NROWS
+        *pick("r25", "r5", "r25", "r17"),  # PASS
+        a2("add", "r16", "r16", "r0"),
+        a2("xor", "r23", "r23", "r0"),
+    ]
+    ops += st_word("r16", "p4", AW["STEP"], "dj0") + st_word(
+        "r6", "p4", AW["PEND"], "dj1"
+    )
+    for n, r in (
+        ("PASS", "r25"),
+        ("CB", "r4"),
+        ("J", "r3"),
+        ("NROWS", "r26"),
+        ("LOCAL", "r24"),
+        ("WP", "r23"),
+    ):
+        ops += [P.st_i(r, "p5", W(n))]
+    # kept across the calls: r8 gu, r9 cb, r10 the accumulator, r11 clear it, r12 x, r13 w, r14 st, r15 the MoE
+    # sum's row group j, p7 hp
+    ops += [
+        P.mov_p("r12", "p0"),
+        P.mov_p("r13", "p1"),
+        P.mov_p("r14", "p2"),
+        P.mov_p("p7", "p3"),
+        P.mov_p("r9", "r18"),
+        k("r1", 10),
+        a2("lshl", "r1", "r19", "r1"),
+        k("r2", ST_T),
+        *pick("r2", "r8", "r1", "r2"),
+        a2("add", "r10", "r14", "r2"),
+        a2("eq", "r2", "r18", "r30"),
+        *pick("r11", "r8", "r2", "r0"),
+        k("r2", ST_SUM),
+        a2("add", "r15", "r14", "r2"),
+        a2("add", "r15", "r15", "r1"),
+    ]
+    glu = [
+        k("r1", 1),
+        *st_word("r1", "p4", AW["HF"], "dj0"),
+        k("r2", 11),
+        a2("lshl", "r2", "r7", "r2"),
+        P.movs("m0", "r2"),
+        P.mov_p("p0", "p2"),
+        P.padd_m("p0", "m0"),
+        P.mov_p("p1", "p0"),
+        k("m1", 1024),
+        P.padd_m("p1", "m1"),
+        k("m2", ST_H),
+        P.padd_m("p2", "m2"),
+    ]
+    tiles = [
+        P.mov_p("p0", "r14"),
+        k("m0", ST_H),
+        P.padd_m("p0", "m0"),
+        P.mov_p("p2", "p7"),
+    ]
+    block = [
+        P.mov_p("p0", "r12"),
+        P.mov_p("p1", "r13"),
+        P.mov_p("p2", "r10"),
+        P.mov_p("r0", "r9"),
+    ]
+    scaled = [
+        P.mov_p("p0", "r10"),
+        P.mov_p("p2", "r15"),
+        P.mov_p("p6", "r14"),
+        k("m5", ST_SC),
+        P.padd_m("p6", "m5"),
+    ]
+    return [
+        *schedule(ld + ops),
+        *br("jz r29", "ms_noglu"),
+        *schedule(glu),
+        *call("mx_b8_glu"),
+        "mov crrnd, #12",
+        *schedule(tiles + h_tiles_ops()),
+        *lab("ms_noglu"),
+        *br("jz r11", "ms_nozero"),
+        *schedule([P.mov_p("p0", "r10")] + zero_kb("p0")),
+        *lab("ms_nozero"),
+        *schedule(block),
+        *call("mx_b8_block"),
+        *br("jnz r8", "ms_end"),
+        *schedule(scaled),
+        *add_scaled_items("p0", "p6", "p2"),
+        *lab("ms_end"),
+    ]
+
+
+def mo_place_items():
+    """mo_place(hp, hb, hu, cnt): the core's h piece into row ROW of the column's, which goes on as hu (ar_copy)"""
+    ops = lda_word("r1", "p3", AW["ROW"], "dj0")
+    ops += [
+        k("r2", HP),
+        P.a2("mul", "r3", "r1", "r2"),
+        P.movs("m0", "r3"),
+        P.mov_p("p4", "p1"),
+        P.padd_m("p4", "m0"),
+    ]
+    ops += xcopy("p0", "p4", HP) + [P.mov_p("p0", "p1"), P.mov_p("p1", "p2")]
+    return schedule(ops)
+
+
+def mo_sflush_items():
+    """mo_sflush(st, yb, j): the MoE sum's row group j, zeros for j = 23 (O's 24 row groups)"""
+    return [
+        *schedule([k("r1", NRG_DN), P.a2("lt", "r2", "r0", "r1")]),
+        *br("jz r2", "sf_zero"),
+        *schedule(kb_ptr("p0", "r0", "r3", "m0", ST_SUM) + xcopy("p0", "p1", 1024)),
+        *br("j", "sf_end"),
+        *lab("sf_zero"),
+        *schedule(zero_kb("p1")),
+        *lab("sf_end"),
+    ]
+
+
+AR_ARGS = {
+    "ar_init": (1, [], 0),
+    "ar_x": (3, [], 0),
+    "ar_xd": (2, [], 0),
+    "ar_ho": (3, [], 0),
+    "ar_tok": (2, [], 0),
+    "ar_dum": (1, [], 0),
+    "ar_qzero": (1, [], 0),
+    "ar_qpass": (1, [], 0),
+    "ar_qblk": (4, [], 0),
+    "ar_oblk": (3, [], 0),
+    "ar_qflush": (2, [], 0),
+    "mo_plan0": (3, [], 0),
+    "mo_unit": (1, [], 0),
+    "mo_next": (1, [], 0),
+    "mo_pre": (1, [], 0),
+    "mo_xin": (4, [], 0),
+    "mo_step": (5, [], 0),
+    "mo_place": (4, [], 0),
+    "mo_sflush": (2, [], 0),
+    "mo_readplan": (3, [], 0),
+    "ar_copy": (2, [], 0),
+}
+AR_FUNCS = tuple(AR_ARGS)
+AR_RND = ("mo_readplan", "mo_step")  # bf16 / bfp16 conversions
+AR_TAIL = {
+    "ar_qblk": "q41_b8_block",
+    "ar_oblk": "q41_b8_block",
+    "ar_qflush": "q41_b8_flush",
+    "mo_plan0": "mo_readplan",
+    "mo_xin": "mo_readplan",
+    "mo_readplan": "ar_qzero",
+    "ar_x": "ar_copy",
+    "ar_ho": "ar_copy",
+    "mo_place": "ar_copy",
+}
+
+
+def ar_items_of(f):
+    return {
+        "ar_init": ar_init_items,
+        "ar_x": lambda: schedule(flip("p2", AW["XP"], "r1", "r2", "dj0")),
+        "ar_copy": lambda: copy_loop("cp", "p0", "p1", CH),
+        "ar_xd": lambda: schedule(flip("p1", AW["XP"], "r1", "r2", "dj0")),
+        "ar_ho": ar_ho_items,
+        "ar_tok": ar_tok_items,
+        "ar_dum": lambda: schedule([k("r1", 0), P.st_i("r1", "p0", 0)]),
+        "ar_qzero": lambda: zero_loop("qz", "p0", "r0"),
+        "ar_qpass": ar_qpass_items,
+        "ar_qblk": ar_qblk_items,
+        "ar_oblk": ar_oblk_items,
+        "ar_qflush": ar_qflush_items,
+        "mo_plan0": mo_plan0_items,
+        "mo_unit": mo_unit_items,
+        "mo_next": mo_next_items,
+        "mo_pre": mo_pre_items,
+        "mo_xin": mo_xin_items,
+        "mo_step": mo_step_items,
+        "mo_place": mo_place_items,
+        "mo_sflush": mo_sflush_items,
+        "mo_readplan": lambda: read_plan_items("rp", "p0", "p1", "p2", "r0"),
+    }[f]()
+
+
 def tiles_model(pc):
     hs, ls = [], []
     for kt in range(16):
@@ -1903,6 +2600,413 @@ def sim_div2880(ms):
     return bad
 
 
+# the array cores: layers24_array.cc's functions, literally, on byte buffers
+
+AR_BUFS = {
+    "x": CH,
+    "xc": CH,
+    "w": 2560,
+    "st": ST_SUM + NRG_DN * 1024,
+    "hp": HP,
+    "hb": 4 * HP,
+}
+AR_BUFS.update({"hu": 4 * HP, "yb": 1024, "cnt": 256})
+AR_USE = {
+    "ar_init": "cnt",
+    "ar_x": "x xc cnt",
+    "ar_xd": "x cnt",
+    "ar_ho": "x st cnt",
+    "ar_tok": "hu cnt",
+    "ar_dum": "hu",
+    "ar_qzero": "st",
+    "ar_qpass": "cnt",
+    "ar_qblk": "xc w st cnt",
+    "ar_oblk": "st w cnt",
+    "ar_qflush": "st yb",
+    "mo_plan0": "x st cnt",
+    "mo_unit": "cnt",
+    "mo_next": "cnt",
+    "mo_pre": "cnt",
+    "mo_xin": "x xc st cnt",
+    "mo_step": "xc w st hp cnt",
+    "mo_place": "hp hb hu cnt",
+    "mo_sflush": "st yb",
+}
+
+
+def ar_flush_model(acc):
+    """q41_b8_flush: y[t][8 j + c] = acc[j][t][c]"""
+    return np.asarray(acc, np.float32).reshape(4, 8, 8).transpose(1, 0, 2).reshape(-1)
+
+
+def h_tiles_model(h):
+    """h bf16 bits [8][32] -> the 4 column tiles' hi limbs, then their lo limbs"""
+    f = sm_gen.bytes_bf16(np.asarray(h, np.uint16).view(np.uint8)).reshape(8, 32)
+    his, los = [], []
+    for j in range(4):
+        hb, lb, _, _ = A.split(f[:, 8 * j : 8 * j + 8].reshape(-1))
+        his.append(hb)
+        los.append(lb)
+    return np.concatenate(his + los)
+
+
+def add_scaled_model(acc, sh, sl, s):
+    acc, s = np.asarray(acc, np.float32).reshape(4, 8, 8), np.array(
+        s, np.float32
+    ).reshape(8, 32)
+    one = np.float32(1)
+    for t in range(8):
+        a = acc[:, t, :].reshape(-1)
+        ah = A.bf(a)
+        al = A.bf(A.hw_mac(a, ah, one, -1.0))
+        o = s[t]
+        for x, y in ((ah, sh[t]), (ah, sl[t]), (al, sh[t]), (al, sl[t])):
+            o = A.hw_mac(o, x, np.float32(y))
+        s[t] = o
+    return s.reshape(-1)
+
+
+def ar_model(f, b, sc=()):
+    """f on the buffers b (name -> uint8 arrays, changed in place), scalars sc"""
+    cnt, st = b["cnt"].view(np.int32), b["st"].view(np.float32)
+    W = lambda n: int(cnt[AW[n]])  # noqa: E731
+    acc = lambda off: st[off // 4 : off // 4 + 256]  # noqa: E731
+
+    def read_plan():
+        pl, ps = b["x"].view(np.int32), b["x"].view(np.float32)[PL_SC:]
+        c, t = W("COL"), W("TURN")
+        cnt[AW["NTURN"]] = pl[1 + c]
+        v = ps[(4 * t + c) * 8 : (4 * t + c) * 8 + 8]
+        sh = A.bf(v)
+        sl = A.bf(Q.hw_add(v, -sh))
+        b["st"][ST_SC : ST_SC + 32] = sm_gen.bf16_bytes(np.concatenate([sh, sl]))
+        if t == 0:
+            st[ST_SUM // 4 :] = 0
+
+    if f == "ar_init":
+        lay, c, r = sc
+        if lay == 0:
+            cnt[:] = 0
+        cnt[AW["COL"]], cnt[AW["ROW"]], cnt[AW["HOI"]] = c, r, 0
+        cnt[AW["K2"] : AW["K2"] + len(AR_K)] = AR_K
+    elif f in ("ar_x", "ar_xd"):
+        if f == "ar_x":
+            b["xc"][:] = b["x"]
+        cnt[AW["XP"]] ^= 1
+    elif f == "ar_ho":
+        i = W("HOI")
+        cnt[AW["HOI"]] += 1
+        if 12 <= i < 20:
+            b["st"][ST_SUM + (i - 12) * CH : ST_SUM + (i - 11) * CH] = b["x"]
+        cnt[AW["XP"]] ^= 1
+    elif f == "ar_tok":
+        hu = b["hu"].view(np.int32)
+        hu[0], hu[1], hu[6] = TOKEN | W("COL"), W("UIDX"), 0
+    elif f == "ar_dum":
+        b["hu"].view(np.int32)[0] = 0
+    elif f == "ar_qzero":
+        st[: sc[0] * 256] = 0
+    elif f == "ar_qpass":
+        cnt[AW["NR"]], cnt[AW["R0"]] = (3, 3, 2, 2)[sc[0]], (0, 3, 6, 8)[sc[0]]
+    elif f in ("ar_qblk", "ar_oblk"):
+        if f == "ar_qblk":
+            xt, j = b["xc"], W("R0") + sc[0]
+        else:
+            xt, j = b["st"][ST_SUM + sc[1] * CH : ST_SUM + (sc[1] + 1) * CH], sc[0]
+        acc(1024 * j)[:] = Q.model(b["w"][None], xt[None], acc(1024 * j))
+        cnt[AW["WP"]] ^= 1
+    elif f == "ar_qflush":
+        b["yb"].view(np.float32)[:] = ar_flush_model(acc(1024 * sc[0]))
+    elif f == "mo_plan0":
+        cnt[AW["TALL"]] = b["x"].view(np.int32)[0]
+        cnt[AW["TURN"]] = cnt[AW["UIDX"]] = 0
+        read_plan()
+        cnt[AW["SKIP"]] = 1
+        cnt[AW["XP"]] ^= 1
+    elif f == "mo_unit":
+        cnt[AW["LIVE"]] = W("TURN") < W("NTURN")
+        for n in ("STEP", "PASS", "CB", "J", "LOCAL", "PEND", "HDR"):
+            cnt[AW[n]] = 0
+        cnt[AW["NROWS"]] = 12
+    elif f == "mo_next":
+        cnt[AW["TURN"]] += 1
+        cnt[AW["UIDX"]] += 1
+    elif f == "mo_pre":
+        cnt[: AW["DONE"]] = 0
+        need = W("J") == 0
+        plan = need and W("CB") == 0 and W("PASS") < 4
+        if plan and W("SKIP"):
+            plan, cnt[AW["SKIP"]] = False, 0
+        if not need:
+            cnt[AW["CX"]] = W("XP") ^ 1
+            return
+        xp = W("XP")
+        cnt[AW["XA1"] if xp else AW["XA0"]] = 1
+        if plan:
+            cnt[AW["XB0"] if xp else AW["XB1"]] = 1
+            cnt[AW["HDR"]] = 1
+            cnt[AW["CX"]] = xp ^ 1
+        else:
+            cnt[AW["CX"]], cnt[AW["XP"]] = xp, xp ^ 1
+    elif f == "mo_xin":
+        if not W("HDR"):
+            b["xc"][:] = b["x"]
+            return
+        cnt[AW["HDR"]] = 0
+        if W("STEP") == 0:
+            read_plan()
+    elif f == "mo_step":
+        s, p, cb, j, n, local = (W(k_) for k_ in "STEP PASS CB J NROWS LOCAL".split())
+        gu, pass_end = p < 4, cb == 22 and j == n - 1
+        a = acc(1024 * j) if gu else acc(ST_T)
+        npend = W("PEND")
+        if npend and local % 2 == 0 and local // 2 < npend:
+            q = local // 2
+            h = X.glu_model(acc(2048 * q), acc(2048 * q + 1024))
+            b["st"][ST_H : ST_H + 512] = np.asarray(h, np.uint16).view(np.uint8)
+            b["hp"][:] = h_tiles_model(h)
+            cnt[AW["HF"]] = 1
+            if q == npend - 1:
+                cnt[AW["PEND"]] = 0
+        if gu:
+            if cb == 0:
+                a[:] = 0
+            a[:] = X.model(b["w"], b["xc"], a, cb)
+            if pass_end:
+                cnt[AW["PEND"]] = (12, 12, 12, 10)[p] // 2
+        else:
+            a[:] = 0
+            a[:] = X.model(b["w"], b["xc"], a, cb)
+            scb = b["st"][ST_SC : ST_SC + 32]
+            sh, sl = sm_gen.bytes_bf16(scb[:16]), sm_gen.bytes_bf16(scb[16:])
+            m = acc(ST_SUM + 1024 * j)
+            m[:] = add_scaled_model(a, sh, sl, m)
+        cnt[AW["LOCAL"]] = local + 1
+        if j + 1 < n:
+            cnt[AW["J"]] = j + 1
+        else:
+            cnt[AW["J"]] = 0
+            if cb + 1 < 23:
+                cnt[AW["CB"]] = cb + 1
+            else:
+                cnt[AW["CB"]] = cnt[AW["LOCAL"]] = 0
+                nxt = 0 if p + 1 == 5 else p + 1
+                cnt[AW["PASS"]] = nxt
+                cnt[AW["NROWS"]] = (12, 12, 12, 10)[nxt] if nxt < 4 else NRG_DN
+        cnt[AW["STEP"]] = s + 1
+        cnt[AW["WP"]] ^= 1
+    elif f == "mo_place":
+        r = W("ROW")
+        b["hb"][r * HP : (r + 1) * HP] = b["hp"]
+        b["hu"][:] = b["hb"]
+    elif f == "mo_sflush":
+        j = sc[0]
+        y = b["yb"].view(np.float32)
+        y[:] = acc(ST_SUM + 1024 * j) if j < NRG_DN else 0
+
+
+AR_AT = {
+    "x": 0x1000,
+    "xc": 0x2000,
+    "w": 0x3000,
+    "st": 0x4000,
+    "hp": 0xE000,
+    "hb": 0xE400,
+}
+AR_AT.update({"hu": 0xED00, "yb": 0xF600, "cnt": 0xFA00})
+
+
+def ar_calls():
+    """the called functions' models on an L24Sim"""
+
+    def f32(sim, p, n=256):
+        a = int(sim.get(p))
+        return sim.mem[a : a + 4 * n].view(np.float32)
+
+    def blk(sim):
+        a = int(sim.get("p0"))
+        x = sim.mem[a : a + CH]
+        w = sim.mem[int(sim.get("p1")) : int(sim.get("p1")) + 2560]
+        acc = f32(sim, "p2")
+        acc[:] = X.model(w, x, acc.copy(), int(sim.get("r0")) & 0xFFFFFFFF)
+
+    def glu(sim):
+        y = X.glu_model(f32(sim, "p0").copy(), f32(sim, "p1").copy())
+        a = int(sim.get("p2"))
+        sim.mem[a : a + 512] = np.asarray(y, np.uint16).view(np.uint8)
+
+    def qblk(sim):
+        a = int(sim.get("p0"))
+        w = sim.mem[int(sim.get("p1")) : int(sim.get("p1")) + 2560]
+        acc = f32(sim, "p2")
+        acc[:] = Q.model(w[None], sim.mem[a : a + CH][None], acc.copy())
+
+    def qflush(sim):
+        y = ar_flush_model(f32(sim, "p0"))
+        a = int(sim.get("p1"))
+        sim.mem[a : a + 1024] = y.view(np.uint8)
+
+    return {
+        "mx_b8_block": blk,
+        "mx_b8_glu": glu,
+        "q41_b8_block": qblk,
+        "q41_b8_flush": qflush,
+    }
+
+
+def ar_inputs(rng, f, words=None):
+    """buffers for f: random bytes, sane blocks and values where they are read as numbers; cnt words as given"""
+    b = {n: rng.integers(0, 256, m, dtype=np.uint8) for n, m in AR_BUFS.items()}
+
+    def xchunk():
+        xt = np.zeros(CH, np.uint8)
+        for t in range(32):
+            e = rng.integers(115, 125, 8, dtype=np.uint8)
+            m = rng.integers(-128, 128, 64).astype(np.int8)
+            xt[72 * t : 72 * t + 72] = np.concatenate(
+                [e[:, None], m.view(np.uint8).reshape(8, 8)], axis=1
+            ).reshape(-1)
+        return xt
+
+    b["x"], b["xc"] = xchunk(), xchunk()
+    b["st"] = (
+        (rng.standard_normal(len(b["st"]) // 4) * 2).astype(np.float32).view(np.uint8)
+    )
+    if f == "ar_oblk":  # the o chunks are x chunks
+        for k_ in range(8):
+            b["st"][ST_SUM + k_ * CH : ST_SUM + (k_ + 1) * CH] = xchunk()
+    b["st"][ST_SC : ST_SC + 32] = sm_gen.bf16_bytes(rng.standard_normal(16) * 0.3)
+    w = b["w"]
+    if f in ("ar_qblk", "ar_oblk"):
+        w[:512] = sm_gen.bf16_bytes(rng.standard_normal(256) * 0.01)
+    else:
+        w[:128] = rng.integers(110, 130, 128, dtype=np.uint8)
+        w[128:192] = sm_gen.bf16_bytes(rng.standard_normal(32))
+    pl = b["x"].view(np.int32)
+    if f in ("mo_plan0", "mo_xin"):
+        pl[:64] = rng.integers(0, 6, 64)
+        pl[PL_SC : PL_SC + 256] = (
+            (rng.standard_normal(256) * 0.3).astype(np.float32).view(np.int32)
+        )
+    cnt = np.zeros(64, np.int32)
+    cnt[AW["COL"]], cnt[AW["ROW"]] = rng.integers(0, 4), rng.integers(0, 4)
+    cnt[AW["K2"] : AW["K2"] + len(AR_K)] = AR_K
+    cnt[: AW["DONE"]] = rng.integers(0, 2, AW["DONE"])
+    for n in ("XP", "WP", "SKIP", "HDR", "HF"):
+        cnt[AW[n]] = rng.integers(0, 2)
+    cnt[AW["TURN"]], cnt[AW["NTURN"]], cnt[AW["UIDX"]] = rng.integers(0, 4, 3)
+    cnt[AW["R0"]] = rng.integers(0, 9)
+    cnt[AW["HOI"]] = rng.integers(0, 24)
+    for n, v in (words or {}).items():
+        cnt[AW[n]] = v
+    b["cnt"] = cnt.view(np.uint8).copy()
+    return b
+
+
+def step_state(b, p, cb, j, local, pend, step=3):
+    cnt = b["cnt"].view(np.int32)
+    n = (12, 12, 12, 10)[p] if p < 4 else NRG_DN
+    for k_, v in zip(
+        "PASS CB J NROWS LOCAL PEND STEP".split(), (p, cb, j, n, local, pend, step)
+    ):
+        cnt[AW[k_]] = v
+
+
+def sim_array(f, b, sc=()):
+    """f's items on the simulator (and its tail function's model) -> the buffers after"""
+    mem = np.zeros(1 << 17, np.uint8)
+    for n, a in AR_AT.items():
+        mem[a : a + AR_BUFS[n]] = b[n]
+    use = AR_USE[f].split()
+    regs = {"p%d" % i: AR_AT[n] for i, n in enumerate(use)}
+    regs.update({"r%d" % i: int(v) for i, v in enumerate(sc)})
+    sim = L24Sim(mem, dict(regs, sp=0x1E000))
+    sim.calls = ar_calls()
+
+    def run(g):  # g, then its tail while it ends in one
+        while A.run_items(sim, ar_items_of(g)) and g in AR_TAIL:
+            g = AR_TAIL[g]
+            if g not in AR_ARGS:
+                return sim.calls[g](sim)
+
+    for g in AR_ARGS:
+        sim.calls.setdefault(g, lambda s, g=g: run(g))
+    run(f)
+    return {n: mem[a : a + AR_BUFS[n]].copy() for n, a in AR_AT.items()}
+
+
+AR_CASES = [  # (function, scalars, cnt words)
+    ("ar_init", (0, 2, 3), {}),
+    ("ar_init", (5, 1, 0), {}),
+    ("ar_x", (), {}),
+    ("ar_xd", (), {}),
+    ("ar_ho", (), {"HOI": 3}),
+    ("ar_ho", (), {"HOI": 12}),
+    ("ar_ho", (), {"HOI": 19}),
+    ("ar_ho", (), {"HOI": 20}),
+    ("ar_tok", (), {}),
+    ("ar_dum", (), {}),
+    ("ar_qzero", (10,), {}),
+    ("ar_qzero", (12,), {}),
+    ("ar_qpass", (0,), {}),
+    ("ar_qpass", (1,), {}),
+    ("ar_qpass", (2,), {}),
+    ("ar_qpass", (3,), {}),
+    ("ar_qblk", (1,), {}),
+    ("ar_oblk", (5, 3), {}),
+    ("ar_qflush", (4,), {}),
+    ("mo_plan0", (), {}),
+    ("mo_unit", (), {"TURN": 1, "NTURN": 3}),
+    ("mo_unit", (), {"TURN": 3, "NTURN": 3}),
+    ("mo_next", (), {}),
+    ("mo_pre", (), {"J": 0, "CB": 0, "PASS": 1, "SKIP": 0, "XP": 0}),
+    ("mo_pre", (), {"J": 0, "CB": 0, "PASS": 1, "SKIP": 0, "XP": 1}),
+    ("mo_pre", (), {"J": 0, "CB": 0, "PASS": 0, "SKIP": 1, "XP": 1}),
+    ("mo_pre", (), {"J": 0, "CB": 4, "PASS": 2, "SKIP": 1, "XP": 0}),
+    ("mo_pre", (), {"J": 0, "CB": 0, "PASS": 4, "SKIP": 0, "XP": 1}),
+    ("mo_pre", (), {"J": 5, "CB": 0, "PASS": 0, "SKIP": 1, "XP": 0}),
+    ("mo_xin", (), {"HDR": 0}),
+    ("mo_xin", (), {"HDR": 1, "STEP": 0, "TURN": 0}),
+    ("mo_xin", (), {"HDR": 1, "STEP": 0, "TURN": 2}),
+    ("mo_xin", (), {"HDR": 1, "STEP": 7, "TURN": 2}),
+    ("mo_place", (), {}),
+    ("mo_sflush", (5,), {}),
+    ("mo_sflush", (23,), {}),
+]
+# mo_step from (PASS, CB, J, LOCAL, PEND): a pass's first block, a middle one, a pass's end, a SwiGLU pair and
+# the last one, the down pass and its end
+STEP_CASES = [
+    (0, 0, 0, 0, 0),
+    (2, 5, 3, 7, 0),
+    (0, 22, 11, 0, 0),
+    (1, 0, 2, 2, 6),
+    (3, 0, 9, 8, 5),
+    (1, 0, 1, 1, 6),
+    (4, 0, 0, 0, 0),
+    (4, 7, 13, 0, 0),
+    (4, 22, 22, 0, 0),
+]
+
+
+def sim_array_all(seed=0):
+    """every case (some several times, over random cnt words) -> the failing ones"""
+    bad = []
+    rng = np.random.default_rng(seed)
+    cases = [(f, sc, w, None) for f, sc, w in AR_CASES for _ in range(3)]
+    cases += [("mo_step", (), {}, s) for s in STEP_CASES]
+    for f, sc, w, state in cases:
+        b = ar_inputs(rng, f, w)
+        if state:
+            step_state(b, *state)
+        want = {n: v.copy() for n, v in b.items()}
+        ar_model(f, want, sc)
+        got = sim_array(f, b, sc)
+        diff = [n for n in AR_BUFS if not np.array_equal(got[n], want[n])]
+        if diff:
+            bad.append((f, sc, w, state, diff))
+    return bad
+
+
 # ---------------------------------------------------------------- functions
 
 ARGS = {
@@ -2024,6 +3128,26 @@ def kernel_object(directory, name="layers24_plan", funcs=PLAN_FUNCS):
                     probe=probe,
                 )
                 for f in funcs
+            )
+        if name == "layers24_array":
+            text = "".join(
+                Q.function(
+                    f,
+                    ar_items_of(f),
+                    args=AR_ARGS,
+                    key=KEY,
+                    rnd=f in AR_RND,
+                    tail=AR_TAIL.get(f),
+                    grow=grow.get(f, set()),
+                    probe=probe,
+                )
+                for f in funcs
+            )
+            return (
+                text
+                + Q.emit(grow, probe, ("q41_b8_flush", "q41_b8_block"))
+                # the core's program memory holds all of it only with the smaller MXFP4 loops
+                + X.emit(grow, probe, ("mx_b8_block", "mx_b8_glu"), small=True)
             )
         # pl24_plan's loops are pl_plan's, labelled with plan_gen's key
         text = "".join(

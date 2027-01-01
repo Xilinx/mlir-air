@@ -1,6 +1,6 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""The generated planner, controller and residual cores of the one-dispatch program (layers24_gen): their
+"""The generated planner, controller, residual and array cores of the one-dispatch program (layers24_gen): their
 schedules against the numpy models in the cycle simulator. No Peano or NPU needed."""
 
 import sys
@@ -114,6 +114,67 @@ class ResidualObject(unittest.TestCase):
             if isinstance(it, L.Q.Loop)
         ]
         self.assertEqual(len(labels), len(set(labels)))
+
+
+class Array(unittest.TestCase):
+    def test_functions(self):
+        # each function and mo_step's states (a pass's first block, its end, the SwiGLU pairs after, the down
+        # pass) against layers24_array.cc's logic; the called block functions run their own models
+        self.assertEqual(L.sim_array_all(), [])
+
+    def test_h_tiles_and_add_scaled_are_checked(self):
+        # the cases reach both: a wrong model shows
+        orig = L.add_scaled_model
+        try:
+            L.add_scaled_model = lambda acc, sh, sl, s: orig(acc, sh, sl * 0, s)
+            self.assertTrue(any(b[0] == "mo_step" for b in L.sim_array_all()))
+        finally:
+            L.add_scaled_model = orig
+
+    def test_labels_unique(self):
+        labels = [
+            it
+            for f in L.AR_FUNCS
+            for it in L.ar_items_of(f)
+            if isinstance(it, str) and it.endswith(":")
+        ]
+        self.assertEqual(len(labels), len(set(labels)))
+
+
+class Calls(unittest.TestCase):
+    """run_items: a call runs the callee's model and leaves only callee-saved registers; a ret runs its delay
+    slots, then ends the function"""
+
+    def sim(self):
+        sim = L.L24Sim(np.zeros(1 << 16, np.uint8), dict(p0=0x1000, sp=0xF000))
+        sim.calls = {"g": lambda s: s.mem.__setitem__(slice(0x2000, 0x2004), 7)}
+        return sim
+
+    def test_call(self):
+        items = L.schedule([L.k("r1", 3), L.k("r9", 4)]) + L.call("g")
+        sim = self.sim()
+        L.A.run_items(sim, items)
+        self.assertEqual(list(sim.mem[0x2000:0x2004]), [7] * 4)
+        self.assertEqual(int(sim.get("r9")), 4)
+        self.assertNotEqual(int(sim.get("r1")), 3)
+
+    def test_tail_jump(self):
+        # a jump to a name that is not one of the function's labels is a tail call: the callee, then done
+        items = ["j #g", *[[]] * 5, [L.P.st_i("r0", "p0", 0)]]
+        sim = self.sim()
+        sim.put("r0", 5)
+        self.assertFalse(L.A.run_items(sim, items))
+        self.assertEqual(list(sim.mem[0x2000:0x2004]), [7] * 4)
+        self.assertEqual(sim.mem[0x1000:0x1004].view(np.int32)[0], 0)
+
+    def test_ret_runs_its_delay_slots(self):
+        # the store in the first delay slot happens, the one after the fifth does not
+        items = ["ret lr", [L.P.st_i("r0", "p0", 0)], [], [], [], []]
+        items += [[L.P.st_i("r0", "p0", 4)]]
+        sim = self.sim()
+        sim.put("r0", 5)
+        L.A.run_items(sim, items)
+        self.assertEqual(list(sim.mem[0x1000:0x1008].view(np.int32)), [5, 0])
 
 
 if __name__ == "__main__":

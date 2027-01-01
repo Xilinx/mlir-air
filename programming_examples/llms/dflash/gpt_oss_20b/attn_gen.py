@@ -1883,7 +1883,8 @@ def blk_items(entry=(), causal=True):
 
 
 def run_items(sim, items):
-    """runs function() items on sim: branches taken as the registers say, a loop lc times"""
+    """runs function() items on sim: branches taken as the registers say, a loop lc times, a call (and a tail
+    jump) by sim.call; True if it ran to the end, False at a ret or a tail jump"""
     labels = {
         it[:-1]: i
         for i, it in enumerate(items)
@@ -1901,6 +1902,14 @@ def run_items(sim, items):
             seg = []
         if isinstance(it, Q.Loop):
             sim.run2(it.body * int(sim.get("lc")))
+        elif it == "ret lr":  # its delay slots, then done
+            sim.run2([b for b in items[i + 1 : i + 6] if isinstance(b, list)])
+            return False
+        elif "jl #" in it:
+            sim.call(it.split("jl #")[1].split()[0])
+        elif it.startswith("j #") and it[3:] not in labels:  # a tail jump
+            sim.call(it[3:])
+            return False
         elif it.startswith("j #"):
             i = labels[it[3:]]
             continue
@@ -1914,6 +1923,7 @@ def run_items(sim, items):
         i += 1
     if seg:
         sim.run2(seg)
+    return True
 
 
 def sim_blk(qb, kv, m, y, sk, block, pos, win, st=False, causal=True):

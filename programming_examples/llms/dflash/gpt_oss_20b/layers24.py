@@ -6,7 +6,7 @@
 # its reasons are in ARCHITECTURE.md.
 #
 # Tile map
-#   (2..5, 2..5)  the array (layers24_array.cc): per wave QKV (Q4_1, 4 passes
+#   (2..5, 2..5)  the array (layers24_gen.py's layers24_array.o): per wave QKV (Q4_1, 4 passes
 #                 over x1), the O projection as a column partial (column c:
 #                 pair c's 8 o chunks, held in L1, x all 24 row groups), then
 #                 T MoE units (moe16's turns; a column without a slot in the
@@ -26,7 +26,6 @@
 import argparse
 import json
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -68,7 +67,7 @@ STG = 256
 NPRM = 45 + 6 + 12 + 6 + 180  # PRM stages per wave and residual core
 TOKW = 64
 RING = 1 << 20
-# cnt words of the array program (layers24_array.cc)
+# cnt words of the array program (layers24_gen.AW)
 XP, WP, TALL, NR, LIVE, HF = 11, 24, 25, 26, 29, 5
 K2, K4, K8, K10, K11, K12, K23, K96, K119, KUNIT, K24 = range(40, 51)
 
@@ -81,29 +80,7 @@ def compile_kernels():
     attn_gen.kernel_object(".", "layers24_attn", attn_gen.LA_FUNCS)
     layers24_gen.kernel_object(".")
     layers24_gen.kernel_object(".", "layers24_res", layers24_gen.RES_FUNCS)
-    peano = os.environ["PEANO_INSTALL_DIR"]
-    inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    for name in ("layers24_array",):
-        subprocess.run(
-            [
-                f"{peano}/bin/clang++",
-                "-O2",
-                "-std=c++20",
-                "--target=aie2p-none-unknown-elf",
-                "-DNDEBUG",
-                "-D__AIE_API_AIE_ADF_HPP__",
-                "-Wno-parentheses",
-                "-Wno-deprecated-declarations",
-                "-Wno-unused-function",
-                f"-I{inc}",
-                f"-I{HERE / 'kernels'}",
-                "-c",
-                str(HERE / "kernels" / f"{name}.cc"),
-                "-o",
-                f"{name}.o",
-            ],
-            check=True,
-        )
+    layers24_gen.kernel_object(".", "layers24_array", layers24_gen.AR_FUNCS)
 
 
 def build_module(nl):
