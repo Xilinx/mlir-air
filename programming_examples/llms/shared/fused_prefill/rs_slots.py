@@ -461,7 +461,7 @@ class SlotExperts:
 
         from . import device as D
         from . import hostops as H
-        from .engine import expert_blocks
+        from .expert_blocks import expert_blocks
 
         xe = self.xe
         hr, tg, mg_max = D.HR, D.RS_TG, D.RS_MG
@@ -475,7 +475,7 @@ class SlotExperts:
         wrow_e = xe.expert_bytes // self.group
         state = []
         t0 = time.perf_counter()
-        for p, eb in enumerate(expert_blocks(top_i, top_v, cap, parts)):
+        for p, eb in enumerate(expert_blocks(top_i, top_v, cap, parts, hr * tg)):
             if not eb:
                 continue
             # the device's runs by mg, largest first (stable), as RSEngine.experts; the scatter in eb's order

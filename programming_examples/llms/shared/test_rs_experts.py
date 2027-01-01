@@ -8,7 +8,7 @@ up op's GLU drain is three C tasks per shim channel (AIR splits it per round), s
 a channel's four-deep task queue: txn_batch has each job's C task k wait for the job before's first. The experts are
 random Q4_K blocks as the model bundle stores them, laid out by Experts.pack; the reference dequantizes them as
 hostops.q4k_prefill rounds the constants. python3 test_rs_experts.py BUILD_DIR builds the device into BUILD_DIR unless
-it is there, then runs the cases.
+it is there, then runs the cases; the last checks a row's sum is the same run alone as in its batch.
 """
 
 import sys
@@ -134,6 +134,20 @@ def main(build_dir, n_experts=8):
     ti = np.argsort(rng.random((300, n_experts)), axis=1)[:, :8].astype(np.int64)
     tv = rng.uniform(0.05, 0.3, ti.shape).astype(np.float32)
     case(f"top-8 routing of 300 rows over {n_experts} experts", ti, tv, 4)
+    # a row's sum does not depend on the rest of the batch (expert_blocks): a skewed routing (experts of several
+    # blocks, parts of mixed mg), its tails and a 128-row chunk run alone equal the whole batch's rows bit for bit
+    p = 1.0 / np.arange(1, n_experts + 1) ** 1.5
+    ti = np.stack(
+        [rng.choice(n_experts, 4, replace=False, p=p / p.sum()) for _ in range(700)]
+    ).astype(np.int64)
+    tv = rng.uniform(0.05, 0.3, ti.shape).astype(np.float32)
+    h = rng.standard_normal((700, E)).astype(bfloat16).astype(np.float32)
+    whole = eng.run(h, ti, tv, 0)
+    same = True
+    for sl in (slice(1, 700), slice(129, 700), slice(256, 384)):
+        same &= bool(np.array_equal(eng.run(h[sl], ti[sl], tv[sl], 0), whole[sl]))
+    print(f"batch independence of 700 rows: {'PASS' if same else 'FAIL'}", flush=True)
+    ok &= same
     print("PASS!" if ok else "FAIL")
     return ok
 

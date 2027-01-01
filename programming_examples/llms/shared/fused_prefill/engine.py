@@ -25,6 +25,7 @@ from . import hostops as H
 from . import packing as P
 from . import txn_batch as TB
 from .elf_ctx import Prog
+from .expert_blocks import expert_blocks
 
 TO, FROM = (
     xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE,
@@ -103,36 +104,31 @@ def built_max_len(build_dir, default):
     return man.get("max_len") or default
 
 
+def check_prompt(n, past, max_len):
+    """Raises unless a prefill of up to max_len rows can take an n-token
+    prompt that continues past rows."""
+    if n > max_len:
+        raise ValueError(f"prompt of {n} tokens exceeds max_len {max_len}")
+    if not 0 <= past < n:
+        raise ValueError(f"past {past} of a {n}-token prompt")
+
+
+def resume_from(kept, valid, ids, past, block):
+    """The row a prefill of ids continuing past rows runs from: the first of
+    the block-row block that the rows end in which the last prefill left
+    (kept, the ids of its prompt, the first valid of them in place) and ids
+    still begins with."""
+    held, lim = 0, min(past, valid, len(kept))
+    while held < lim and kept[held] == ids[held]:
+        held += 1
+    return held // block * block
+
+
 def expert_slack(dn):
     """The bytes past an expert WE buffer's last expert that a down GEMM
     `dn` = (k, n) reads (its rows padded to the device's multiple), zero."""
     k, n = dn
     return (-(-n // D.NR) * D.NR - n) // 128 * (k // D.Q4K_COLS) * 4 * D.Q4K_PF_BYTES
-
-
-def expert_blocks(top_i, top_v, cap, parts):
-    """The routed experts' blocks, (mg, expert, rows, weights), in `parts`
-    parts: per expert from the highest id down (a shared expert, holding the
-    last slot and every row, goes first), its rows in order in blocks of up
-    to cap rows (mg of them per HR x RS_TG rows); a part is a run of
-    consecutive blocks, the parts near equal in blocks. Adding a row's
-    experts in block order then adds them in descending id order, whatever
-    the other rows of the batch."""
-    blocks = []
-    flat = top_i.ravel()
-    counts = np.bincount(flat, minlength=int(flat.max()) + 1)
-    order = np.argsort(flat, kind="stable")
-    start = np.concatenate([[0], np.cumsum(counts)])
-    rows_all, wt_all = order // top_i.shape[1], top_v.ravel()[order]
-    for e in np.nonzero(counts)[0][::-1]:
-        rows = rows_all[start[e] : start[e + 1]]
-        wt = wt_all[start[e] : start[e + 1]]
-        for r0 in range(0, len(rows), cap):
-            t = len(rows[r0 : r0 + cap])
-            mg = -(-t // (D.HR * D.RS_TG))
-            blocks.append((mg, int(e), rows[r0 : r0 + cap], wt[r0 : r0 + cap]))
-    cut = [len(blocks) * k // parts for k in range(parts + 1)]
-    return [blocks[a:b] for a, b in zip(cut, cut[1:])]
 
 
 class Engine:
@@ -951,7 +947,9 @@ class RSEngine(Engine):
             return out_
 
         state = []
-        for p, bl in enumerate(expert_blocks(top_i, top_v, hr * tg * D.RS_MG, parts)):
+        for p, bl in enumerate(
+            expert_blocks(top_i, top_v, hr * tg * D.RS_MG, parts, hr * tg)
+        ):
             if not bl:
                 continue
             order = sorted(range(len(bl)), key=lambda i: -bl[i][0])
