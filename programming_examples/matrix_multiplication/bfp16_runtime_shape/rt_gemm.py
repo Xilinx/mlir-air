@@ -73,11 +73,14 @@ def tensors(c, m_max, n_max, k_max, partial=None):
     return A, B, C, KS, GN, MR, NB, KB
 
 
-def emit(c, A, B, C, k, ks, gn, mr, nb, kb, partial=False):
+def emit(c, A, B, C, k, ks, gn, mr, nb, kb, partial=False, ddr=None, segment="seg"):
     """The GEMM of one chunk of c.M rows and up to c.N columns as one segment of the current launch body; ks, gn, mr,
     nb, kb: the dispatch's K steps, column groups, first row group, first column group and first K step (air.rtp).
     With partial, C is the f32 sum over the dispatch's K steps (no bf16 cast): a K of several pieces is that many
-    dispatches, summed by the host.
+    dispatches, summed by the host. ddr: (ks, gn, mr, nb, kb) of a build that runs one dispatch: the DDR side then
+    takes them as constants, which a full ELF's runtime sequence needs (its loop over windows, offsets of several
+    scalars); the cores and memtiles still take them at run time, so builds of other dispatches configure the array
+    the same way.
     """
     stripe, cast = k
     assert c.order == "b" and c.na == 2 and c.kt % 2 == 0
@@ -102,24 +105,54 @@ def emit(c, A, B, C, k, ks, gn, mr, nb, kb, partial=False):
     def npass():  # passes of the dispatch: its column groups times the row groups
         return gn.as_index() * c.gm
 
+    def dv(v, i):  # the DDR side's scalar i of (ks, gn, mr, nb, kb)
+        return v.as_index() if ddr is None else ddr[i]
+
     def c_pass(g, x, r):  # C of the chunk's row group r of its N tile (g, x)
-        rr = mr.as_index() + r
-        gg = nb.as_index() + g
+        rr = dv(mr, 2) + r
+        gg = dv(nb, 3) + g
         return C[gg : gg + 1, x : x + 1, rr : rr + 1, :]
 
     def b_group(
         g, x
     ):  # B of the chunk's column group g, column x: the dispatch's KS K steps from KB
-        gg = nb.as_index() + g
-        k0 = kb.as_index()
-        return B[gg : gg + 1, x : x + 1, k0 : k0 + ks.as_index(), :]
+        gg = dv(nb, 3) + g
+        k0 = dv(kb, 4)
+        return B[gg : gg + 1, x : x + 1, k0 : k0 + dv(ks, 0), :]
 
     def a_row(r):  # A of the chunk's row tile r: the dispatch's KS K steps from KB
-        rr = mr.as_index() * c.hm + r
-        k0 = kb.as_index()
-        return A[rr : rr + 1, k0 : k0 + ks.as_index(), :]
+        rr = dv(mr, 2) * c.hm + r
+        k0 = dv(kb, 4)
+        return A[rr : rr + 1, k0 : k0 + dv(ks, 0), :]
 
-    with air.segment(name="seg", params=[ks, gn, mr, nb, kb]) as seg:
+    def ddr_side():
+        # DDR side: every column's first group, then one trip per window of gm passes (the same passes in every
+        # column), moving what the window needs. A trip's drains come first, as the host arms them; then each
+        # column's next group (an offset column needs it within the window); then the window's A. The last
+        # window is its own trip: there an offset column wraps to group 0.
+        for x in range(c.hn):
+            bl2.put(b_group(0, x), indices=[x])
+
+        def window(w, nxt, last=False):
+            for x in range(c.hn):
+                for v in air.sequential(c.gm - offs[x]):
+                    cl3.get(c_pass(w, x, v), indices=[x])
+                if offs[x]:
+                    for v in air.sequential(offs[x]):
+                        cl3.get(c_pass(nxt, x, c.gm - offs[x] + v), indices=[x])
+            for x in range(c.hn):
+                if offs[x] or not last:
+                    bl2.put(b_group(nxt, x), indices=[x])
+            for i in air.sequential(c.gm):
+                for y in range(c.hm):
+                    al2.put(a_row(i * c.hm + y), indices=[y])
+
+        nw = dv(gn, 1)
+        for w in air.sequential(nw - 1):
+            window(w, w + 1)
+        window(nw - 1, 0, last=True)
+
+    with air.segment(name=segment, params=[ks, gn, mr, nb, kb]) as seg:
 
         @seg.body
         def _():
@@ -191,30 +224,9 @@ def emit(c, A, B, C, k, ks, gn, mr, nb, kb, partial=False):
                             al2.get(l2_a[y][u], indices=[y])
                             ach.put(l2_a[y][u], indices=[0, y])
 
-            # DDR side: every column's first group, then one trip per window of gm passes (the same passes in every
-            # column), moving what the window needs. A trip's drains come first, as the host arms them; then each
-            # column's next group (an offset column needs it within the window); then the window's A. The last
-            # window is its own trip: there an offset column wraps to group 0.
-            for x in range(c.hn):
-                bl2.put(b_group(0, x), indices=[x])
-
-            def window(w, nxt, last=False):
-                for x in range(c.hn):
-                    for v in air.sequential(c.gm - offs[x]):
-                        cl3.get(c_pass(w, x, v), indices=[x])
-                    if offs[x]:
-                        for v in air.sequential(offs[x]):
-                            cl3.get(c_pass(nxt, x, c.gm - offs[x] + v), indices=[x])
-                for x in range(c.hn):
-                    if offs[x] or not last:
-                        bl2.put(b_group(nxt, x), indices=[x])
-                for i in air.sequential(c.gm):
-                    for y in range(c.hm):
-                        al2.put(a_row(i * c.hm + y), indices=[y])
-
-            for w in air.sequential(gn.as_index() - 1):
-                window(w, w + 1)
-            window(gn.as_index() - 1, 0, last=True)
+            # (a build of one dispatch moves the DDR side to the launch body instead: see below)
+            if ddr is None:
+                ddr_side()
 
             with air.herd(
                 [range(c.hn), range(c.hm)],
@@ -243,21 +255,37 @@ def emit(c, A, B, C, k, ks, gn, mr, nb, kb, partial=False):
                             acc[0 : c.c_tile * c_bytes], indices=[tx, ty]
                         )  # bytes of C
 
+    # Outside the segment, builds of different dispatches keep one segment body: the same device.
+    if ddr is not None:
+        ddr_side()
 
-def build(c, kernel_o, m_max, n_max, k_max=None, partial=None):
+
+def build(
+    c,
+    kernel_o,
+    m_max,
+    n_max,
+    k_max=None,
+    partial=None,
+    ddr=None,
+    name="gemm",
+    segment="seg",
+):
     """The build; with partial (by default: k_max above c.K), C is the f32 sum of one K piece, else its bf16 rounding
-    (a K above c.K is then pieces each rounded to bf16 before the host adds them)."""
+    (a K above c.K is then pieces each rounded to bf16 before the host adds them). ddr: as emit's; name: the
+    launch's (its func's) and segment: the
+    segment's (its device's), to tell several builds in one module apart."""
     k_max = k_max or c.K
     if partial is None:
         partial = k_max > c.K
     k = G.kernels(kernel_o)
     A, B, C, KS, GN, MR, NB, KB = tensors(c, m_max, n_max, k_max, partial)
-    with air.launch([range(1)], name="gemm") as launch:
+    with air.launch([range(1)], name=name) as launch:
 
         @launch.body
         def _(gl):
             rtp = [air.rtp(t.value) for t in (KS, GN, MR, NB, KB)]
-            emit(c, A, B, C, k, *rtp, partial=partial)
+            emit(c, A, B, C, k, *rtp, partial=partial, ddr=ddr, segment=segment)
 
     return launch
 

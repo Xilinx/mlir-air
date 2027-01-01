@@ -136,6 +136,49 @@ def poll(r):
     return str(r.state())
 
 
+# the device of a prefill ELF's GEMMs (elf_texts)
+ELF_SEGMENT = "gemm"
+
+
+def elf_func(kind, chunk, piece):
+    """The func of GEMM kind's dispatch of column chunk `chunk` and K piece
+    `piece` in a prefill ELF (elf_texts)."""
+    return f"{kind}_c{chunk}_k{piece}"
+
+
+def elf_texts(out_dir, M, kinds, ops):
+    """The GEMMs of chunks of M rows for a prefill ELF (build.build_elf): a
+    func per dispatch (elf_func) of each kind (kinds: build's; ops: kind ->
+    (K, N, column chunks), as RtGemm takes them), all on one device, each with
+    its DDR side fixed (the example's ddr), and the directory of the objects
+    their cores link."""
+    R = rt_example()
+    out = Path(out_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    kernel_o = _microkernel(out, TM, TN)
+    # one array configuration for every kind: the largest K piece and N
+    c = R.G.Config(M, max(k[1] for k in kinds), max(k[2] for k in kinds))
+    texts = []
+    for kind, _, NB, KK in kinds:
+        K, N, n_split = ops[kind]
+        cg = padded_n(N) // GROUP // n_split
+        for ch in range(n_split):
+            for i, (kb, ks) in enumerate(R.k_pieces(K // TK, RT_KP // TK)):
+                launch = R.build(
+                    c,
+                    str(kernel_o),
+                    M,
+                    NB,
+                    KK,
+                    partial=False,
+                    ddr=(ks, cg, 0, ch * cg, kb),
+                    name=elf_func(kind, ch, i),
+                    segment=ELF_SEGMENT,
+                )
+                texts.append(str(launch.build(target="npu2")))
+    return texts, out
+
+
 def gemm_ctx(xclbin):
     """build's xclbin on its hw context, shared by its kernels."""
     ctx = Ctx(xrt.device(0), xclbin)
@@ -191,16 +234,29 @@ class RtGemm:
     def __init__(self, ctx, kind, M, K, N, lib, n_split=1):
         from air.backend.txn_builder import TxnBuilder
 
+        from .elf_ctx import ElfCtx
+
         self.M, self.K, self.N, self.lib, self.ctx = M, K, N, lib, ctx
-        kmap = json.loads(Path(ctx.path).with_suffix(".kernels.json").read_text())
-        self.kname = kmap[kind]
-        self.kern = xrt.kernel(ctx.ctx, self.kname)
         self.dev_t, self.n_runs = 0.0, 0
         self.NP = padded_n(N)
         self.gn = self.NP // GROUP
         self.pieces = rt_example().k_pieces(K // TK, RT_KP // TK)
         assert self.gn % n_split == 0, (self.gn, n_split)
         self.cg = self.gn // n_split  # column groups a chunk
+        # On a prefill ELF (elf_ctx.ElfCtx, elf_texts' funcs) a dispatch is its
+        # func's run, its scalars in the scratchpad.
+        self.elf = isinstance(ctx, ElfCtx)
+        if self.elf:
+            self.kern = None
+            self.funcs = {
+                (ch, i): (elf_func(kind, ch, i), [ks, self.cg, 0, ch * self.cg, kb])
+                for ch in range(n_split)
+                for i, (kb, ks) in enumerate(self.pieces)
+            }
+            return
+        kmap = json.loads(Path(ctx.path).with_suffix(".kernels.json").read_text())
+        self.kname = kmap[kind]
+        self.kern = xrt.kernel(ctx.ctx, self.kname)
         txn = TxnBuilder(
             str(Path(ctx.path).with_name(f"{Path(ctx.path).stem}_{kind}.txn.h"))
         )
@@ -215,7 +271,8 @@ class RtGemm:
 
     def rebind(self):
         """The kernel again, on its context reopened (Ctx.open)."""
-        self.kern = xrt.kernel(self.ctx.ctx, self.kname)
+        if not self.elf:
+            self.kern = xrt.kernel(self.ctx.ctx, self.kname)
 
     def bo(self, nbytes, arg):
         """A buffer of nbytes for argument arg (0 A, 1 B, 2 C) and its bytes."""
@@ -258,6 +315,12 @@ class RtGemm:
         return out
 
     def start(self, a, b, c, piece=0, chunk=0):
+        if self.elf:
+            func, scalars = self.funcs[chunk, piece]
+            ec, bos = self.ctx, [a[0], b, c[0]]
+            ec.use(ec.device[func], bos)
+            r = ec.run_now(f"run_{func}", bos, scalars)
+            return (r, c, time.perf_counter(), chunk)
         r = xrt.run(self.kern)
         for i, v in enumerate((3, *self.insts[chunk, piece], a[0], b, c[0])):
             r.set_arg(i, v)

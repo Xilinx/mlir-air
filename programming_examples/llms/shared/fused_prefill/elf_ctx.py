@@ -116,6 +116,9 @@ class ElfCtx:
         self._ctx, self.k, self.enc = None, {}, {}
         self.cur, self.need_init = None, True
         self.dummy = []
+        self.switches = (
+            []
+        )  # the last switch's runs (use), checked by the next use, park or free
         self.runs = []  # the Engine's prepared runs (_Run)
         self.by_op = {}
 
@@ -222,33 +225,41 @@ class ElfCtx:
     # ---- the array's configuration ----
 
     def use(self, device, bos=()):
-        """device configured and kept, unless it already is; the caller's
-        runs queue behind it."""
+        """device configured and kept, unless it already is. The switch is
+        queued, not waited for: the context runs its runs in order, so the
+        caller's runs start after it. The previous switch is checked first,
+        so no more than one switch's runs are ever outstanding."""
         if self.cur == device:
             return
         t0 = time.perf_counter()
-        runs = []
+        self._settle()
         if self.need_init:
-            runs.append(self._start("reconfig_init"))
+            self.switches.append(self._start("reconfig_init"))
         elif self.cur is not None:
-            runs.append(self._start(f"td_{self.cur}"))
-        runs.append(self._start(f"cfg_{device}", bos))
-        self._wait(runs, f"configure {device}")
+            self.switches.append(self._start(f"td_{self.cur}"))
+        self.switches.append(self._start(f"cfg_{device}", bos))
         self.cur, self.need_init = device, False
         self.by_op["switch"] = self.by_op.get("switch", 0.0) + time.perf_counter() - t0
+
+    def _settle(self):
+        """The queued switches ended, each checked."""
+        runs, self.switches = self.switches, []
+        self._wait(runs, "switch")
 
     def park(self):
         """Nothing resident, before the context idles or another context
         opens or runs; the next use starts from reconfig_init."""
         if self.cur is not None and self._ctx is not None:
-            self._wait([self._start(f"td_{self.cur}")], f"tear down {self.cur}")
+            self.switches.append(self._start(f"td_{self.cur}"))
+        self._settle()
         self.cur, self.need_init = None, True
 
     def free(self):
         """The array as reconfig_init leaves it, for a sequence that configures
         devices of its own and ends torn down."""
         if self.need_init:
-            self._wait([self._start("reconfig_init")], "reconfig_init")
+            self.switches.append(self._start("reconfig_init"))
         elif self.cur is not None:
-            self._wait([self._start(f"td_{self.cur}")], f"tear down {self.cur}")
+            self.switches.append(self._start(f"td_{self.cur}"))
+        self._settle()
         self.cur, self.need_init = None, False

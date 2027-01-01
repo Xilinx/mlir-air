@@ -77,11 +77,13 @@ class RtDense(RP.RtPrefill):
     """pf's layers (pf a loaded fused prefill of a model takes() takes) on the
     builds in rt_dir."""
 
-    def __init__(self, rt_dir, pf, threads=16):
+    def __init__(self, rt_dir, pf, threads=16, idle=False):
         self.pf, self.fd = pf, pf.desc
         self.eps = self.post_eps = pf.eps
         man = json.loads((Path(rt_dir) / "rt_dense.json").read_text())
-        super().__init__(rt_dir, rt_desc(self.fd, man["max_len"]), None, None, threads)
+        super().__init__(
+            rt_dir, rt_desc(self.fd, man["max_len"]), None, None, threads, idle
+        )
         ang = np.arange(self.max_len)[:, None] * pf.inv_freq["a"][None]
         self.cs = np.ascontiguousarray(np.cos(ang) * pf.rope_scale, np.float32)
         self.sn = np.ascontiguousarray(np.sin(ang) * pf.rope_scale, np.float32)
@@ -320,7 +322,7 @@ class RtLayerPrefill(WrappedPrefill):
     def __init__(self, pf, build_dir, idle=False, min_len=1):
         super().__init__(pf)
         cls = RtPhi2 if pf.desc.family == "phi2" else RtDense
-        self.rt = cls(Path(build_dir) / RT_DIR, pf)
+        self.rt = cls(Path(build_dir) / RT_DIR, pf, idle=idle)
         self.idle = idle
         self.min_len = min_len
         if idle:
