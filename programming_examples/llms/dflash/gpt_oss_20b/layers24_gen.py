@@ -2486,6 +2486,20 @@ MZ_TAIL = {
 }
 
 
+def mz_function(f, grow=None, probe=False):
+    """moe16.o's function f as assembler text"""
+    return Q.function(
+        f,
+        mz_items_of(f),
+        args=MZ_ARGS,
+        key=KEY,
+        rnd=f in MZ_RND,
+        tail=MZ_TAIL.get(f),
+        grow=grow,
+        probe=probe,
+    )
+
+
 def mz_items_of(f):
     return {
         "moe16_reset": mz_reset_items,
@@ -3834,8 +3848,10 @@ def mz_model(f, b, sc=()):
 
 
 def mz_inputs(rng, f, words=None, ctl=None):
-    """ar_inputs' buffers and the controller's: a plan head in tb / pb (ctl: cs[52..55] and cs[56..59])"""
-    b = ar_inputs(rng, f, words)
+    """ar_inputs' buffers (a plan chunk in x when moe16_xin reads a header) and the controller's: a plan head in
+    tb / pb (ctl: cs[52..55] and cs[56..59])"""
+    header = f == "moe16_xin" and (words or {}).get("HDR")
+    b = ar_inputs(rng, "mo_xin" if header else f, words)
     b.update({n: rng.integers(0, 256, 256, dtype=np.uint8) for n in ("tb", "pb", "cs")})
     for n in ("tb", "pb"):
         pl = b[n].view(np.int32)
@@ -3866,13 +3882,15 @@ MZ_CASES = [  # (function, scalars, cnt words, cs words 52..59)
     ("moe16_ctl", (), {}, (1, 3, 4, 8, 9, 10, 10, 9)),  # kind 3: x
     ("moe16_ctl", (), {}, (1, 0, 1, 19, 20, 21, 20, 20)),
 ]
-# moe16_step from (PASS, CB, J, LOCAL, PEND, STEP): mo_step's, the step past a pass's last pair, a turn's last
-# step and a column's last turn (TURN 2, NTURN 3)
-MZ_STEP_CASES = [c + (3,) for c in STEP_CASES] + [
-    (1, 0, 6, 12, 6, 300),
-    (4, 0, 2, 12, 6, 1300),
-    (4, 22, 22, 0, 0, UNIT - 1),
-    (4, 22, 21, 0, 0, UNIT - 2),
+# moe16_step from ((PASS, CB, J, LOCAL, PEND, STEP), cnt words): mo_step's, the step past a pass's last pair, a
+# turn's last step with a turn left and on the column's last turn
+LAST = {"TURN": 2, "NTURN": 3}
+MZ_STEP_CASES = [(c + (3,), LAST) for c in STEP_CASES] + [
+    ((1, 0, 6, 12, 6, 300), LAST),
+    ((4, 0, 2, 12, 6, 1300), LAST),
+    ((4, 22, 22, 0, 0, UNIT - 1), {"TURN": 0, "NTURN": 3}),
+    ((4, 22, 22, 0, 0, UNIT - 1), LAST),
+    ((4, 22, 21, 0, 0, UNIT - 2), LAST),
 ]
 
 
@@ -3880,7 +3898,7 @@ def sim_moe16_all(seed=0):
     bad = []
     rng = np.random.default_rng(seed)
     cases = [c for c in MZ_CASES for _ in range(3)]
-    cases += [("moe16_step", (), {"TURN": 2, "NTURN": 3}, s) for s in MZ_STEP_CASES]
+    cases += [("moe16_step", (), w, s) for s, w in MZ_STEP_CASES]
     for f, sc, w, state in cases:
         ctl = state if f != "moe16_step" else None
         b = mz_inputs(rng, f, w, ctl)
@@ -4076,19 +4094,7 @@ def kernel_object(directory, name="layers24_plan", funcs=PLAN_FUNCS):
             )
             return text + Q.emit(grow, probe, ("q41_b8_flush", "q41_b8_block"))
         if name == "moe16":
-            text = "".join(
-                Q.function(
-                    f,
-                    mz_items_of(f),
-                    args=MZ_ARGS,
-                    key=KEY,
-                    rnd=f in MZ_RND,
-                    tail=MZ_TAIL.get(f),
-                    grow=grow.get(f, set()),
-                    probe=probe,
-                )
-                for f in funcs
-            )
+            text = "".join(mz_function(f, grow.get(f, set()), probe) for f in funcs)
             return text + X.emit(grow, probe, ("mx_b8_block", "mx_b8_glu"))
         # pl24_plan's loops are pl_plan's, labelled with plan_gen's key
         text = "".join(

@@ -174,6 +174,13 @@ class Moe16(unittest.TestCase):
         finally:
             L.mz_ctl_model = orig
 
+    def test_rounding_mode(self):
+        # the scores' limbs round as crRnd stands (the first turn's plan comes before any step sets it); the
+        # step sets it
+        for f in ("moe16_xin", "moe16_readplan"):
+            self.assertNotIn("crrnd", L.mz_function(f), f)
+        self.assertIn("crrnd", L.mz_function("moe16_step"))
+
     def test_labels_unique(self):
         labels = [
             it
