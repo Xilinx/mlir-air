@@ -25,6 +25,7 @@ from . import hostops as H
 from . import packing as P
 from . import txn_batch as TB
 from .elf_ctx import Prog
+from .expert_blocks import expert_blocks
 
 TO, FROM = (
     xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE,
@@ -891,34 +892,18 @@ class RSEngine(Engine):
 
     def experts(self, h, top_i, top_v, j, dn_off, gu, dn, parts=4, queued=None):
         """The routed experts' weighted sum of layer j (hold_experts), as
-        FastFlowLM's prefill: per expert, busiest first, blocks of up to
-        4 x 16 x RS_MG rows (core row ty taking rows 16 mg ty .. 16 mg
-        (ty + 1)), all of them in one gate | up run whose GLU drain writes the
-        down's A (device.RS_GLU; the gate | up weights laid out as rs_glu
-        takes them, prefill.py) and one down run reading it (txn_batch), the
-        blocks by mg, largest first. The blocks go in `parts` parts, so the
-        host's tiling and scatter of one overlap the device's runs on the
-        others. dn_off: the down weights' bytes into an expert. queued(), if
-        given, runs once every run is queued, before the waits for the down
-        runs (a caller's own device work then queues behind them)."""
+        FastFlowLM's prefill: per expert, blocks of up to 4 x 16 x RS_MG rows
+        (core row ty taking rows 16 mg ty .. 16 mg (ty + 1)), all of them in
+        one gate | up run whose GLU drain writes the down's A (device.RS_GLU;
+        the gate | up weights laid out as rs_glu takes them, prefill.py) and
+        one down run reading it (txn_batch), the blocks by mg, largest first.
+        The blocks go in `parts` parts (expert_blocks), so the host's tiling
+        and scatter of one overlap the device's runs on the others; the
+        scatter adds a row's experts in descending id order. dn_off: the down
+        weights' bytes into an expert. queued(), if given, runs once every run
+        is queued, before the waits for the down runs (a caller's own device
+        work then queues behind them)."""
         hr, tg = D.HR, D.RS_TG
-        cap = hr * tg * D.RS_MG
-        blocks = []
-        # each expert's (row, slot)s in row-major order: one stable sort
-        flat = top_i.ravel()
-        counts = np.bincount(flat, minlength=int(flat.max()) + 1)
-        order = np.argsort(flat, kind="stable")
-        start = np.concatenate([[0], np.cumsum(counts)])
-        rows_all, wt_all = order // top_i.shape[1], top_v.ravel()[order]
-        for e in np.argsort(-counts, kind="stable"):
-            if counts[e] == 0:
-                break
-            rows = rows_all[start[e] : start[e + 1]]
-            wt = wt_all[start[e] : start[e + 1]]
-            for r0 in range(0, len(rows), cap):
-                t = len(rows[r0 : r0 + cap])
-                mg = -(-t // (hr * tg))
-                blocks.append((mg, int(e), rows[r0 : r0 + cap], wt[r0 : r0 + cap]))
         wl = self.layer_wbo(j)
         npd = D.rs_npad(dn[1], self.cfg)
         rd = npd // D.rs_nr(self.cfg)
@@ -942,7 +927,9 @@ class RSEngine(Engine):
             return out_
 
         state = []
-        for p, bl in enumerate(blocks[i::parts] for i in range(parts)):
+        for p, bl in enumerate(
+            expert_blocks(top_i, top_v, hr * tg * D.RS_MG, parts, hr * tg)
+        ):
             if not bl:
                 continue
             order = sorted(range(len(bl)), key=lambda i: -bl[i][0])
@@ -982,9 +969,7 @@ class RSEngine(Engine):
             nb = int(o["dc"][-1])
             self._wait_batch(s["dn"], "edn", c, nb)
             cm = np.frombuffer(c.map(), bfloat16, count=nb // 2)
-            jobs = [
-                (int(o["dc"][i]) // 2, bl[b][0], bl[b][2], bl[b][3])
-                for i, b in enumerate(order)
-            ]
+            at = {b: int(o["dc"][i]) // 2 for i, b in enumerate(order)}
+            jobs = [(at[b], mg, rows, wt) for b, (mg, _, rows, wt) in enumerate(bl)]
             H.rs_scatter_n(out, cm, self.cfg.gnc, rd, jobs, dn[1])
         return out
