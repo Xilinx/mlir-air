@@ -133,10 +133,10 @@ module attributes {transform.with_named_sequence} {
             transform.apply_patterns.canonicalization} : !transform.any_op
         transform.apply_cse to %func3 : !transform.any_op
 
-        // Hoist static alloc out of the loops
+        // Hoist the L2 allocs out of the loops; the L1 tiles stay in the herd
         %func8 = transform.structured.match ops{["func.func"]} in %arg1
           : (!transform.any_op) -> !transform.any_op
-        transform.air.hoist_static_alloc %func8 : (!transform.any_op) -> ()
+        transform.air.hoist_static_alloc %func8 <{memory_space = 1 : i32}> : (!transform.any_op) -> ()
 
         // Peel the for loop
         %for_op = transform.structured.match ops{["scf.for"]} in %arg1 : (!transform.any_op) -> !transform.op<"scf.for">

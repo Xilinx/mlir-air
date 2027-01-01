@@ -273,3 +273,37 @@ module {
     return
   }
 }
+
+// -----
+
+// Each core fills the whole buffer and then reads it. It is still one buffer
+// the cores share: each may read what another core's fill left there. So the
+// alloc stays outside the herd.
+
+// CHECK-LABEL: func.func @every_core_fills_then_reads
+// CHECK: memref.alloc() : memref<64xbf16, 2 : i32>
+// CHECK: air.herd @h
+// CHECK-NOT: memref.alloc() : memref<64xbf16, 2 : i32>
+// CHECK: memref.dealloc %{{.*}} : memref<64xbf16, 2 : i32>
+
+module {
+  func.func private @sink(memref<16xbf16, 2 : i32>)
+  func.func @every_core_fills_then_reads() {
+    %c2 = arith.constant 2 : index
+    %c1 = arith.constant 1 : index
+    %scratch = memref.alloc() : memref<64xbf16, 2 : i32>
+    air.herd @h tile (%x, %y) in (%sx=%c2, %sy=%c1) args(%buf=%scratch) : memref<64xbf16, 2 : i32> {
+      %c0 = arith.constant 0 : index
+      %cst = arith.constant 2.0 : bf16
+      %cst0 = arith.constant 0.0 : bf16
+      linalg.fill ins(%cst : bf16) outs(%buf : memref<64xbf16, 2 : i32>)
+      %v = vector.transfer_read %buf[%c0], %cst0 {in_bounds = [true]} : memref<64xbf16, 2 : i32>, vector<16xbf16>
+      %priv = memref.alloc() : memref<16xbf16, 2 : i32>
+      vector.transfer_write %v, %priv[%c0] {in_bounds = [true]} : vector<16xbf16>, memref<16xbf16, 2 : i32>
+      func.call @sink(%priv) : (memref<16xbf16, 2 : i32>) -> ()
+      memref.dealloc %priv : memref<16xbf16, 2 : i32>
+    }
+    memref.dealloc %scratch : memref<64xbf16, 2 : i32>
+    return
+  }
+}
