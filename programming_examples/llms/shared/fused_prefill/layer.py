@@ -101,9 +101,13 @@ class WrappedPrefill:
     def __getattr__(self, name):
         return getattr(self.pf, name)
 
-    def fall_back(self, ids, logits_from):
-        """pf's prefill of ids."""
-        z = self.pf.prefill(ids, logits_from)
+    def fall_back(self, ids, logits_from, past=0):
+        """pf's prefill of ids (past: as RtLayerPrefill's, only a prefill that continues takes it)."""
+        z = (
+            self.pf.prefill(ids, logits_from, past=past)
+            if past
+            else self.pf.prefill(ids, logits_from)
+        )
         self.kv, self.current_context_length = self.pf.kv, len(ids)
         self.last_path = getattr(self.pf, "last_path", None) or FUSED
         return z
@@ -267,8 +271,9 @@ class LayerPrefill(WrappedPrefill):
         self.args[(S, L)] = a
         return a
 
-    def prefill(self, ids, logits_from=None):
-        """As pf.prefill: the last token's logits, or with logits_from the logits of every row from there on."""
+    def prefill(self, ids, logits_from=None, past=0):
+        """As pf.prefill: the last token's logits, or with logits_from the logits of every row from there on. A
+        continuation (past) is pf's."""
         from llama32_1b_prefill import _bfp16_kv_heads, _bfp16_layer_call
         from air_examples.llms.shared.builders import layer_bfp16 as LB
 
@@ -277,8 +282,12 @@ class LayerPrefill(WrappedPrefill):
         if n > self.pf.max_len:
             raise ValueError(f"prompt of {n} tokens exceeds max_len {self.pf.max_len}")
         S = min((S for S in self.buckets if S >= n), default=None)
-        if S is None:
-            return self.fall_back(ids, logits_from)
+        if S is None or past:
+            return self.fall_back(ids, logits_from, past)
+        # the context moves on without pf's kept keys and values
+        forget = getattr(self.pf, "forget", None)
+        if forget:
+            forget()
         name, shapes = self.buckets[S]
         static = LB.STATIC | ({LB.PRM} if self.fix else set())
         x = np.zeros((S, self.desc.d), bfloat16)

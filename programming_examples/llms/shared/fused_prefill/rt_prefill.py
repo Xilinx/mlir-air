@@ -136,6 +136,9 @@ class RtPrefill:
         self.g = self.gx["qgkv"][desc.gms[-1]]
         self.times, self.dev_t = {}, 0.0
         self.bufs = {}
+        # the ids of the last prefill, and the rows of them whose keys and
+        # values the K | V buffers hold (prefill's continuation)
+        self.ids, self.valid = [], 0
 
     def suspend(self):
         """Close the hw contexts (the buffers stay): kernels of another
@@ -146,7 +149,7 @@ class RtPrefill:
             g.kern = None
         for c in self.ctxs.values():
             c.close()
-        self.fa.ctx.clear()
+        self.fa.clear()
         self.suspended = True
 
     def resume(self):
@@ -241,20 +244,52 @@ class RtPrefill:
 
     # ---- a prompt ----
 
-    def prefill(self, ids):
-        """The prompt's hidden states after the last layer, float32 [n, d]."""
+    def prefill(self, ids, past=0):
+        """The prompt's hidden states after the last layer, float32 [len(ids)
+        - past, d]: those of its rows past on. past: the rows whose keys and
+        values every layer's K | V buffer holds already (an earlier prefill's
+        of the same first rows, which this one continues). It takes the rows
+        the last prefill left that ids still begins with (valid, and their
+        ids the same; rows a decode added after it run here), and runs from
+        the 64-row block those end in, its earlier rows again (the
+        attention's packed operands group a block's rows), as they ran
+        before."""
         ids = [int(t) for t in np.asarray(ids).reshape(-1)]
         n = len(ids)
+        self.check(n, past)
+        start = self.resume_row(ids, past)
+        self.valid = start  # until this prefill's rows are in
+        x = np.ascontiguousarray(self.embed(ids[start:]), np.float32)
+        self.x0 = start  # the position of x's first row
+        for r0, r1 in FA.blocks(self.desc, n, start):
+            self._run(x, r0, r1)
+        self.n = n
+        self.ids, self.valid = ids, n
+        return x[past - start :]
+
+    def check(self, n, past):
+        """Raises if prefill cannot take an n-token prompt that continues past
+        rows (before a subclass changes its kept rows)."""
         if n > self.max_len:
             raise ValueError(f"prompt of {n} tokens exceeds max_len {self.max_len}")
-        x = np.ascontiguousarray(self.embed(ids), np.float32)
-        chunks = [(r0, min(CHUNK, n - r0)) for r0 in range(0, n, CHUNK)]
-        for r0, r1 in FA.blocks(self.desc, n):
-            self._run(x, r0, r1, chunks)
-        self.n = n
-        return x
+        if not 0 <= past < n:
+            raise ValueError(f"past {past} of a {n}-token prompt")
+        if past and FA.padded(n) > FA.caps(self.desc)[1]:
+            raise NotImplementedError(
+                f"a continuation to {n} tokens: past the keys the attention's "
+                "run-time builds hold"
+            )
 
-    def _run(self, x, b0, b1, chunks):
+    def resume_row(self, ids, past):
+        """The row a prefill of ids continuing past rows runs from: the first
+        of the 64-row block the rows end in that the last prefill left (valid)
+        and ids still begins with."""
+        held, lim = 0, min(past, self.valid, len(self.ids))
+        while held < lim and self.ids[held] == ids[held]:
+            held += 1
+        return held // 64 * 64
+
+    def _run(self, x, b0, b1):
         """Every layer for block [b0, b1) of the prompt, x in place. Its rows go
         in one or two halves (rt_attn.half_rows), each through six stages a layer: 0 the input norm and the q | k | v GEMM,
         1 attention_pre and the attention, 2 attention_post and the o GEMM, 3
@@ -265,19 +300,27 @@ class RtPrefill:
         queued behind it, the two halves' runs of a hw context go back to
         back (a change of hw context reloads the array), and the next layer's
         first half starts before this one's second half ends."""
-        n = b1 - b0
-        gm = FA.half_rows(self.desc, n)
-        self.fa.prepare(b0, b1, gm)
+        # the halves run from the q pass b0 is in (rt_attn.halves); their rows
+        # are the block's
+        gm = FA.half_rows(self.desc, b1 - b0 // 256 * 256)
+        hv = FA.halves(b0, b1, gm)
+        # a continuation's blocks (from a row past 0) on the attention's
+        # run-time builds; a prompt's from its first row on its fixed kernels
+        self.fa.prepare(b0, b1, gm, rt=self.x0 > 0)
         self.G = {op: v[gm] for op, v in self.gx.items()}
         self.g = self.G["qgkv"]
         self.A, self.C, self.U, self.acc = self._gemm_bufs(gm)
         self.packed = {}
-        self.rows = [(b0 + h * gm, min(gm, n - h * gm)) for h in range(-(-n // gm))]
-        self.hchunks = [
-            [c for c, (r0, _) in enumerate(chunks) if h0 <= r0 < h0 + gm]
-            for h0, _ in self.rows
-        ]
-        self.chunks, self.pend = chunks, {}
+        self.rows = [(max(b0, s), min(b1, e) - max(b0, s)) for s, e in hv]
+        # each half's rows in chunks of CHUNK rows from its first
+        self.chunks, self.hchunks = [], []
+        for h0, t in self.rows:
+            c0 = len(self.chunks)
+            self.chunks += [
+                (r, min(CHUNK, h0 + t - r)) for r in range(h0, h0 + t, CHUNK)
+            ]
+            self.hchunks.append(list(range(c0, len(self.chunks))))
+        self.pend = {}
         stages = (
             self._s_qkv,
             self._s_attn,
@@ -293,6 +336,10 @@ class RtPrefill:
             for st, h, dj in ORDER[len(self.rows)]:
                 if j + dj < nl:
                     stages[st](x, j + dj, h)
+
+    def _x(self, x, r0, t):
+        """x's rows of positions [r0, r0 + t) (x starts at position x0)."""
+        return x[r0 - self.x0 : r0 - self.x0 + t]
 
     def _rms_pack(self, A, x, t, w, b=None):
         """rms(x[:t]) * w (w None: x itself; with a bias b, LayerNorm) into
@@ -325,7 +372,7 @@ class RtPrefill:
         # packed by the previous layer's _s_post but in the first layer
         if not self.packed.pop(h, False):
             nm = self.norms[j]
-            self._rms_pack(A, x[r0 : r0 + t], t, nm["attn"], nm.get("attn_b"))
+            self._rms_pack(A, self._x(x, r0, t), t, nm["attn"], nm.get("attn_b"))
             self._share_input(h)
         self.pend[("qgkv", h)] = self._start("qgkv", j, h, A[0])
 
@@ -364,9 +411,9 @@ class RtPrefill:
         cs = self._cs("o", self.pend.pop(("o", h)), t, h)
         Au = self.A[h]["u"]
         if self.desc.parallel:  # Au holds the layer's input norm already
-            self._post_add(cs, x[r0 : r0 + t], t, None, ob=nm.get("o_bias"))
+            self._post_add(cs, self._x(x, r0, t), t, None, ob=nm.get("o_bias"))
         else:
-            self._post_add(cs, x[r0 : r0 + t], t, nm["attn_post"], Au, nm["ffn"])
+            self._post_add(cs, self._x(x, r0, t), t, nm["attn_post"], Au, nm["ffn"])
         g, Wt, C = self.G["gu"], self.wt[j]["gu"], self.C[h]["gu"]
         self.pend[("gu", h)] = [
             [g.start(Au[0], Wt, C[kp], kp, ch) for kp in range(len(g.pieces))]
@@ -412,7 +459,7 @@ class RtPrefill:
         nxt = j + 1 < len(self.layers)
         nn = self.norms[j + 1] if nxt else {}
         self._post_add(
-            cs, x[r0 : r0 + t], t, self.norms[j]["ffn_post"],
+            cs, self._x(x, r0, t), t, self.norms[j]["ffn_post"],
             *((self.A[h]["x"], nn["attn"]) if nxt else ()),
             ob=self.norms[j].get("dn_bias"), bn=nn.get("attn_b"),
         )  # fmt: skip

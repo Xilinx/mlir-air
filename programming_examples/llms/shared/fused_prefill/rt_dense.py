@@ -145,9 +145,19 @@ class RtDense(RP.RtPrefill):
     def windowed(self, L):
         return False
 
-    def prefill(self, ids):
-        self.kv = [([], []) for _ in self.layers]
-        return super().prefill(ids)
+    def prefill(self, ids, past=0):
+        """RtPrefill.prefill; the decode's kept keys and values (kv) start
+        over, or with past (a continuation) keep their rows before the row it
+        runs from (resume_row) and take its rows."""
+        ids = [int(t) for t in np.asarray(ids).reshape(-1)]
+        self.check(len(ids), past)
+        keep = self.resume_row(ids, past)
+        if not keep:
+            self.kv = [([], []) for _ in self.layers]
+        else:
+            for j, (ks, vs) in enumerate(self.kv):
+                self.kv[j] = ([np.concatenate(ks)[:keep]], [np.concatenate(vs)[:keep]])
+        return super().prefill(ids, past)
 
     def attention_pre(self, j, h, cs, rc, r0, t):
         """Rows [r0, r0 + t) of the q | k | v GEMM summed into qg, q, K and V
@@ -275,23 +285,36 @@ class RtLayerPrefill(WrappedPrefill):
         if idle:
             self.rt.suspend()
 
-    def prefill(self, ids, logits_from=None):
+    def prefill(self, ids, logits_from=None, past=0):
+        """past: ids continue the context the last prefill on rt left, whose
+        first past tokens (ids[:past], the same) have their keys and values in
+        place; only rt takes it (its attention reads the earlier keys where
+        they are). The logits are those of ids[past:]."""
         ids = [int(t) for t in np.asarray(ids).reshape(-1)]
         n = len(ids)
         # rt's max_len is the build's padded to the attention's step
-        if not self.min_len <= n <= min(self.rt.max_len, self.pf.max_len):
+        if past:
+            if n > min(self.rt.max_len, self.pf.max_len):
+                raise ValueError(f"a context of {n} tokens exceeds max_len")
+        elif not self.min_len <= n <= min(self.rt.max_len, self.pf.max_len):
             self.rt.suspend()
+            self.forget()
             return self.fall_back(ids, logits_from)
         self.rt.resume()
         try:
-            x = self.rt.prefill(ids)
+            x = self.rt.prefill(ids, past)
         finally:
             if self.idle:
                 self.rt.suspend()
         self.kv = self.rt.kv
         self.current_context_length = n
         self.last_path = PATH
-        return self.logits(x, n, logits_from)
+        return self.logits(x, n - past, logits_from)
+
+    def forget(self):
+        """The context moves on without rt's kept keys and values (another
+        prefill ran the prompt)."""
+        self.rt.valid = 0
 
     def suspend(self):
         """Close both prefills' hw contexts (as before a decode); prefill

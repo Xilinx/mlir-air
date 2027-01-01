@@ -98,9 +98,18 @@ class MusePrefill(RP.RtPrefill):
     def windowed(self, L):
         return not W.is_full(L)
 
-    def prefill(self, ids):
-        self.kv = {}
-        return super().prefill(ids)
+    def prefill(self, ids, past=0):
+        """RtPrefill.prefill; the decode's kept keys and values (kv) start
+        over, or with past (a continuation) keep their rows before the row it
+        runs from (resume_row) and take its rows."""
+        ids = [int(t) for t in np.asarray(ids).reshape(-1)]
+        self.check(len(ids), past)
+        keep = self.resume_row(ids, past)
+        self.kv = {
+            j: ([np.concatenate(k)[:keep]], [np.concatenate(v)[:keep]])
+            for j, (k, v) in (self.kv.items() if keep else ())
+        }
+        return super().prefill(ids, past)
 
     def attention_pre(self, j, h, cs, rc, r0, t):
         """Rows [r0, r0 + t) (rows rc on of the half's C buffers cs) of the q |

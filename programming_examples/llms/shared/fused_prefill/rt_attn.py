@@ -12,9 +12,14 @@ attention.
 
 A kernel per half: the queries of its rows over the keys up to its end, on
 tensors laid out for the build's longest prompt, causal or (a model with a
-sliding window, past the window) windowed. Each is an ELF (configured by
-control packets) on a hw context of its own, opened when a block needs it.
-`desc` is an rt_models.RtDesc.
+sliding window, past the window) windowed. Where a stage's keys fit its
+memtile, the kernel is a run-time build (flash_attn_bfp16's nlx): one per
+number of q passes, window and key cap (caps: the most keys two memtile
+buffers hold, and one), its first q pass a run-time argument (a full ELF whose
+scratchpad parameters the host writes per first q pass); a half past the held keys
+(the kernel streams them) runs a fixed ELF kernel of its own rows. Each is on
+a hw context of its own, opened when a block needs it. `desc` is an
+rt_models.RtDesc.
 
 """
 
@@ -62,34 +67,79 @@ def padded(n):
     return -(-n // STEP) * STEP
 
 
-def blocks(desc, n):
-    """The blocks [(r0, r1)] of a prompt of n rows: BLOCK rows each, two
-    halves of the largest half size."""
+def blocks(desc, n, past=0):
+    """The blocks [(r0, r1)] of a prompt's rows [past, n) (past: the rows
+    already in the K | V buffers, a continuation's): BLOCK rows each, two
+    halves of the largest half size, from the q pass (256 rows) past is in;
+    the first starts at past."""
     blk = 2 * desc.gms[-1]
-    return [(r0, min(r0 + blk, n)) for r0 in range(0, n, blk)]
+    a0 = past // 256 * 256
+    return [(max(past, b), min(b + blk, n)) for b in range(a0, n, blk)]
 
 
-def runs(desc, r0, r1, gm):
-    """The kernels (seq, window, q0, q1, rows) of block [r0, r1) in halves of
-    gm rows: [half][windowed]. A half's queries are its rows, its keys every
-    row up to its end; the tensors are laid out for the longest prompt. A
-    sliding layer takes the windowed kernel of a half whose keys can reach
-    past the window, the causal one otherwise."""
+# the bytes of a stage's memtile K | V buffers flash_attn_bfp16 uses
+MT_BYTES = 7 * 64 * 1024
 
-    def win(keys):
-        return desc.window if desc.window and keys > desc.window else None
 
+def caps(desc):
+    """(two-buffer cap, held cap): the most keys (whole STEPs, up to the
+    longest prompt's) whose K | V blocks a stage's memtile holds in two
+    buffers, and in one (flash_attn_bfp16: NBUF 2 / 1; past the second it
+    streams them)."""
+    rows, qw = padded(desc.max_len), 64 * desc.dh * 9 // 8
+
+    def fit(nbuf):  # nbuf buffers of a stage's blocks (keys / 256), K and V^T each
+        return min(rows, MT_BYTES // (nbuf * 2 * qw) * 256 // STEP * STEP)
+
+    return fit(2), fit(1)
+
+
+def kernel(desc, s, e, windowed, rt=False):
+    """The kernel of a half [s, e) (rows, whole STEPs): the fixed one (seq e,
+    window, q0 s, q1 e, rows); with rt (a continuation's half, which may start
+    at any q pass), a run-time build ("rt", q passes, window, key cap, rows)
+    where its keys are held, the smallest cap that holds them (the same
+    memtile buffers as the fixed kernel's of seq e). A sliding layer's half
+    whose keys reach past the window takes the windowed kernel, the causal
+    one otherwise. A prompt from its first row keeps the fixed kernels,
+    which run a little faster than a run-time build of the same rows."""
     rows = padded(desc.max_len)
-    ends = [r0 + gm, padded(r1)] if r1 - r0 > gm else [padded(r1)]
-    starts = [r0] + ends[:-1]
+    w = desc.window if windowed and desc.window and e > desc.window else None
+    two, held = caps(desc)
+    cap = two if e <= two else held if e <= held else None
+    if cap is None or not rt:
+        return (e, w, s, e, rows)
+    return ("rt", (e - s) // 256, w, cap, rows)
+
+
+def halves(r0, r1, gm):
+    """The halves [(s, e)] of block [r0, r1) in halves of gm rows: from the q
+    pass r0 is in (a continuation's first block may start mid-pass), its end
+    padded to a STEP."""
+    a0 = r0 // 256 * 256
+    # (no half longer than gm: a continuation's a0 need not be on a STEP)
+    if r1 - a0 > gm:
+        ends = [a0 + gm, min(padded(r1), a0 + 2 * gm)]
+    else:
+        ends = [min(padded(r1), a0 + gm)]
+    return list(zip([a0] + ends[:-1], ends))
+
+
+def runs(desc, r0, r1, gm, rt=False):
+    """The kernels (kernel's) of block [r0, r1) in halves of gm rows
+    (halves): [half][windowed]. A half's queries are its rows, its keys every
+    row up to its end; the tensors are laid out for the longest prompt."""
+    starts, ends = zip(*halves(r0, r1, gm))
     return [
-        [(e, None, s, e, rows), (e, win(e), s, e, rows)] for s, e in zip(starts, ends)
+        [kernel(desc, s, e, False, rt), kernel(desc, s, e, True, rt)]
+        for s, e in zip(starts, ends)
     ]
 
 
 def variants(desc):
     """Every kernel a prompt of up to desc.max_len rows takes (its blocks'
-    halves, half_rows)."""
+    halves, half_rows); and every run-time build a continuation takes, whose
+    halves start at any q pass (every number of passes a half holds)."""
     out = []
     for n in range(STEP, padded(desc.max_len) + 1, STEP):
         for r0, r1 in blocks(desc, n):
@@ -97,10 +147,21 @@ def variants(desc):
             for v in (v for half in runs(desc, r0, r1, gm) for v in half):
                 if v not in out:
                     out.append(v)
+    rows = padded(desc.max_len)
+    for cap in sorted(set(caps(desc))):
+        wins = [None] + ([desc.window] if desc.window and cap > desc.window else [])
+        for w in wins:
+            for nlx in range(1, desc.gms[-1] // 256 + 1):
+                v = ("rt", nlx, w, cap, rows)
+                if v not in out:
+                    out.append(v)
     return out
 
 
 def name(seq, window, q0, q1, rows):
+    if seq == "rt":  # ("rt", q passes, window, key cap, rows)
+        nlx, window, cap, rows = window, q0, q1, rows
+        return f"fa_rt_p{nlx}" + (f"_w{window}" if window else "") + f"_c{cap}_a{rows}"
     return (
         f"fa_s{seq}"
         + (f"_w{window}" if window else "")
@@ -112,7 +173,10 @@ def name(seq, window, q0, q1, rows):
 def build(out_dir, desc, seq, window, q0, q1, rows):
     """flash_attn_bfp16 at (seq, window), the queries of rows [q0, q1), on
     tensors of `rows` rows, into out_dir / name.elf (its kernel objects
-    generated in its work directory)."""
+    generated in its work directory); a run-time build (seq "rt": kernel's
+    tuple) into out_dir / name.elf (see _build_rt)."""
+    if seq == "rt":
+        return _build_rt(out_dir, desc, window, q0, q1, rows)
     from air.backend.xrt import XRTBackend
     from air.generators.assemble import assemble_fa
     from air_examples.llms.shared.builders import flash_attn_bfp16 as FA
@@ -147,6 +211,87 @@ def build(out_dir, desc, seq, window, q0, q1, rows):
     return out / f"{nm}.elf"
 
 
+def _build_rt(out_dir, desc, nlx, window, cap, rows):
+    """flash_attn_bfp16's run-time build of nlx q passes (keys up to cap, on
+    tensors of rows rows), a full ELF as the fixed kernels: out_dir / name.elf,
+    its kernel name (.kernel), the scratchpad layout (.params.txt) and the
+    rules the host computes its parameters by (.host/; scalars:
+    flash_attn_bfp16.runtime_args)."""
+    from air.backend.xrt import XRTBackend
+    from air.generators.assemble import assemble_fa
+    from air_examples.llms.shared.builders import flash_attn_bfp16 as FA
+
+    out = Path(out_dir).resolve()
+    nm = name("rt", nlx, window, cap, rows)
+    work = out / f"work_{nm}"
+    work.mkdir(parents=True, exist_ok=True)
+    cwd = Path.cwd()
+    try:
+        os.chdir(work)
+        assemble_fa()
+        mod = FA.build_flash_attn_bfp16(
+            cap, desc.heads, desc.kv_heads, desc.dh, window, rows=rows, nlx=nlx
+        )
+        be = XRTBackend(
+            output_format="elf",
+            instance_name="flash_attn",
+            omit_while_true_loop=False,
+            omit_pingpong="L2",
+            ctrl_pkt_configure=True,
+        )
+        art = be.compile(mod, output_binary_name="fa")
+        be.unload()
+        shutil.copy(art.output_binary, out / f"{nm}.elf")
+        (out / f"{nm}.kernel").write_text(art.kernel)
+        shutil.copy(work / "params.txt", out / f"{nm}.params.txt")
+        shutil.rmtree(out / f"{nm}.host", ignore_errors=True)
+        shutil.copytree(work / "air_project" / "host", out / f"{nm}.host")
+    finally:
+        os.chdir(cwd)
+    return out / f"{nm}.elf"
+
+
+class _RtKernel:
+    """A run-time build on its own hw context: per first q pass, a run whose
+    scratchpad holds that pass's parameters (cached)."""
+
+    def __init__(self, dev, path, desc, key):
+        from air.backend.xrt import _HostSide
+
+        self.dev = dev
+        self.hc = xrt.hw_context(dev, xrt.elf(str(path)))
+        self.kern = xrt.ext.kernel(self.hc, path.with_suffix(".kernel").read_text())
+        self.params = str(path.with_suffix(".params.txt"))
+        self.host = _HostSide(str(path.with_suffix(".host")))
+        self.nlx, self.window = key[1], key[2]
+        self.runs = {}
+
+    def run(self, lx0, bos):
+        from aie.utils.hostruntime.xrtruntime.parameter_scratchpad import (
+            ParameterScratchpad,
+        )
+        from air_examples.llms.shared.builders.flash_attn_bfp16 import runtime_args
+
+        if lx0 not in self.runs:
+            r = xrt.run(self.kern)
+            sp = ParameterScratchpad(r, self.params, device=self.dev)
+            args = runtime_args(lx0, self.nlx, self.window)
+            scalars = {3 + i: v for i, v in enumerate(args)}
+            for nm, v in self.host.parameters(self.params, scalars):
+                sp.write(nm, np.int32(v))
+            sp.sync()
+            self.runs[lx0] = (r, sp)
+        r = self.runs[lx0][0]
+        for i, b in enumerate(bos):
+            r.set_arg(i, b)
+        return r
+
+    def close(self):
+        self.runs = {}
+        self.kern = None
+        self.hc = None
+
+
 class FaAttn:
     """The builds in fa_dir, a block at a time (prepare), and the host
     buffers they share, laid out for the longest prompt (nb 64-row blocks):
@@ -177,22 +322,36 @@ class FaAttn:
         self.kv_bos = [xrt.ext.bo(self.dev, kv) for _ in range(layers)]
         self.kvp = [np.frombuffer(b.map(), np.uint8, count=kv) for b in self.kv_bos]
 
-    def prepare(self, r0, r1, gm):
+    def _drop(self, v):
+        k = self.ctx.pop(v)
+        if isinstance(k, _RtKernel):
+            k.close()
+
+    def clear(self):
+        """Close every kernel's hw context (reopened as blocks need them)."""
+        for v in list(self.ctx):
+            self._drop(v)
+
+    def prepare(self, r0, r1, gm, rt=False):
         """The kernels of block [r0, r1) in halves of gm, their contexts
         opened; the block's padding rows (its last 64-row blocks past r1) of
         qp and every layer's kvp zeroed."""
         nq, nkv, OP = self.desc.heads, self.desc.kv_heads, self.op
-        self.runs = runs(self.desc, r0, r1, gm)
+        self.runs = runs(self.desc, r0, r1, gm, rt)
         want = [v for half in self.runs for v in half]
         for v in want:
             if v not in self.ctx:
-                path = self.dir / f"{name(*v)}.elf"
-                hc = xrt.hw_context(self.dev, xrt.elf(str(path)))
-                kn = path.with_suffix(".kernel").read_text()
-                self.ctx[v] = (hc, xrt.ext.kernel(hc, kn))
+                if v[0] == "rt":
+                    path = self.dir / f"{name(*v)}.elf"
+                    self.ctx[v] = _RtKernel(self.dev, path, self.desc, v)
+                else:
+                    path = self.dir / f"{name(*v)}.elf"
+                    hc = xrt.hw_context(self.dev, xrt.elf(str(path)))
+                    kn = path.with_suffix(".kernel").read_text()
+                    self.ctx[v] = (hc, xrt.ext.kernel(hc, kn))
             self.ctx[v] = self.ctx.pop(v)  # most recently used last
         while len(self.ctx) > max(self.CONTEXTS, len(want)):
-            del self.ctx[next(iter(self.ctx))]
+            self._drop(next(iter(self.ctx)))
         # the padding rows' whole 64-row blocks (a partial block's rows are
         # the hook's)
         b0, b1 = -(-r1 // 64), padded(r1) // 64
@@ -217,10 +376,14 @@ class FaAttn:
         windowed: a sliding layer."""
         self._sync_rows(j, r0, r1)
         v = self.runs[half][1 if windowed else 0]
-        hc, kern = self.ctx[v]
-        r = xrt.run(kern)
-        for i, b in enumerate((self.bos[0], self.kv_bos[j], self.bos[1])):
-            r.set_arg(i, b)
+        bos = (self.bos[0], self.kv_bos[j], self.bos[1])
+        if v[0] == "rt":
+            r = self.ctx[v].run(r0 // 256, bos)
+        else:
+            hc, kern = self.ctx[v]
+            r = xrt.run(kern)
+            for i, b in enumerate(bos):
+                r.set_arg(i, b)
         r.start()
         return r, time.perf_counter(), r0, r1
 
