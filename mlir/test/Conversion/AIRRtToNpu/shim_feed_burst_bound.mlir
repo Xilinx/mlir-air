@@ -136,28 +136,21 @@ module {
 
 // -----
 
-// A feed whose loop was folded into one task (repeat_count 5: six trips) takes
-// six rounds of the weave, not one. The channel's next task, and the cap wait
-// on the folded one before A's fifth task, come after the other channel's feeds
-// for those six trips. Woven as one round, the wait would come while B had only
-// its first few tasks out, and the folded task could never finish.
+// A feed whose loop was folded into one task (repeat_count 5: six trips) holds
+// six of its channel's ten trips of data, then four single tasks follow. B sends
+// one task per trip. Placed by each channel's share of its bytes, the folded
+// task spans the rounds of B's first six tasks, and the cap wait on it before
+// A's fifth task comes after all of B's feeds. Woven as one round, the wait
+// would come while B had only its first few tasks out, and the folded task could
+// never finish.
 
 // CHECK-LABEL: aie.runtime_sequence @folded_burst
 // CHECK: %[[F0:.*]] = aiex.dma_configure_task_for @foldA
 // CHECK: repeat_count = 5
 // CHECK: aiex.dma_start_task(%[[F0]])
-// CHECK-COUNT-6: aiex.dma_start_task
-// CHECK-NOT: @foldA
-// CHECK: %[[F1:.*]] = aiex.dma_configure_task_for @foldA
-// CHECK: aiex.dma_start_task(%[[F1]])
-// CHECK: %[[B6:.*]] = aiex.dma_configure_task_for @foldB
-// CHECK: aiex.dma_start_task(%[[B6]])
-// CHECK: %[[F2:.*]] = aiex.dma_configure_task_for @foldA
-// CHECK: aiex.dma_start_task(%[[F2]])
-// CHECK: %[[B7:.*]] = aiex.dma_configure_task_for @foldB
-// CHECK: aiex.dma_start_task(%[[B7]])
-// CHECK: %[[F3:.*]] = aiex.dma_configure_task_for @foldA
-// CHECK: aiex.dma_start_task(%[[F3]])
+// CHECK-NOT: aiex.dma_await_task(%[[F0]])
+// CHECK-COUNT-8: aiex.dma_configure_task_for @foldB
+// CHECK-NOT: aiex.dma_await_task(%[[F0]])
 // CHECK: %[[F4:.*]] = aiex.dma_configure_task_for @foldA
 // CHECK: aiex.dma_await_task(%[[F0]])
 // CHECK-NEXT: aiex.dma_start_task(%[[F4]])
@@ -244,6 +237,75 @@ module {
     %12 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c6_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @lastA} : (i32, i64, i64, memref<64xi32>) : !airrt.event
     %13 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c6_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @lastB} : (i32, i64, i64, memref<64xi32>) : !airrt.event
     airrt.wait_all %0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13
+    return
+  }
+}
+
+// -----
+
+// A feed that re-reads its block once per pass of a loop inside each step
+// (repeat_count 7: flash attention's K/V, broadcast over the query passes),
+// beside a feed that carries all eight passes of the step in one task (the
+// queries). Each task of either channel is one step: counted by trips, K would
+// take eight rounds to Q's one, Q would run steps ahead, and the cap wait on an
+// old Q task would come before the K task that task needs. Placed by the share
+// of each channel's bytes, the two go step by step, and each cap wait follows
+// the other channel's task of the step before.
+
+// CHECK-LABEL: aie.runtime_sequence @pass_repeat
+// CHECK: %[[K0:.*]] = aiex.dma_configure_task_for @passK
+// CHECK: repeat_count = 7
+// CHECK: aiex.dma_start_task(%[[K0]])
+// CHECK: %[[Q0:.*]] = aiex.dma_configure_task_for @passQ
+// CHECK: aiex.dma_start_task(%[[Q0]])
+// CHECK: %[[K1:.*]] = aiex.dma_configure_task_for @passK
+// CHECK: aiex.dma_start_task(%[[K1]])
+// CHECK: %[[Q1:.*]] = aiex.dma_configure_task_for @passQ
+// CHECK: aiex.dma_start_task(%[[Q1]])
+// CHECK: %[[K2:.*]] = aiex.dma_configure_task_for @passK
+// CHECK: aiex.dma_start_task(%[[K2]])
+// CHECK: %[[Q2:.*]] = aiex.dma_configure_task_for @passQ
+// CHECK: aiex.dma_start_task(%[[Q2]])
+// CHECK: %[[K3:.*]] = aiex.dma_configure_task_for @passK
+// CHECK: aiex.dma_start_task(%[[K3]])
+// CHECK: %[[Q3:.*]] = aiex.dma_configure_task_for @passQ
+// CHECK: aiex.dma_start_task(%[[Q3]])
+// CHECK: %[[K4:.*]] = aiex.dma_configure_task_for @passK
+// CHECK: aiex.dma_await_task(%[[K0]])
+// CHECK-NEXT: aiex.dma_start_task(%[[K4]])
+// CHECK: %[[Q4:.*]] = aiex.dma_configure_task_for @passQ
+// CHECK: aiex.dma_await_task(%[[Q0]])
+// CHECK-NEXT: aiex.dma_start_task(%[[Q4]])
+module {
+  aie.device(npu2) {
+    %shim_noc_tile_0_0 = aie.tile(0, 0)
+    %shim_noc_tile_1_0 = aie.tile(1, 0)
+    aie.shim_dma_allocation @passK(%shim_noc_tile_0_0, MM2S, 0)
+    aie.shim_dma_allocation @passQ(%shim_noc_tile_1_0, MM2S, 0)
+  } {sym_name = "pass_seg"}
+  airrt.module_metadata{}
+  func.func @pass_repeat(%arg0: memref<64xi32>, %arg1: memref<512xi32>) {
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c8_i64 = arith.constant 8 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %c512_i64 = arith.constant 512 : i64
+    %c2_i32 = arith.constant 2 : i32
+    %c3_i32 = arith.constant 3 : i32
+    %p = airrt.segment_load "pass_seg" : i64
+    %0 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c8_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @passK} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %1 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c8_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @passK} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %2 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c8_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @passK} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %3 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c8_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @passK} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %4 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c8_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @passK} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %5 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c8_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @passK} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %6 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c512_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @passQ} : (i32, i64, i64, memref<512xi32>) : !airrt.event
+    %7 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c512_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @passQ} : (i32, i64, i64, memref<512xi32>) : !airrt.event
+    %8 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c512_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @passQ} : (i32, i64, i64, memref<512xi32>) : !airrt.event
+    %9 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c512_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @passQ} : (i32, i64, i64, memref<512xi32>) : !airrt.event
+    %10 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c512_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @passQ} : (i32, i64, i64, memref<512xi32>) : !airrt.event
+    %11 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c512_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @passQ} : (i32, i64, i64, memref<512xi32>) : !airrt.event
+    airrt.wait_all %0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11
     return
   }
 }

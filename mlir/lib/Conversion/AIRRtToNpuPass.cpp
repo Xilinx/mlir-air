@@ -5714,13 +5714,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         llvm::SmallPtrSet<Operation *, 8> travelling;
         SmallVector<Operation *> staleFrees;
 
-        // The rounds a feed takes in the weave. A task with a constant repeat
-        // count stands for that many trips of a loop folded into one task, and
-        // its channel's next task follows all of them: woven as one round, a
-        // cap wait for it would come before the other channels' feeds for its
-        // later trips, which it needs to finish. A run-time count (an operand,
-        // or a full ELF's repeat parameter, where repeat_count only bounds it)
-        // is not known here and counts as one trip.
+        // The times a task runs its descriptors: its constant repeat count plus
+        // one. A run-time count (an operand, or a full ELF's repeat parameter,
+        // where repeat_count only bounds it) is not known here and counts as
+        // one.
         auto trips = [](const Unit &u) -> unsigned {
           AIEX::DMAConfigureTaskForOp cfg = u.cfg;
           auto start = dyn_cast_or_null<AIEX::DMAStartTaskOp>(u.start);
@@ -5859,19 +5856,94 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           llvm::MapVector<StringRef, SmallVector<Unit>> byChan;
           bool readsBack = llvm::any_of(
               run, [](const Unit &u) { return !u.prefix.empty(); });
+          // Where each feed falls in the burst, and the rounds it spans: the
+          // share of its channel's bytes sent before it and by its end, on a
+          // scale of the most trips any channel runs. Neither task count nor
+          // repeat count says what a task pairs with on another channel (a
+          // loop folded into one repeated task vs a task per trip; attention
+          // K/V repeated per query pass vs one task for all passes), and
+          // counting wrong puts a cap wait ahead of the feeds it needs. A
+          // run-time length or repeat falls back to trips; read-back bursts
+          // keep trips, the unit their ordering constraints are stated in.
+          llvm::DenseMap<Operation *, std::pair<unsigned, unsigned>> place;
+          if (readsBack) {
+            llvm::StringMap<unsigned> at;
+            for (Unit &u : run) {
+              unsigned &r = at[u.chan];
+              place[u.cfg] = {r, trips(u)};
+              r += trips(u);
+            }
+          } else {
+            llvm::MapVector<StringRef, SmallVector<Unit *>> chans;
+            for (Unit &u : run)
+              chans[u.chan].push_back(&u);
+            uint64_t scale = 1;
+            for (auto &kv : chans) {
+              uint64_t n = 0;
+              for (Unit *u : kv.second)
+                n += trips(*u);
+              scale = std::max(scale, n);
+            }
+            auto bytesOf = [&](const Unit &u) -> std::optional<uint64_t> {
+              AIEX::DMAConfigureTaskForOp cfg = u.cfg;
+              auto start = dyn_cast_or_null<AIEX::DMAStartTaskOp>(u.start);
+              if (cfg.getRepeatCountVal() ||
+                  (start && start.getRepeatParameterAttr()))
+                return std::nullopt;
+              uint64_t b = 0;
+              bool known = true;
+              cfg.getBody().walk([&](AIE::DMABDOp bd) {
+                auto len = bd.getConstantLen();
+                if (!len || bd.getLengthParameterAttr())
+                  known = false;
+                else
+                  b += uint64_t(*len) * bd.getBufferElementTypeWidthInBytes();
+              });
+              if (!known || !b)
+                return std::nullopt;
+              return b * trips(u);
+            };
+            for (auto &kv : chans) {
+              SmallVector<uint64_t> w;
+              for (Unit *u : kv.second) {
+                auto b = bytesOf(*u);
+                if (!b) {
+                  w.clear();
+                  break;
+                }
+                w.push_back(*b);
+              }
+              if (w.empty())
+                for (Unit *u : kv.second)
+                  w.push_back(trips(*u));
+              uint64_t total = 0;
+              for (uint64_t v : w)
+                total += v;
+              uint64_t sofar = 0;
+              for (auto [u, v] : llvm::zip_equal(kv.second, w)) {
+                unsigned first = sofar * scale / total;
+                sofar += v;
+                unsigned next = sofar * scale / total;
+                place[u->cfg] = {first, std::max(next, first + 1) - first};
+              }
+            }
+          }
+          auto spanOf = [&](const Unit &u) { return place[u.cfg].second; };
           unsigned rounds = 0;
           unsigned before = 0;
           unsigned deepestFeed = 0;
           for (Unit &u : run) {
             auto &ch = byChan[u.chan];
-            unsigned r = ch.empty() ? 0 : ch.back().round + trips(ch.back());
+            unsigned r = place[u.cfg].first;
+            if (!ch.empty())
+              r = std::max(r, ch.back().round + spanOf(ch.back()));
             u.baseRound = ch.size();
             u.before = before;
             if (!u.prefix.empty())
               r = std::max(r, before / 2);
             u.round = r;
             before = std::max(before, 2 * r + (u.prefix.empty() ? 1 : 2));
-            rounds = std::max(rounds, r + trips(u));
+            rounds = std::max(rounds, r + spanOf(u));
             ch.push_back(u);
             deepestFeed = std::max<unsigned>(deepestFeed, ch.size());
           }
@@ -6005,9 +6077,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                   }
                   changed |= r != u.round;
                   u.round = r;
-                  next[u.chan] = r + trips(u);
+                  next[u.chan] = r + spanOf(u);
                   before = std::max(before, 2 * r + (u.prefix.empty() ? 1 : 2));
-                  rounds = std::max(rounds, r + trips(u));
+                  rounds = std::max(rounds, r + spanOf(u));
                 }
                 if (!changed)
                   return true;
