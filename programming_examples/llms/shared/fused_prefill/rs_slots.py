@@ -461,26 +461,11 @@ class SlotExperts:
 
         from . import device as D
         from . import hostops as H
+        from .engine import expert_blocks
 
         xe = self.xe
         hr, tg, mg_max = D.HR, D.RS_TG, D.RS_MG
         cap = hr * tg * mg_max
-        blocks = []
-        flat = top_i.ravel()
-        counts = np.bincount(flat, minlength=int(flat.max()) + 1)
-        order = np.argsort(flat, kind="stable")
-        start = np.concatenate([[0], np.cumsum(counts)])
-        rows_all, wt_all = order // top_i.shape[1], top_v.ravel()[order]
-        for e in np.argsort(-counts, kind="stable"):
-            if counts[e] == 0:
-                break
-            rows = rows_all[start[e] : start[e + 1]]
-            wt = wt_all[start[e] : start[e + 1]]
-            for r0 in range(0, len(rows), cap):
-                t = len(rows[r0 : r0 + cap])
-                blocks.append(
-                    (-(-t // (hr * tg)), int(e), rows[r0 : r0 + cap], wt[r0 : r0 + cap])
-                )
         wl = xe.layer_wbo(j)
         rd = D.rs_npad(dn[1], xe.cfg) // D.rs_nr(xe.cfg)
         ksg, ksd = gu[0] // TK, dn[0] // TK
@@ -490,12 +475,12 @@ class SlotExperts:
         wrow_e = xe.expert_bytes // self.group
         state = []
         t0 = time.perf_counter()
-        for p, bl in enumerate(blocks[i::parts] for i in range(parts)):
-            if not bl:
+        for p, eb in enumerate(expert_blocks(top_i, top_v, cap, parts)):
+            if not eb:
                 continue
-            # by mg, largest first (stable), as RSEngine.experts: the scatter then adds each row's experts in the
-            # same order
-            bl = [bl[i] for i in sorted(range(len(bl)), key=lambda i: -bl[i][0])]
+            # the device's runs by mg, largest first (stable), as RSEngine.experts; the scatter in eb's order
+            order = sorted(range(len(eb)), key=lambda i: -eb[i][0])
+            bl = [eb[i] for i in order]
             nj = len(bl)
             assert nj <= self.cap, (nj, self.cap)
             ga = xe._bo(("slot_gu_a", p), nj * sa, 0)
@@ -520,17 +505,18 @@ class SlotExperts:
                     ch = bl[j0 : j0 + MAX_JOBS]
                     wrows = [b[1] * wrow_e + woff // self.group for b in ch]
                     runs.append(self._call(op, a, wl, c, j0, wrows, [b[0] for b in ch]))
-            state.append(dict(bl=bl, dc=dc, runs=runs))
+            at = {b: i * sc // 2 for i, b in enumerate(order)}
+            jobs = [(at[b], mg, rows, wt) for b, (mg, _, rows, wt) in enumerate(eb)]
+            state.append(dict(nj=nj, jobs=jobs, dc=dc, runs=runs))
         if queued is not None:
             queued()
         out = np.zeros((h.shape[0], dn[1]), np.float32)
         for s in state:
             self.ctx._wait(s["runs"], "experts")
-            nb = len(s["bl"]) * sc
+            nb = s["nj"] * sc
             s["dc"].sync(xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE, nb, 0)
             cm = np.frombuffer(s["dc"].map(), np.dtype("uint16"), count=nb // 2)
-            jobs = [(i * sc // 2, b[0], b[2], b[3]) for i, b in enumerate(s["bl"])]
-            H.rs_scatter_n(out, cm, xe.cfg.gnc, rd, jobs, dn[1], slot_mg=mg_max)
+            H.rs_scatter_n(out, cm, xe.cfg.gnc, rd, s["jobs"], dn[1], slot_mg=mg_max)
         dt = time.perf_counter() - t0
         self.dev_t += dt
         self.by_op["experts"] = self.by_op.get("experts", 0.0) + dt
