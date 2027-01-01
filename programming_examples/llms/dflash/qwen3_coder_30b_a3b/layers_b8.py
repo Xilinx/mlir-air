@@ -34,7 +34,6 @@
 #                 outputs to the feeder
 import argparse
 import os
-import subprocess
 import sys
 import tempfile
 import time
@@ -606,27 +605,10 @@ def build_module(nl, reads, cap=None, causal=True):
 
 
 def compile_kernel():
-    peano = os.environ["PEANO_INSTALL_DIR"]
-    inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    subprocess.run(
-        [
-            f"{peano}/bin/clang++",
-            "-O2",
-            "-std=c++20",
-            "--target=aie2p-none-unknown-elf",
-            "-DNDEBUG",
-            "-D__AIE_API_AIE_ADF_HPP__",
-            "-Wno-parentheses",
-            "-Wno-deprecated-declarations",
-            f"-I{inc}",
-            f"-I{HERE / 'kernels'}",
-            "-c",
-            str(HERE / "kernels" / "layers_b8.cc"),
-            "-o",
-            "layers_b8.o",
-        ],
-        check=True,
-    )
+    """layers_b8.o in the current directory, from the generator (layers_b8_gen.py)"""
+    import layers_b8_gen
+
+    layers_b8_gen.kernel_object(".")
 
 
 def rw_block(rw):

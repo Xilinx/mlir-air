@@ -1,7 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# The Q4_K block layout q4k_b8.cc reads: the bundle's nibbles [256 columns]
+# The Q4_K block layout q4k_gen's kernels read: the bundle's nibbles [256 columns]
 # [32 rows] pre-tiled as [8 groups][4 col tiles][4 row tiles][8 rows][8 cols],
 # each tile the matmul's operand as it is. Scales, mins, S and M are unchanged.
 import numpy as np

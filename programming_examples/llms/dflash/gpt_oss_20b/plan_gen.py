@@ -40,6 +40,28 @@ from air.generators.fa.sm_gen import (
 
 import q41_gen as Q
 
+# a mv-slot move's LLVM prefix cycles: every register file's write port (and the scalar read port) at issue, so
+# nothing else writes a register in that cycle
+MV_PORTS = (
+    "CRF2BMASK_WM_PORT",
+    "CRF2FMASK_WM_PORT",
+    "CRF2IMASK_WM_PORT",
+    "CRFPMASK_WM_PORT",
+    "CRPACKSIGN_WM_PORT",
+    "CRSRSSIGN_WM_PORT",
+    "CRUNPACKSIGN_WM_PORT",
+    "CRUPSSIGN_WM_PORT",
+    "CRVADDSIGN_WM_PORT",
+    "DC_WM_PORT",
+    "DJ_WM_PORT",
+    "DN_WM_PORT",
+    "L_RM_PORT",
+    "L_WM_PORT",
+    "M_WM_PORT",
+    "P_WM_PORT",
+    "RSRC_EXECUTION_TRACE",
+)
+
 for _k, _v in {
     "VEXTBCSTSHFL_64": (
         "II_VEXTBCSTSHFL_64",
@@ -197,7 +219,12 @@ for _k, _v in {
         "mv",
         {"dst": 1, "src": 1},
         {},
-        [],
+        [
+            (p, 0)
+            for p in MV_PORTS
+            + ("AGU_RM_PORT", "COL", "DC_RM_PORT", "DJ_RM_PORT", "DN_RM_PORT")
+            + ("M_RM_PORT", "P_RM_PORT")
+        ],
         None,
     ),
     "MUL": ("II_MUL", "alu", {"d0": 2, "s0": 1, "s1": 1}, {}, [("R_WA_PORT", 1)], None),
@@ -207,7 +234,7 @@ for _k, _v in {
         "mv",
         {"dst": 1, "s0": 1, "imm": 1},
         {},
-        [],
+        [(p, 0) for p in MV_PORTS],
         None,
     ),
     "ADD_alu_r_rr": (
@@ -1615,30 +1642,26 @@ def plan_a_row(K):
     return ops
 
 
-def plan_b_ops(sub):
-    """d = al - bl (sub), or yh = y + 0.5, through the accumulators' fp32 adder"""
+def plan_b_ops(sub, arr=None, n=32):
+    """d = al - bl (sub), or yh = y + 0.5, through the accumulators' fp32 adder; n words (32 or 64)"""
+    arr = arr or ARR
     a, b, out = ("al", "bl", "d") if sub else ("y", None, "yh")
-    ops = [
-        movxm("r2", 60, True),
-        ld_bm_sp("bmll1", ARR[a]),
-        ld_bm_sp("bmlh1", ARR[a] + 64),
-    ]
+    q = n // 16
+    ops = [movxm("r2", 60, True)]
+    ops += [ld_bm_sp(bm, arr[a] + 64 * i) for i, bm in enumerate(Q.bm4("dm1")[:q])]
     if sub:
-        ops += [ld_bm_sp("bmll2", ARR[b]), ld_bm_sp("bmlh2", ARR[b] + 64)]
+        ops += [ld_bm_sp(bm, arr[b] + 64 * i) for i, bm in enumerate(Q.bm4("dm2")[:q])]
     else:
-        ops += [
-            movxm("r3", 0x3F000000),
-            vbcst32("x0", "r3"),
-            sm_gen.vmov_bm("bmll2", "x0"),
-            sm_gen.vmov_bm("bmlh2", "x0"),
-        ]
+        ops += [movxm("r3", 0x3F000000), vbcst32("x0", "r3")]
+        ops += [sm_gen.vmov_bm(bm, "x0") for bm in Q.bm4("dm2")[:q]]
     ops += [vfadd("sub" if sub else "add", "dm3", "dm1", "dm2", "r2")]
-    ops += [st_bm_sp("bmll3", ARR[out]), st_bm_sp("bmlh3", ARR[out] + 64)]
+    ops += [st_bm_sp(bm, arr[out] + 64 * i) for i, bm in enumerate(Q.bm4("dm3")[:q])]
     return ops
 
 
-def plan_c(K=None):
+def plan_c(K=None, arr=None):
     """y = d log2(e), then y 65536 (+0 stays +0): (setup, one pick)"""
+    arr = arr or ARR
     K = Pool(["r%d" % i for i in range(2, 16)] + ["r17", "r18", "r19"])
     body = [lda_p("r20", "p2")]
     body += split_ops(K, "r20", "r21", "r22", "r23")
@@ -1660,12 +1683,13 @@ def plan_c(K=None):
         sel("r25", K(0), "r25"),
         st_p("r25", "p3"),
     ]
-    setup = ptr_ops("p2", ARR["d"]) + ptr_ops("p3", ARR["y"])
+    setup = ptr_ops("p2", arr["d"]) + ptr_ops("p3", arr["y"])
     return K.setup() + setup, body
 
 
-def plan_e():
+def plan_e(arr=None):
     """q = 30 << 16 past d > 30, else (int)(y 65536 + 0.5); e = 2^(-q / 65536) in Q27 by the table"""
+    arr = arr or ARR
     K = Pool(["r%d" % i for i in range(2, 16)] + ["r17", "r18", "r19"])
     body = [lda_p("r20", "p2"), lda_p("r21", "p3")]
     body += f2i_ops(K, "r22", "r20", ["r23", "r24"])
@@ -1688,7 +1712,7 @@ def plan_e():
         a2("ashl", "r28", "r28", "r23"),
         st_p("r28", "p4"),
     ]
-    setup = ptr_ops("p2", ARR["yh"]) + ptr_ops("p3", ARR["y"]) + ptr_ops("p4", ARR["e"])
+    setup = ptr_ops("p2", arr["yh"]) + ptr_ops("p3", arr["y"]) + ptr_ops("p4", arr["e"])
     setup += [
         sym("p5", ".Lpl_exp2"),
         sym("p6", ".Lpl_exp2"),
@@ -1698,26 +1722,27 @@ def plan_e():
     return K.setup() + setup, body
 
 
-def plan_f1():
+def plan_f1(arr=None, topk=TOPK):
     """per row: 1 / (float) of the picks' sum, split for the products, once for each pick"""
+    arr = arr or ARR
     K = Pool(["r%d" % i for i in range(2, 16)] + ["r17", "r18", "r19"])
-    body = [lda_p(r, "p2") for r in ("r20", "r21", "r22", "r23")]
-    body += [
-        a2("add", "r20", "r20", "r21"),
-        a2("add", "r22", "r22", "r23"),
-        a2("add", "r20", "r20", "r22"),
-    ]
+    es = ["r20", "r21", "r22", "r23", "r24", "r25", "r26", "r28"][:topk]
+    body = [lda_p(r, "p2") for r in es]
+    while len(es) > 1:  # pairwise, as a tree
+        body += [a2("add", x, x, y) for x, y in zip(es[::2], es[1::2])]
+        es = es[::2]
     body += i2f_ops(K, "r21", "r20", ["r22", "r23", "r24", "r25"])
     body += fdiv1_ops(K, "r22", "r21", ["r23", "r24", "r25", "r26"])
     body += split_ops(K, "r22", "r23", "r24", "r25")
-    for _ in range(TOPK):
+    for _ in range(topk):
         body += [st_p("r23", "p3"), st_p("r24", "p3"), st_p("r25", "p3")]
-    setup = ptr_ops("p2", ARR["e"]) + ptr_ops("p3", ARR["inv2"], "m1")
+    setup = ptr_ops("p2", arr["e"]) + ptr_ops("p3", arr["inv2"], "m1")
     return K.setup() + setup, body
 
 
-def plan_f2():
+def plan_f2(arr=None):
     """per pick: the score, (float) e times the row's reciprocal"""
+    arr = arr or ARR
     K = Pool(["r%d" % i for i in range(2, 16)] + ["r17", "r18", "r19"])
     body = [
         lda_p("r20", "p2"),
@@ -1740,19 +1765,20 @@ def plan_f2():
     )
     body += [st_p("r25", "p4")]
     setup = (
-        ptr_ops("p2", ARR["e"])
-        + ptr_ops("p3", ARR["inv2"], "m1")
-        + ptr_ops("p4", ARR["s"], "m2")
+        ptr_ops("p2", arr["e"])
+        + ptr_ops("p3", arr["inv2"], "m1")
+        + ptr_ops("p4", arr["s"], "m2")
     )
     return K.setup() + setup, body
 
 
-def plan_g():
+def plan_g(arr=None, topk=TOPK, scores=SCORES):
     """rows < nlive: each pick's slot (a new one, in order, for an expert not yet in the union), its score into
     the plan; u (r26) counts the union. (setup, one row)"""
+    arr = arr or ARR
     K = Pool(["r%d" % i for i in range(2, 16)])
     body = []
-    for i in range(TOPK):
+    for i in range(topk):
         dj_s, dj_e, dj_p = "dj%d" % i, "dj%d" % (4 + i % 2), "dj%d" % (6 + i % 2)
         body += [
             lda_p("r20", "p2"),
@@ -1773,9 +1799,9 @@ def plan_g():
             st_j("r24", "p1", dj_p),
         ]
     body += [addi("r28", "r28", 4)]
-    setup = ptr_ops("p2", ARR["top"]) + ptr_ops("p3", ARR["s"], "m1")
-    setup += ptr_ops("p4", ARR["slot"], "m2") + ptr_ops("p5", ARR["ex"], "m3")
-    setup += [movxm("r26", 0, True), movxm("r28", 4 * SCORES, True)]
+    setup = ptr_ops("p2", arr["top"]) + ptr_ops("p3", arr["s"], "m1")
+    setup += ptr_ops("p4", arr["slot"], "m2") + ptr_ops("p5", arr["ex"], "m3")
+    setup += [movxm("r26", 0, True), movxm("r28", 4 * scores, True)]
     return K.setup() + setup, body
 
 

@@ -51,15 +51,8 @@ GENERATED = (
 )
 SOURCES = {
     "lm_head": ("verify_b8.py", "lm_head_b8.py") + GENERATED,
-    "layers": (
-        "verify_b8.py",
-        "layers_b8.py",
-        "model_b8.py",
-        "kernels/layers_b8.cc",
-        "kernels/attn_b8.cc",
-        "kernels/moe_b8.cc",
-        "kernels/q4k_b8.cc",
-    ),
+    "layers": ("verify_b8.py", "layers_b8.py", "model_b8.py", "layers_b8_gen.py")
+    + GENERATED,
 }
 
 
