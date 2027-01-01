@@ -23,6 +23,18 @@
 // CHECK: aie.route from @fixed_in to [@air_shim_rx_0_1_1]
 // CHECK: aie.dma_start(S2MM, @air_shim_rx_0_1_1
 // CHECK: aiex.dma_configure_task(%{{.*}}, S2MM, 0)
+
+// A packet flow into a host chain's channel on id 31, a tile controller's id,
+// taken under the overlay: the route moves to a free id, and so does the host
+// chain task's BD that filters on 31.
+
+// CHECK-LABEL: aie.device(npu2) @pkt_chain
+// CHECK: aie.route from @p_in to [@air_shim_rx_0_1_0] {packet = #aie.packet_info<pkt_id = [[FREE:[0-9]+]]>}
+// CHECK: aiex.dma_configure_task(%{{.*}}, S2MM, 0)
+// CHECK: aie.dma_bd({{.*}}) {packet = #aie.packet_info<pkt_id = [[FREE]]>}
+// CHECK: aiex.dma_configure_task_for @p_in
+// CHECK: {packet = #aie.packet_info<pkt_id = [[FREE]]>}
+
 // CHECK-LABEL: aie.device(npu2) @ctrl_pkt_overlay
 // CHECK: aie.shim_dma_allocation @ctrlpkt_col0_mm2s_chan{{[0-9]}}(%{{.*}}, MM2S, {{[0-9]}}) {{{.*}}aie.shareable_with = [@chain_in, @fixed_in]
 
@@ -71,6 +83,34 @@ module {
       aiex.dma_start_task(%1)
       aiex.dma_await_task(%0)
       aiex.dma_await_task(%1)
+    }
+  }
+  aie.device(npu2) @pkt_chain {
+    %shim = aie.tile(0, 0)
+    %mt = aie.tile(0, 1)
+    %b0 = aie.buffer(%mt) : memref<64xi32>
+    %l0 = aie.lock(%mt, 0) {init = 1 : i32}
+    aie.shim_dma_allocation @p_in(%shim, MM2S, 0)
+    aie.packet_flow(31) {
+      aie.packet_source<%shim, DMA : 0>
+      aie.packet_dest<%mt, DMA : 0>
+    }
+    aie.runtime_sequence @__air_issue_templates() {
+      %c1 = arith.constant 1 : i32
+      %0 = aiex.dma_configure_task(%mt, S2MM, 0) {
+        aie.use_lock(%l0, AcquireGreaterEqual, %c1)
+        aie.dma_bd(%b0 : memref<64xi32> offset = 0 len = 64) {packet = #aie.packet_info<pkt_id = 31>}
+        aie.use_lock(%l0, Release, %c1)
+        aie.end
+      } {issue_token = true, repeat_count = 0 : i32}
+    }
+    aie.runtime_sequence @pseq(%a: memref<64xi32>) {
+      %0 = aiex.dma_configure_task_for @p_in {
+        aie.dma_bd(%a : memref<64xi32> offset = 0 len = 64) {packet = #aie.packet_info<pkt_id = 31>}
+        aie.end
+      }
+      aiex.dma_start_task(%0)
+      aiex.dma_await_task(%0)
     }
   }
 }

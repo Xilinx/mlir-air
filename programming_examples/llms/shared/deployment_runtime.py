@@ -349,8 +349,15 @@ class FusedPrefillSession:
                 "rt/gemm/*.kernels.json",
                 "rt/fa/*.elf",
                 "rt/fa/*.kernel",
+                # the prefill ELF of each half size (rt_prefill.build_elf): the ELF, the device of each func, its
+                # scratchpad layout and the host's parameter rules
+                "rt/elf_m*/prefill.elf",
+                "rt/elf_m*/elf.json",
+                "rt/elf_m*/params.txt",
+                "rt/elf_m*/host/**/*",
             )
             for p in sorted(directory.glob(pattern))
+            if p.is_file()
         }
 
     def prefill_cpu(self, fused_work):

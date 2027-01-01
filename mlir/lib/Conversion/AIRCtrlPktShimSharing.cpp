@@ -352,14 +352,23 @@ routeShimInputs(AIE::DeviceOp device,
               pin(d.second), AIE::PacketInfoAttr(), StringAttr(), ArrayAttr());
         }
         dests.push_back(FlatSymbolRefAttr::get(rxName));
-        // A receiving BD that filters on the old id follows it.
-        if (r.id && *r.id != r.newId)
+        // A receiving BD that filters on the old id follows it, in the
+        // tile's DMA program or in a host chain's task on the channel.
+        if (r.id && *r.id != r.newId) {
+          auto follow = [&](AIE::DMABDOp bd) {
+            auto old = bd.getPacketAttr();
+            if (old && old.getPktId() == r.id)
+              bd.setPacketAttr(packet);
+          };
           for (Operation *program : receivingPrograms(device, tile))
-            program->walk([&](AIE::DMABDOp bd) {
-              auto old = bd.getPacketAttr();
-              if (old && old.getPktId() == r.id)
-                bd.setPacketAttr(packet);
-            });
+            program->walk(follow);
+          device.walk([&](AIEX::DMAConfigureTaskOp task) {
+            if (task.getTile() == tile.getResult() &&
+                task.getDirection() == AIE::DMAChannelDir::S2MM &&
+                static_cast<int>(task.getChannel()) == d.second)
+              task.walk(follow);
+          });
+        }
       }
       AIE::RouteOp::create(builder, r.alloc.getLoc(),
                            builder.getArrayAttr({FlatSymbolRefAttr::get(name)}),
