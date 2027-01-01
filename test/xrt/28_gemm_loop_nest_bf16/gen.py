@@ -24,8 +24,6 @@ with air.ir.Context() as ctx, Location.unknown():
         %c0 = arith.constant 0 : index
         %cst = arith.constant 0.000000e+00 : bf16
         %c1 = arith.constant 1 : index
-        %alloc = memref.alloc() : memref<1x1x16x8x8x4xbf16, 2 : i32>
-        %alloc_0 = memref.alloc() : memref<1x1x8x16x4x8xbf16, 2 : i32>
         %alloc_1 = memref.alloc() : memref<1x4x64x64xbf16, 1 : i32>
         %alloc_2 = memref.alloc() : memref<4x1x64x64xbf16, 1 : i32>
         %alloc_3 = memref.alloc() : memref<4x4x16x16x4x4xbf16, 2 : i32>
@@ -51,6 +49,8 @@ with air.ir.Context() as ctx, Location.unknown():
                 %transpose_21 = memref.transpose %expand_shape_20 (d0, d1, d2, d3) -> (d0, d2, d1, d3) : memref<1x64x4x64xbf16, strided<[32768, 512, 64, 1], offset: ?>> to memref<1x4x64x64xbf16, strided<[32768, 64, 512, 1], offset: ?>>
                 air.dma_memcpy_nd (%alloc_1[] [] [], %transpose_21[] [] []) : (memref<1x4x64x64xbf16, 1 : i32>, memref<1x4x64x64xbf16, strided<[32768, 64, 512, 1], offset: ?>>)
                 scf.parallel (%arg3, %arg4) = (%c0, %c0) to (%c4, %c4) step (%c1, %c1) {
+                  %alloc = memref.alloc() : memref<1x1x16x8x8x4xbf16, 2 : i32>
+                  %alloc_0 = memref.alloc() : memref<1x1x8x16x4x8xbf16, 2 : i32>
                   %subview_22 = memref.subview %alloc_2[%arg3, 0, 0, 0] [1, 1, 64, 64] [1, 1, 1, 1] : memref<4x1x64x64xbf16, 1 : i32> to memref<1x1x64x64xbf16, strided<[4096, 4096, 64, 1], offset: ?>, 1 : i32>
                   %expand_shape_23 = memref.expand_shape %subview_22 [[0], [1], [2, 3], [4, 5]] output_shape [1, 1, 16, 4, 8, 8] : memref<1x1x64x64xbf16, strided<[4096, 4096, 64, 1], offset: ?>, 1 : i32> into memref<1x1x16x4x8x8xbf16, strided<[4096, 4096, 256, 64, 8, 1], offset: ?>, 1 : i32>
                   %transpose_24 = memref.transpose %expand_shape_23 (d0, d1, d2, d3, d4, d5) -> (d0, d1, d4, d2, d3, d5) : memref<1x1x16x4x8x8xbf16, strided<[4096, 4096, 256, 64, 8, 1], offset: ?>, 1 : i32> to memref<1x1x8x16x4x8xbf16, strided<[4096, 4096, 8, 256, 64, 1], offset: ?>, 1 : i32>
@@ -66,6 +66,8 @@ with air.ir.Context() as ctx, Location.unknown():
                     %5 = arith.addf %out, %4 : bf16
                     linalg.yield %5 : bf16
                   }
+                  memref.dealloc %alloc_0 : memref<1x1x8x16x4x8xbf16, 2 : i32>
+                  memref.dealloc %alloc : memref<1x1x16x8x8x4xbf16, 2 : i32>
                   scf.reduce 
                 }
               }
@@ -86,8 +88,6 @@ with air.ir.Context() as ctx, Location.unknown():
         memref.dealloc %alloc_3 : memref<4x4x16x16x4x4xbf16, 2 : i32>
         memref.dealloc %alloc_2 : memref<4x1x64x64xbf16, 1 : i32>
         memref.dealloc %alloc_1 : memref<1x4x64x64xbf16, 1 : i32>
-        memref.dealloc %alloc_0 : memref<1x1x8x16x4x8xbf16, 2 : i32>
-        memref.dealloc %alloc : memref<1x1x16x8x8x4xbf16, 2 : i32>
         return
       }
     }

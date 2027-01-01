@@ -215,40 +215,6 @@ static std::optional<int64_t> hierarchyIvExtent(BlockArgument iv) {
   return staticInt(H.getSizeOperands()[i]);
 }
 
-// True if `v` transitively depends on any of `ivs` through a chain of pure
-// index-arithmetic ops and hierarchy passthrough kernel args. Conservative:
-// only descends through arith index ops and affine.apply (does NOT descend
-// through memref.load or other side-effecting ops). Used both for the
-// channel-index per-PE replication signal and for detecting func.call
-// scalar operands that carry the iv as a partition hint.
-static bool dependsOnAnyIv(Value v, ArrayRef<BlockArgument> ivs) {
-  llvm::SmallPtrSet<Value, 8> visited;
-  SmallVector<Value> stack;
-  stack.push_back(v);
-  while (!stack.empty()) {
-    Value cur = stack.pop_back_val();
-    if (!cur || !visited.insert(cur).second)
-      continue;
-    if (auto ba = dyn_cast<BlockArgument>(cur)) {
-      if (llvm::is_contained(ivs, ba))
-        return true;
-      if (auto upstream = hierarchyKernelArgPassthrough(ba))
-        stack.push_back(*upstream);
-      continue;
-    }
-    Operation *def = cur.getDefiningOp();
-    if (!def)
-      continue;
-    if (!isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::DivSIOp,
-             arith::DivUIOp, arith::RemSIOp, arith::RemUIOp, arith::IndexCastOp,
-             affine::AffineApplyOp>(def))
-      continue;
-    for (Value op : def->getOperands())
-      stack.push_back(op);
-  }
-  return false;
-}
-
 // True if `op` is a hierarchy op that lies strictly inside `outerH.getBody()`.
 static bool isInnerHierarchyOf(Operation *op,
                                xilinx::air::HierarchyInterface outerH) {
@@ -752,22 +718,6 @@ static CheckOutcome checkTerminal(const TerminalAccess &t,
     if (dma.getSrc() == t.consumed)
       return {CheckResult::Disjoint, {}, op};
   }
-  // Channel index can disambiguate per-PE memref accesses. For an
-  // `air.channel.get @ch[%pid] (%dst[][][])` (or put), even though the
-  // memref offsets don't reference the iteration variable, the channel
-  // INDEX does — so each iteration instance reads/writes a logically
-  // distinct stream of data into/from its own (LOCAL-cloned) memref.
-  // Skip the partitioning check when the channel index transitively
-  // depends on any iteration variable (through any chain of pure index
-  // ops, including non-affine forms like `arith.divsi %iv, %c2`).
-  if (auto chan = dyn_cast<xilinx::air::ChannelInterface>(op)) {
-    if (chan.getMemref() == t.consumed) {
-      for (Value idx : chan.getIndices()) {
-        if (dependsOnAnyIv(idx, ivs))
-          return {CheckResult::Disjoint, {}, op};
-      }
-    }
-  }
   if (auto memEffectOp = dyn_cast<MemoryEffectOpInterface>(op)) {
     SmallVector<MemoryEffects::EffectInstance, 4> effects;
     memEffectOp.getEffectsOnValue(t.consumed, effects);
@@ -1030,13 +980,10 @@ static LogicalResult verifyOne(xilinx::air::HierarchyInterface H, bool strict) {
     // read elements only another core may write) is a legitimate
     // non-partitioned herd operand: neighbour tiles share it. Cores that each
     // read only what they write themselves have no reason to share one.
-    // So is scratch each core writes before reading it: it lowers to a copy
-    // per core. And an L1 buffer another herd also takes is one buffer
-    // the herds share.
+    // And an L1 buffer another herd also takes is one buffer the herds share.
     if (auto herd = dyn_cast<xilinx::air::HerdOp>(H.getOperation()))
       if (xilinx::air::herdCoresMayCommunicateThroughBuffer(herd, operand)
               .value_or(false) ||
-          xilinx::air::herdBufferIsPerCoreScratch(herd, operand) ||
           llvm::any_of(operand.getUsers(), [&](Operation *user) {
             return user != herd && isa<xilinx::air::HerdOp>(user);
           }))

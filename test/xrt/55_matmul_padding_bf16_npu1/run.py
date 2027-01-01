@@ -108,17 +108,19 @@ def build_module(
 
     # L1 MemRefTypes
     l1_mem_space = IntegerAttr.get(extrasT.i32(), MemorySpace.L1)
+    # A and B tiles: one per core of the herd, as C, since the prologue,
+    # compute and epilogue herds all take them.
     a_l1_size = [
-        1,
-        1,
+        herd_m,
+        herd_n,
         tile_k_l1 // mmul_mkn[1],
         tile_m // mmul_mkn[0],
         mmul_mkn[0],
         mmul_mkn[1],
     ]
     b_l1_size = [
-        1,
-        1,
+        herd_m,
+        herd_n,
         tile_n // mmul_mkn[2],
         tile_k_l1 // mmul_mkn[1],
         mmul_mkn[1],
@@ -303,6 +305,19 @@ def build_module(
                         _l2_a,
                         _l2_b,
                     ):
+                        # This core's A and B tiles.
+                        def own_tile(buf, size):
+                            return subview(
+                                buf,
+                                offsets=[_tx, _ty, 0, 0, 0, 0],
+                                sizes=[1, 1] + size[2:],
+                                strides=[1, 1, 1, 1, 1, 1],
+                            )
+
+                        _l1_a_f32 = own_tile(_l1_a_f32, a_l1_size)
+                        _l1_b_f32 = own_tile(_l1_b_f32, b_l1_size)
+                        _l1_a_bf16 = own_tile(_l1_a_bf16, a_l1_size)
+                        _l1_b_bf16 = own_tile(_l1_b_bf16, b_l1_size)
                         # DMA f32 L2→L1 for A
                         dma_memcpy_nd(
                             _l1_a_f32,

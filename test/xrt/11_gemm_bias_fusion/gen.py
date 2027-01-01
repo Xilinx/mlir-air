@@ -31,7 +31,6 @@ with air.ir.Context() as ctx, Location.unknown():
         %c0_i32 = arith.constant 0 : i32
         %c0 = arith.constant 0 : index
         %c15 = arith.constant 15 : index
-        %alloc = memref.alloc() : memref<1x1x8x8x4x4xi32, 2 : i32>
         %alloc_0 = memref.alloc() : memref<1x1x16x16x4x4xi32, 2 : i32>
         %alloc_1 = memref.alloc() : memref<1x1x64x64xi32, 1 : i32>
         %alloc_2 = memref.alloc() : memref<1x1x64x64xi32, 1 : i32>
@@ -116,6 +115,7 @@ with air.ir.Context() as ctx, Location.unknown():
           air.dma_memcpy_nd (%alloc_2[] [] [], %subview[] [] []) : (memref<1x1x64x64xi32, 1 : i32>, memref<64x64xi32, strided<[1024, 1], offset: ?>>)
           air.dma_memcpy_nd (%alloc_1[] [] [], %subview_13[] [] []) : (memref<1x1x64x64xi32, 1 : i32>, memref<64x64xi32, strided<[1024, 1], offset: ?>>)
           scf.parallel (%arg2, %arg3) = (%c0, %c0) to (%c16, %c16) step (%c8, %c8) {
+            %alloc = memref.alloc() : memref<1x1x8x8x4x4xi32, 2 : i32>
             %tile_x_alloc_4 = affine.apply #tile_of_iv()[%arg2]
             %tile_y_alloc_4 = affine.apply #tile_of_iv()[%arg3]
             %slice_alloc_4 = memref.subview %alloc_4[%tile_x_alloc_4, %tile_y_alloc_4, 0, 0, 0, 0] [1, 1, 4, 8, 4, 8] [1, 1, 1, 1, 1, 1] : memref<2x2x4x8x4x8xi32, 2 : i32> to memref<1x1x4x8x4x8xi32, strided<[2048, 1024, 256, 32, 8, 1], offset: ?>, 2 : i32>
@@ -153,6 +153,7 @@ with air.ir.Context() as ctx, Location.unknown():
               %6 = arith.addi %in, %in_29 : i32
               linalg.yield %6 : i32
             }
+            memref.dealloc %alloc : memref<1x1x8x8x4x4xi32, 2 : i32>
             scf.reduce 
           }
           %transpose = memref.transpose %alloc_0 (d0, d1, d2, d3, d4, d5) -> (d0, d1, d3, d4, d2, d5) : memref<1x1x16x16x4x4xi32, 2 : i32> to memref<1x1x16x4x16x4xi32, strided<[4096, 4096, 16, 4, 256, 1]>, 2 : i32>
@@ -171,7 +172,6 @@ with air.ir.Context() as ctx, Location.unknown():
         memref.dealloc %alloc_2 : memref<1x1x64x64xi32, 1 : i32>
         memref.dealloc %alloc_1 : memref<1x1x64x64xi32, 1 : i32>
         memref.dealloc %alloc_0 : memref<1x1x16x16x4x4xi32, 2 : i32>
-        memref.dealloc %alloc : memref<1x1x8x8x4x4xi32, 2 : i32>
         return
       }
     }

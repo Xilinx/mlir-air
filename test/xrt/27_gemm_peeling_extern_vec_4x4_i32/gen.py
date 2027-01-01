@@ -23,8 +23,8 @@ with air.ir.Context() as ctx, Location.unknown():
         %c0 = arith.constant 0 : index
         %c0_i32 = arith.constant 0 : i32
         %c1 = arith.constant 1 : index
-        %alloc = memref.alloc() : memref<1x1x8x4x8x4xi32, 2 : i32>
-        %alloc_0 = memref.alloc() : memref<1x1x4x8x4x8xi32, 2 : i32>
+        %alloc = memref.alloc() : memref<4x4x8x4x8x4xi32, 2 : i32>
+        %alloc_0 = memref.alloc() : memref<4x4x4x8x4x8xi32, 2 : i32>
         %alloc_1 = memref.alloc() : memref<1x4x32x32xi32, 1 : i32>
         %alloc_2 = memref.alloc() : memref<4x1x32x32xi32, 1 : i32>
         %alloc_3 = memref.alloc() : memref<4x4x8x8x4x4xi32, 2 : i32>
@@ -40,17 +40,19 @@ with air.ir.Context() as ctx, Location.unknown():
           %transpose_8 = memref.transpose %expand_shape_7 (d0, d1, d2, d3) -> (d0, d2, d1, d3) : memref<1x32x4x32xi32, strided<[16384, 512, 32, 1], offset: ?>> to memref<1x4x32x32xi32, strided<[16384, 32, 512, 1], offset: ?>>
           air.dma_memcpy_nd (%alloc_1[] [] [], %transpose_8[] [] []) : (memref<1x4x32x32xi32, 1 : i32>, memref<1x4x32x32xi32, strided<[16384, 32, 512, 1], offset: ?>>)
           scf.parallel (%arg2, %arg3) = (%c0, %c0) to (%c4, %c4) step (%c1, %c1) {
+            %slice_alloc_0 = memref.subview %alloc_0[%arg2, %arg3, 0, 0, 0, 0] [1, 1, 4, 8, 4, 8] [1, 1, 1, 1, 1, 1] : memref<4x4x4x8x4x8xi32, 2 : i32> to memref<1x1x4x8x4x8xi32, strided<[4096, 1024, 256, 32, 8, 1], offset: ?>, 2 : i32>
+            %slice_alloc = memref.subview %alloc[%arg2, %arg3, 0, 0, 0, 0] [1, 1, 8, 4, 8, 4] [1, 1, 1, 1, 1, 1] : memref<4x4x8x4x8x4xi32, 2 : i32> to memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 128, 32, 4, 1], offset: ?>, 2 : i32>
             %subview_16 = memref.subview %alloc_2[%arg2, 0, 0, 0] [1, 1, 32, 32] [1, 1, 1, 1] : memref<4x1x32x32xi32, 1 : i32> to memref<1x1x32x32xi32, strided<[1024, 1024, 32, 1], offset: ?>, 1 : i32>
             %expand_shape_17 = memref.expand_shape %subview_16 [[0], [1], [2, 3], [4, 5]] output_shape [1, 1, 8, 4, 4, 8] : memref<1x1x32x32xi32, strided<[1024, 1024, 32, 1], offset: ?>, 1 : i32> into memref<1x1x8x4x4x8xi32, strided<[1024, 1024, 128, 32, 8, 1], offset: ?>, 1 : i32>
             %transpose_18 = memref.transpose %expand_shape_17 (d0, d1, d2, d3, d4, d5) -> (d0, d1, d4, d2, d3, d5) : memref<1x1x8x4x4x8xi32, strided<[1024, 1024, 128, 32, 8, 1], offset: ?>, 1 : i32> to memref<1x1x4x8x4x8xi32, strided<[1024, 1024, 8, 128, 32, 1], offset: ?>, 1 : i32>
-            air.dma_memcpy_nd (%alloc_0[] [] [], %transpose_18[] [] []) : (memref<1x1x4x8x4x8xi32, 2 : i32>, memref<1x1x4x8x4x8xi32, strided<[1024, 1024, 8, 128, 32, 1], offset: ?>, 1 : i32>)
+            air.dma_memcpy_nd (%slice_alloc_0[] [] [], %transpose_18[] [] []) : (memref<1x1x4x8x4x8xi32, strided<[4096, 1024, 256, 32, 8, 1], offset: ?>, 2 : i32>, memref<1x1x4x8x4x8xi32, strided<[1024, 1024, 8, 128, 32, 1], offset: ?>, 1 : i32>)
             %subview_19 = memref.subview %alloc_1[0, %arg3, 0, 0] [1, 1, 32, 32] [1, 1, 1, 1] : memref<1x4x32x32xi32, 1 : i32> to memref<1x1x32x32xi32, strided<[4096, 1024, 32, 1], offset: ?>, 1 : i32>
             %expand_shape_20 = memref.expand_shape %subview_19 [[0], [1], [2, 3], [4, 5]] output_shape [1, 1, 4, 8, 8, 4] : memref<1x1x32x32xi32, strided<[4096, 1024, 32, 1], offset: ?>, 1 : i32> into memref<1x1x4x8x8x4xi32, strided<[4096, 1024, 256, 32, 4, 1], offset: ?>, 1 : i32>
             %transpose_21 = memref.transpose %expand_shape_20 (d0, d1, d2, d3, d4, d5) -> (d0, d1, d4, d2, d3, d5) : memref<1x1x4x8x8x4xi32, strided<[4096, 1024, 256, 32, 4, 1], offset: ?>, 1 : i32> to memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 4, 256, 32, 1], offset: ?>, 1 : i32>
-            air.dma_memcpy_nd (%alloc[] [] [], %transpose_21[] [] []) : (memref<1x1x8x4x8x4xi32, 2 : i32>, memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 4, 256, 32, 1], offset: ?>, 1 : i32>)
+            air.dma_memcpy_nd (%slice_alloc[] [] [], %transpose_21[] [] []) : (memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 128, 32, 4, 1], offset: ?>, 2 : i32>, memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 4, 256, 32, 1], offset: ?>, 1 : i32>)
             %subview_22 = memref.subview %alloc_3[%arg2, %arg3, 0, 0, 0, 0] [1, 1, 8, 8, 4, 4] [1, 1, 1, 1, 1, 1] : memref<4x4x8x8x4x4xi32, 2 : i32> to memref<1x1x8x8x4x4xi32, strided<[4096, 1024, 128, 16, 4, 1], offset: ?>, 2 : i32>
             linalg.fill ins(%c0_i32 : i32) outs(%subview_22 : memref<1x1x8x8x4x4xi32, strided<[4096, 1024, 128, 16, 4, 1], offset: ?>, 2 : i32>)
-            linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d2, d5, d3, d6, d8)>, affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d2, d1, d4, d5, d8, d7)>, affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d1, d4, d3, d6, d7)>], iterator_types = ["parallel", "parallel", "reduction", "parallel", "parallel", "reduction", "parallel", "parallel", "reduction"]} ins(%alloc_0, %alloc : memref<1x1x4x8x4x8xi32, 2 : i32>, memref<1x1x8x4x8x4xi32, 2 : i32>) outs(%subview_22 : memref<1x1x8x8x4x4xi32, strided<[4096, 1024, 128, 16, 4, 1], offset: ?>, 2 : i32>) {
+            linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d2, d5, d3, d6, d8)>, affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d2, d1, d4, d5, d8, d7)>, affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d1, d4, d3, d6, d7)>], iterator_types = ["parallel", "parallel", "reduction", "parallel", "parallel", "reduction", "parallel", "parallel", "reduction"]} ins(%slice_alloc_0, %slice_alloc : memref<1x1x4x8x4x8xi32, strided<[4096, 1024, 256, 32, 8, 1], offset: ?>, 2 : i32>, memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 128, 32, 4, 1], offset: ?>, 2 : i32>) outs(%subview_22 : memref<1x1x8x8x4x4xi32, strided<[4096, 1024, 128, 16, 4, 1], offset: ?>, 2 : i32>) {
             ^bb0(%in: i32, %in_23: i32, %out: i32):
               %3 = arith.muli %in, %in_23 : i32
               %4 = arith.addi %out, %3 : i32
@@ -69,16 +71,18 @@ with air.ir.Context() as ctx, Location.unknown():
             %transpose_21 = memref.transpose %expand_shape_20 (d0, d1, d2, d3) -> (d0, d2, d1, d3) : memref<1x32x4x32xi32, strided<[16384, 512, 32, 1], offset: ?>> to memref<1x4x32x32xi32, strided<[16384, 32, 512, 1], offset: ?>>
             air.dma_memcpy_nd (%alloc_1[] [] [], %transpose_21[] [] []) : (memref<1x4x32x32xi32, 1 : i32>, memref<1x4x32x32xi32, strided<[16384, 32, 512, 1], offset: ?>>)
             scf.parallel (%arg3, %arg4) = (%c0, %c0) to (%c4, %c4) step (%c1, %c1) {
+              %slice_alloc_0 = memref.subview %alloc_0[%arg3, %arg4, 0, 0, 0, 0] [1, 1, 4, 8, 4, 8] [1, 1, 1, 1, 1, 1] : memref<4x4x4x8x4x8xi32, 2 : i32> to memref<1x1x4x8x4x8xi32, strided<[4096, 1024, 256, 32, 8, 1], offset: ?>, 2 : i32>
+              %slice_alloc = memref.subview %alloc[%arg3, %arg4, 0, 0, 0, 0] [1, 1, 8, 4, 8, 4] [1, 1, 1, 1, 1, 1] : memref<4x4x8x4x8x4xi32, 2 : i32> to memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 128, 32, 4, 1], offset: ?>, 2 : i32>
               %subview_22 = memref.subview %alloc_2[%arg3, 0, 0, 0] [1, 1, 32, 32] [1, 1, 1, 1] : memref<4x1x32x32xi32, 1 : i32> to memref<1x1x32x32xi32, strided<[1024, 1024, 32, 1], offset: ?>, 1 : i32>
               %expand_shape_23 = memref.expand_shape %subview_22 [[0], [1], [2, 3], [4, 5]] output_shape [1, 1, 8, 4, 4, 8] : memref<1x1x32x32xi32, strided<[1024, 1024, 32, 1], offset: ?>, 1 : i32> into memref<1x1x8x4x4x8xi32, strided<[1024, 1024, 128, 32, 8, 1], offset: ?>, 1 : i32>
               %transpose_24 = memref.transpose %expand_shape_23 (d0, d1, d2, d3, d4, d5) -> (d0, d1, d4, d2, d3, d5) : memref<1x1x8x4x4x8xi32, strided<[1024, 1024, 128, 32, 8, 1], offset: ?>, 1 : i32> to memref<1x1x4x8x4x8xi32, strided<[1024, 1024, 8, 128, 32, 1], offset: ?>, 1 : i32>
-              air.dma_memcpy_nd (%alloc_0[] [] [], %transpose_24[] [] []) : (memref<1x1x4x8x4x8xi32, 2 : i32>, memref<1x1x4x8x4x8xi32, strided<[1024, 1024, 8, 128, 32, 1], offset: ?>, 1 : i32>)
+              air.dma_memcpy_nd (%slice_alloc_0[] [] [], %transpose_24[] [] []) : (memref<1x1x4x8x4x8xi32, strided<[4096, 1024, 256, 32, 8, 1], offset: ?>, 2 : i32>, memref<1x1x4x8x4x8xi32, strided<[1024, 1024, 8, 128, 32, 1], offset: ?>, 1 : i32>)
               %subview_25 = memref.subview %alloc_1[0, %arg4, 0, 0] [1, 1, 32, 32] [1, 1, 1, 1] : memref<1x4x32x32xi32, 1 : i32> to memref<1x1x32x32xi32, strided<[4096, 1024, 32, 1], offset: ?>, 1 : i32>
               %expand_shape_26 = memref.expand_shape %subview_25 [[0], [1], [2, 3], [4, 5]] output_shape [1, 1, 4, 8, 8, 4] : memref<1x1x32x32xi32, strided<[4096, 1024, 32, 1], offset: ?>, 1 : i32> into memref<1x1x4x8x8x4xi32, strided<[4096, 1024, 256, 32, 4, 1], offset: ?>, 1 : i32>
               %transpose_27 = memref.transpose %expand_shape_26 (d0, d1, d2, d3, d4, d5) -> (d0, d1, d4, d2, d3, d5) : memref<1x1x4x8x8x4xi32, strided<[4096, 1024, 256, 32, 4, 1], offset: ?>, 1 : i32> to memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 4, 256, 32, 1], offset: ?>, 1 : i32>
-              air.dma_memcpy_nd (%alloc[] [] [], %transpose_27[] [] []) : (memref<1x1x8x4x8x4xi32, 2 : i32>, memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 4, 256, 32, 1], offset: ?>, 1 : i32>)
+              air.dma_memcpy_nd (%slice_alloc[] [] [], %transpose_27[] [] []) : (memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 128, 32, 4, 1], offset: ?>, 2 : i32>, memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 4, 256, 32, 1], offset: ?>, 1 : i32>)
               %subview_28 = memref.subview %alloc_3[%arg3, %arg4, 0, 0, 0, 0] [1, 1, 8, 8, 4, 4] [1, 1, 1, 1, 1, 1] : memref<4x4x8x8x4x4xi32, 2 : i32> to memref<1x1x8x8x4x4xi32, strided<[4096, 1024, 128, 16, 4, 1], offset: ?>, 2 : i32>
-              linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d2, d5, d3, d6, d8)>, affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d2, d1, d4, d5, d8, d7)>, affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d1, d4, d3, d6, d7)>], iterator_types = ["parallel", "parallel", "reduction", "parallel", "parallel", "reduction", "parallel", "parallel", "reduction"]} ins(%alloc_0, %alloc : memref<1x1x4x8x4x8xi32, 2 : i32>, memref<1x1x8x4x8x4xi32, 2 : i32>) outs(%subview_28 : memref<1x1x8x8x4x4xi32, strided<[4096, 1024, 128, 16, 4, 1], offset: ?>, 2 : i32>) {
+              linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d2, d5, d3, d6, d8)>, affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d2, d1, d4, d5, d8, d7)>, affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d1, d4, d3, d6, d7)>], iterator_types = ["parallel", "parallel", "reduction", "parallel", "parallel", "reduction", "parallel", "parallel", "reduction"]} ins(%slice_alloc_0, %slice_alloc : memref<1x1x4x8x4x8xi32, strided<[4096, 1024, 256, 32, 8, 1], offset: ?>, 2 : i32>, memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 128, 32, 4, 1], offset: ?>, 2 : i32>) outs(%subview_28 : memref<1x1x8x8x4x4xi32, strided<[4096, 1024, 128, 16, 4, 1], offset: ?>, 2 : i32>) {
               ^bb0(%in: i32, %in_29: i32, %out: i32):
                 %4 = arith.muli %in, %in_29 : i32
                 %5 = arith.addi %out, %4 : i32
@@ -96,16 +100,18 @@ with air.ir.Context() as ctx, Location.unknown():
           %transpose_14 = memref.transpose %expand_shape_13 (d0, d1, d2, d3) -> (d0, d2, d1, d3) : memref<1x32x4x32xi32, strided<[16384, 512, 32, 1], offset: ?>> to memref<1x4x32x32xi32, strided<[16384, 32, 512, 1], offset: ?>>
           air.dma_memcpy_nd (%alloc_1[] [] [], %transpose_14[] [] []) : (memref<1x4x32x32xi32, 1 : i32>, memref<1x4x32x32xi32, strided<[16384, 32, 512, 1], offset: ?>>)
           scf.parallel (%arg2, %arg3) = (%c0, %c0) to (%c4, %c4) step (%c1, %c1) {
+            %slice_alloc_0 = memref.subview %alloc_0[%arg2, %arg3, 0, 0, 0, 0] [1, 1, 4, 8, 4, 8] [1, 1, 1, 1, 1, 1] : memref<4x4x4x8x4x8xi32, 2 : i32> to memref<1x1x4x8x4x8xi32, strided<[4096, 1024, 256, 32, 8, 1], offset: ?>, 2 : i32>
+            %slice_alloc = memref.subview %alloc[%arg2, %arg3, 0, 0, 0, 0] [1, 1, 8, 4, 8, 4] [1, 1, 1, 1, 1, 1] : memref<4x4x8x4x8x4xi32, 2 : i32> to memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 128, 32, 4, 1], offset: ?>, 2 : i32>
             %subview_16 = memref.subview %alloc_2[%arg2, 0, 0, 0] [1, 1, 32, 32] [1, 1, 1, 1] : memref<4x1x32x32xi32, 1 : i32> to memref<1x1x32x32xi32, strided<[1024, 1024, 32, 1], offset: ?>, 1 : i32>
             %expand_shape_17 = memref.expand_shape %subview_16 [[0], [1], [2, 3], [4, 5]] output_shape [1, 1, 8, 4, 4, 8] : memref<1x1x32x32xi32, strided<[1024, 1024, 32, 1], offset: ?>, 1 : i32> into memref<1x1x8x4x4x8xi32, strided<[1024, 1024, 128, 32, 8, 1], offset: ?>, 1 : i32>
             %transpose_18 = memref.transpose %expand_shape_17 (d0, d1, d2, d3, d4, d5) -> (d0, d1, d4, d2, d3, d5) : memref<1x1x8x4x4x8xi32, strided<[1024, 1024, 128, 32, 8, 1], offset: ?>, 1 : i32> to memref<1x1x4x8x4x8xi32, strided<[1024, 1024, 8, 128, 32, 1], offset: ?>, 1 : i32>
-            air.dma_memcpy_nd (%alloc_0[] [] [], %transpose_18[] [] []) : (memref<1x1x4x8x4x8xi32, 2 : i32>, memref<1x1x4x8x4x8xi32, strided<[1024, 1024, 8, 128, 32, 1], offset: ?>, 1 : i32>)
+            air.dma_memcpy_nd (%slice_alloc_0[] [] [], %transpose_18[] [] []) : (memref<1x1x4x8x4x8xi32, strided<[4096, 1024, 256, 32, 8, 1], offset: ?>, 2 : i32>, memref<1x1x4x8x4x8xi32, strided<[1024, 1024, 8, 128, 32, 1], offset: ?>, 1 : i32>)
             %subview_19 = memref.subview %alloc_1[0, %arg3, 0, 0] [1, 1, 32, 32] [1, 1, 1, 1] : memref<1x4x32x32xi32, 1 : i32> to memref<1x1x32x32xi32, strided<[4096, 1024, 32, 1], offset: ?>, 1 : i32>
             %expand_shape_20 = memref.expand_shape %subview_19 [[0], [1], [2, 3], [4, 5]] output_shape [1, 1, 4, 8, 8, 4] : memref<1x1x32x32xi32, strided<[4096, 1024, 32, 1], offset: ?>, 1 : i32> into memref<1x1x4x8x8x4xi32, strided<[4096, 1024, 256, 32, 4, 1], offset: ?>, 1 : i32>
             %transpose_21 = memref.transpose %expand_shape_20 (d0, d1, d2, d3, d4, d5) -> (d0, d1, d4, d2, d3, d5) : memref<1x1x4x8x8x4xi32, strided<[4096, 1024, 256, 32, 4, 1], offset: ?>, 1 : i32> to memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 4, 256, 32, 1], offset: ?>, 1 : i32>
-            air.dma_memcpy_nd (%alloc[] [] [], %transpose_21[] [] []) : (memref<1x1x8x4x8x4xi32, 2 : i32>, memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 4, 256, 32, 1], offset: ?>, 1 : i32>)
+            air.dma_memcpy_nd (%slice_alloc[] [] [], %transpose_21[] [] []) : (memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 128, 32, 4, 1], offset: ?>, 2 : i32>, memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 4, 256, 32, 1], offset: ?>, 1 : i32>)
             %subview_22 = memref.subview %alloc_3[%arg2, %arg3, 0, 0, 0, 0] [1, 1, 8, 8, 4, 4] [1, 1, 1, 1, 1, 1] : memref<4x4x8x8x4x4xi32, 2 : i32> to memref<1x1x8x8x4x4xi32, strided<[4096, 1024, 128, 16, 4, 1], offset: ?>, 2 : i32>
-            linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d2, d5, d3, d6, d8)>, affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d2, d1, d4, d5, d8, d7)>, affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d1, d4, d3, d6, d7)>], iterator_types = ["parallel", "parallel", "reduction", "parallel", "parallel", "reduction", "parallel", "parallel", "reduction"]} ins(%alloc_0, %alloc : memref<1x1x4x8x4x8xi32, 2 : i32>, memref<1x1x8x4x8x4xi32, 2 : i32>) outs(%subview_22 : memref<1x1x8x8x4x4xi32, strided<[4096, 1024, 128, 16, 4, 1], offset: ?>, 2 : i32>) {
+            linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d2, d5, d3, d6, d8)>, affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d2, d1, d4, d5, d8, d7)>, affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d1, d4, d3, d6, d7)>], iterator_types = ["parallel", "parallel", "reduction", "parallel", "parallel", "reduction", "parallel", "parallel", "reduction"]} ins(%slice_alloc_0, %slice_alloc : memref<1x1x4x8x4x8xi32, strided<[4096, 1024, 256, 32, 8, 1], offset: ?>, 2 : i32>, memref<1x1x8x4x8x4xi32, strided<[4096, 1024, 128, 32, 4, 1], offset: ?>, 2 : i32>) outs(%subview_22 : memref<1x1x8x8x4x4xi32, strided<[4096, 1024, 128, 16, 4, 1], offset: ?>, 2 : i32>) {
             ^bb0(%in: i32, %in_25: i32, %out: i32):
               %3 = arith.muli %in, %in_25 : i32
               %4 = arith.addi %out, %3 : i32
@@ -124,8 +130,8 @@ with air.ir.Context() as ctx, Location.unknown():
         memref.dealloc %alloc_3 : memref<4x4x8x8x4x4xi32, 2 : i32>
         memref.dealloc %alloc_2 : memref<4x1x32x32xi32, 1 : i32>
         memref.dealloc %alloc_1 : memref<1x4x32x32xi32, 1 : i32>
-        memref.dealloc %alloc_0 : memref<1x1x4x8x4x8xi32, 2 : i32>
-        memref.dealloc %alloc : memref<1x1x8x4x8x4xi32, 2 : i32>
+        memref.dealloc %alloc_0 : memref<4x4x4x8x4x8xi32, 2 : i32>
+        memref.dealloc %alloc : memref<4x4x8x4x8x4xi32, 2 : i32>
         return
       }
     }
