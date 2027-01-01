@@ -304,17 +304,16 @@ class MoEPrefill(Engine):
         self._t("router", t0)
         x += self._experts(j, h, top_i, top_v)
 
-    def row_gemm(self, h, w):
-        """h @ w (torch) for h's rows from x0 on, each row's product the one a
-        prefill of the whole prompt has: the whole 128-row chunks in one
-        product, a last partial chunk in another. A BLAS product's row can
-        depend on the rows beside it (a product of a few rows takes another
-        kernel)."""
+    @staticmethod
+    def row_gemm(h, w):
+        """h @ w (torch), each row's product the one it has in any batch. A
+        CPU BLAS product of a few rows can take other kernels than a larger
+        one's, so a batch of fewer than 32 rows gets zero rows to 32: a
+        continuation's few rows then route as in the whole prompt."""
         t = torch.from_numpy(h)
-        full = len(h) // D.M * D.M
-        if full in (0, len(h)):
+        if len(h) >= 32:
             return t @ w
-        return torch.cat([t[:full] @ w, t[full:] @ w])
+        return (torch.cat([t, t.new_zeros(32 - len(h), t.shape[1])]) @ w)[: len(h)]
 
     def _experts(self, j, h, top_i, top_v):
         """The routed experts' weighted sum of h [n, D], on the experts device."""
