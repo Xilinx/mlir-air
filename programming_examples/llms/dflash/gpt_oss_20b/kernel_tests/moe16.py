@@ -21,7 +21,7 @@
 #                      h pieces as they come, into h as two-limb tiles (and a
 #                      token to the controller per pass); then h, once.
 #   cores (4 x 4)      core (c, r) takes row block r of every row group of
-#                      the column's experts (moe16.cc): gate/up into 12
+#                      the column's experts (layers24_gen.py): gate/up into 12
 #                      accumulators per pass, the SwiGLU of each pair and its
 #                      h piece out (down the column on the cascade bus, out of
 #                      the bottom core); down against h, each block times the
@@ -34,8 +34,6 @@
 # effective weight GB/s; --sweep for the per-turn cost and the fixed floor.
 import argparse
 import json
-import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -64,7 +62,7 @@ UNIT = NRG * NCB  # steps of a turn
 CH = M.CHUNK2  # 2304: an x chunk
 HP = 2 * 4 * 72  # a core's h piece: 4 column tiles, two limbs
 SUMW = 23 * TOK * RB  # a core's sum, float32 words
-STW = 12 * 256 + 256 + 128 + 128 + SUMW  # the core's state (moe16.cc)
+STW = 12 * 256 + 256 + 128 + 128 + SUMW  # the core's state
 RING = 1 << 20
 PLAN_W = CH // 4  # the plan, int32 words: one x chunk
 P_IDS, P_SC = 8, 64
@@ -72,30 +70,15 @@ TOKW = 64  # a token, int32 words
 
 
 def compile_kernel():
-    peano = os.environ["PEANO_INSTALL_DIR"]
-    inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    subprocess.run(
-        [
-            f"{peano}/bin/clang++",
-            "-O2",
-            "-std=c++20",
-            "--target=aie2p-none-unknown-elf",
-            "-DNDEBUG",
-            "-D__AIE_API_AIE_ADF_HPP__",
-            f"-I{inc}",
-            f"-I{HERE.parent / 'kernels'}",
-            "-c",
-            str(HERE.parent / "kernels" / "moe16.cc"),
-            "-o",
-            "moe16.o",
-        ],
-        check=True,
-    )
+    """moe16.o in the current directory, from the generator (layers24_gen.py)"""
+    import layers24_gen
+
+    layers24_gen.kernel_object(".", "moe16", layers24_gen.MZ_FUNCS)
 
 
 PASS_ROWS = (12, 12, 12, 10)  # the gate/up passes' row groups
 NPAIRS = [n // 2 for n in PASS_ROWS]
-SUM_AT = 12 * 256 + 256 + 128 + 128  # ST_SUM in moe16.cc
+SUM_AT = 12 * 256 + 256 + 128 + 128  # the MoE sum in the state
 
 
 def build_module():

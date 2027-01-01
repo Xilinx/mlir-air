@@ -184,36 +184,30 @@ GENERATED = {
         "mx_gen.py",
         "q41_gen.py",
     ],
+    "moe16": [
+        "layers24_gen.py",
+        "attn_gen.py",
+        "plan_gen.py",
+        "mx_gen.py",
+        "q41_gen.py",
+    ],
 }
 
 
 def kernel_sources(module):
-    """The kernel sources a module links: kernels/<x>.cc for each x.o it
-    names and the files they include from kernels/, or a generated object's
-    generator and the generator modules it uses; every kernel when an object
-    has neither. So one program's stamp does not change with another's
-    kernels."""
+    """The generators of the objects a module links and the generator modules
+    they use; every generator when an object is not a generated one. So one
+    program's stamp does not change with another's kernels."""
     import re
 
     from air.generators.fa import sm_gen
 
-    kernels = HERE / "kernels"
     objects = set(re.findall(r'link_with = "([\w.]+)\.o"', str(module)))
-    made = [HERE / n for o in sorted(objects) for n in GENERATED.get(o, [])]
-    if made:
-        fa = Path(sm_gen.__file__).parent
-        made += [fa / n for n in ("itin.py", "shuffle.py", "sm_gen.py")]
-    todo = [kernels / f"{o}.cc" for o in objects if o not in GENERATED]
-    if not objects or not all(f.is_file() for f in todo):
-        return sorted(kernels.glob("*")) + made
-    seen = set()
-    while todo:
-        f = todo.pop()
-        if f in seen or not f.is_file():
-            continue
-        seen.add(f)
-        todo += [kernels / n for n in re.findall(r'#include "([^"]+)"', f.read_text())]
-    return sorted(seen) + made
+    if not objects or not objects <= GENERATED.keys():
+        objects = set(GENERATED)
+    made = sorted({HERE / n for o in objects for n in GENERATED[o]})
+    fa = Path(sm_gen.__file__).parent
+    return made + [fa / n for n in ("itin.py", "shuffle.py", "sm_gen.py")]
 
 
 def _stamp(module, key):

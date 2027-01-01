@@ -987,6 +987,10 @@ def function(
     csr = [r for r in ["r%d" % i for i in range(8, 16)] + ["p6", "p7"] if r in used]
     csr += ["lr"] * any(_re.match(r"(.*;)?\s*jl\s", t) for t in text)
     frame = max(frame, (4 * len(csr) + 63) // 64 * 64)
+    if (frame or csr) and any(_re.match(r"(.*;)?\s*ret\s", t) for t in text):
+        raise ValueError(
+            name + ": a ret in the body skips the restore of the saved registers"
+        )
     out = [
         "\t.section .text." + name + ',"ax",@progbits',
         "\t.p2align 4",

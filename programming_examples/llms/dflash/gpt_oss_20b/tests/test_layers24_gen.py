@@ -157,6 +157,40 @@ class DraftHead(unittest.TestCase):
         self.assertEqual(L.sim_head_all(), [])
 
 
+class Moe16(unittest.TestCase):
+    def test_functions(self):
+        # each function, moe16_step's states (mo_step's, past a pass's last pair, a turn's and a column's last
+        # step) and the controller's messages (the plan's head, a token, a round's last, x's start)
+        self.assertEqual(L.sim_moe16_all(), [])
+
+    def test_ctl_cases_reach_the_starts(self):
+        orig = L.mz_ctl_model
+        try:
+            L.mz_ctl_model = lambda tb, pb, cs: (
+                orig(tb, pb, cs),
+                cs.__setitem__(slice(16, 32), 0),
+            )
+            self.assertTrue(any(b[0] == "moe16_ctl" for b in L.sim_moe16_all()))
+        finally:
+            L.mz_ctl_model = orig
+
+    def test_rounding_mode(self):
+        # the scores' limbs round as crRnd stands (the first turn's plan comes before any step sets it); the
+        # step sets it
+        for f in ("moe16_xin", "moe16_readplan"):
+            self.assertNotIn("crrnd", L.mz_function(f), f)
+        self.assertIn("crrnd", L.mz_function("moe16_step"))
+
+    def test_labels_unique(self):
+        labels = [
+            it
+            for f in L.MZ_FUNCS
+            for it in L.mz_items_of(f)
+            if isinstance(it, str) and it.endswith(":")
+        ]
+        self.assertEqual(len(labels), len(set(labels)))
+
+
 class Calls(unittest.TestCase):
     """run_items: a call runs the callee's model and leaves only callee-saved registers; a ret runs its delay
     slots, then ends the function"""
