@@ -2216,8 +2216,8 @@ only while a configuration loads or is torn down:</p>
   (aie-generate-column-control-overlay, with its configuration transport);</li>
 <li>each overlay shim channel lists the application shim inputs of its
   column as allowed to share it (<code>aie.shareable_with</code>);</li>
-<li>a device that several funcs drive (one runtime sequence each) gets
-  main-device sequences that keep its configuration between dispatches:
+<li>in a module of several funcs, each device gets main-device sequences
+  that keep its configuration between dispatches:
   <code>cfg_&lt;device&gt;</code> (<code>aiex.configure {keep}</code>), <code>td_&lt;device&gt;</code>
   (<code>aiex.npu.write_teardown {resident}</code>) and, beside each of its main
   sequences <code>&lt;seq&gt;</code>, <code>run_&lt;seq&gt;</code> (<code>aiex.configure {resident}</code>). aiecc
