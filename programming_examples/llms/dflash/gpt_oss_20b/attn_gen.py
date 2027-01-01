@@ -1,15 +1,28 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""attn_gen.py: GPT-OSS attention for 8 token rows on one core (attn_b8.o), as generated AIE2P assembler functions.
+"""attn_gen.py: GPT-OSS attention for 8 token rows on one core, as generated AIE2P assembler functions: attn_b8.o
 
   att_q(qr, rw, qb)                              q tiles: bias, RoPE, then 1/8
   att_init(sinks, m, y)                          m from the sinks, y zero
   att_blk(qb, kvb, kf, vf, m, s, y, b, pos, win) key block b against the tokens at pos + t
   att_fin(y, m, sinks, ot)                       y / (denominator + e^(sink - m)) as o_proj's x
 
-Layouts as in kernels/attn_b8.cc. The numpy model here is the C++ kernel's arithmetic with the device's rounding:
-the accumulators' fp32 add and the MACs round both addends to the grid 24 bits below an exponent of the operands
-before adding (hw_add, hw_mac, mma), which differs from IEEE in the last place.
+and the attention programs' cores around them: attn16.o / attn16pre.o (the verify pass's per-layer program),
+layers24_attn.o (its one-dispatch program), draft_attn.o / draft_pre.o (the drafters', non-causal, q / k norms).
+
+One KV head and its 8 query heads, tokens at P .. P + 7, the heads' sinks and on sliding layers a 128-key window.
+  q rows: bf16 [8 tokens][8 heads][64], without bias.
+  rw: cos [8 tokens][32] | sin [8][32] | q bias [8 heads][64], bf16 (YaRN's cos and sin, scale included).
+  bfp16 operands are two limbs, x ~ hi + lo (lo the bfp16 of x - hi).
+  q tiles: bfp16 [token][8 dim tiles][2 limbs] of [8 heads][8 dims], scaled by 1/8.
+  KV block: K bf16 [8 dim tiles][16 keys][8] (after bias and RoPE), then V bf16 [2 key halves][8 dim tiles][8][8].
+  m: bf16 [token][16], lanes 0-7 each head's running max, from its sink.
+  y: f32 per token [9][8 heads][8]: dim tiles, then the denominators.
+  kf, vf (att_blk's scratch): K, V as bfp16 tiles [8 dim tiles][2 key halves][2 limbs], in the order read.
+
+The numpy models are the kernels' arithmetic with the device's rounding: the accumulators' fp32 add and the MACs
+round both addends to the grid 24 bits below an exponent of the operands before adding (hw_add, hw_mac, mma),
+which differs from IEEE in the last place.
 
 usage: python3 attn_gen.py [--sim] [--object DIR]
 """
@@ -338,10 +351,23 @@ def att_fin(y, m, sk):
 
 import mx_gen as X
 
+# the configuration value each operation family runs with
+CFGS = {
+    ("macyy", "mscyy", "mulyy", "macxx", "mscxx", "mulxx"): (60, 828),
+    ("fadd",): (60,),
+    ("macbfp", "mulbfp"): (780,),
+}
+
 
 class AttnSim(P.PlanSim, X.MxSim):
     def compute(self, op, v):
         k = op.sem[0]
+        for fam, ok in CFGS.items():
+            if k in fam and "acc" in v:
+                assert int(v["acc"]) in ok, "%s with configuration %d" % (
+                    op.text,
+                    int(v["acc"]),
+                )
         d = lambda n: op.it["ops"][n]  # noqa: E731
         f = lambda b: np.frombuffer(
             np.ascontiguousarray(b).tobytes(), np.float32
@@ -399,6 +425,12 @@ class AttnSim(P.PlanSim, X.MxSim):
         if k == "ldxj":
             p = int(v["ptr"]) + int(v["dj"])
             return [(op.sem[1], self.mem[p : p + 64].copy(), d("dst"))]
+        if k == "invsqrt":
+            x = np.array([int(v["s0"]) & 0xFFFFFFFF], np.uint32).view(f32)
+            return [(op.sem[1], int(invsqrt_model(x).view(np.uint32)[0]), d("d0"))]
+        if k == "ext32":
+            lanes = np.asarray(v["s1"][:64], np.uint8).view(np.uint32)
+            return [(op.sem[1], int(lanes[op.sem[2]]), d("dst"))]
         if k == "clr":
             return [(op.sem[1], np.zeros(256, np.uint8), d("dst"))]
         if k == "st128":
@@ -1067,7 +1099,7 @@ def sim_fin(seed=0):
 
 # ---------------------------------------------------------------- att_q
 
-CFG_Q = "r0"  # 828, as in the C++: 32 lanes of x operands into f32
+CFG_Q = "r0"  # 828: 32 lanes of x operands into f32
 for _k, _v in {
     "VMUL_f_vmul_bf_vmul_bf_core_X_X": (
         "II_VMUL_f_vmul_bf_vmul_bf_core_X_X",
@@ -2184,7 +2216,7 @@ PRE_RW, PRE_LO, PRE_B = 0, 2048, 2560
 C_PIECE, C_HEAD, C_UNIT = 0, 4, 8
 
 
-def pre_blob_items():
+def pre_blob_items(bstr=288):
     """pre_blob(u, st, cnt, p): unit q of the blobs, [pair][head j][RWS | LB] in 2 KB quarters; the core keeps
     pair p's"""
     setup = [
@@ -2206,7 +2238,7 @@ def pre_blob_items():
         P.a2("lshl", "r22", "r20", "r5"),
         P.a2("add", "r21", "r21", "r22"),
         *ptr_plus("p4", "p1", "r21", "m0"),  # RW + 1024 j (+ 512)
-        k("r5", 576),
+        k("r5", 2 * bstr),
         P.a2("mul", "r23", "r16", "r5"),
         k("r5", 2 * PRE_B),
         P.a2("add", "r23", "r23", "r5"),
@@ -2226,9 +2258,9 @@ def pre_blob_items():
     return [
         *schedule(setup),
         *br("jnz r7", "blob_end"),
-        *schedule(cp("p4", 16) + cp("p5", 9)),
+        *schedule(cp("p4", 16) + cp("p5", 2 * bstr // 64)),
         *br("jnz r20", "blob_end"),
-        *schedule(cp("p5", 7)),
+        *schedule(cp("p5", 16 - 2 * bstr // 64)),
         *lab("blob_end"),
     ]
 
@@ -2446,7 +2478,7 @@ def pre_head_items():
     return [*schedule(setup), P.Loop(schedule(body), "kr"), *q_items(entry)]
 
 
-# models of the glue: the C++ cores' arithmetic
+# models of the glue
 
 
 def pre_head_model(qr, kv, st, j):
@@ -2524,7 +2556,7 @@ def sim_pre_head(seed=0, j=1):
 
 
 def sim_pre_feed(seed=0):
-    """all 40 pieces through pre_feed against the C++ placement and rounding"""
+    """all 40 pieces through pre_feed against their placement and rounding"""
     rng = np.random.default_rng(seed)
     mem = np.zeros(1 << 17, np.uint8)
     FB, QR, KV, CN = 0x1000, 0x2000, 0x8000, 0xC000
@@ -2552,13 +2584,13 @@ def sim_pre_feed(seed=0):
     return bad_q, bad_kv
 
 
-def sim_pre_blob(seed=0, pair=2):
-    """the 16 units of 4 pairs through pre_blob; the kept state against the C++ copies"""
+def sim_pre_blob(seed=0, pair=2, bstr=288):
+    """the 16 units of 4 pairs through pre_blob; the kept state against the expected copies"""
     rng = np.random.default_rng(seed)
     mem = np.zeros(1 << 17, np.uint8)
     U, ST, CN = 0x1000, 0x2000, 0x8000
-    want = np.zeros(3200, np.uint16)
-    items = pre_blob_items()
+    want = np.zeros(PRE_B + 2 * bstr, np.uint16)
+    items = pre_blob_items(bstr)
     for q in range(16):
         u = rng.integers(0, 1 << 16, 1024, dtype=np.uint16)
         mem[U : U + 2048] = u.view(np.uint8)
@@ -2570,12 +2602,12 @@ def sim_pre_blob(seed=0, pair=2):
                 want[PRE_LO:][:512] = u[512:]
             else:
                 want[PRE_RW + 1024 * j + 512 :][:512] = u[:512]
-                want[PRE_B + 288 * j :][:288] = u[512:800]
-    return np.flatnonzero(mem[ST : ST + 6400].view(np.uint16) != want)
+                want[PRE_B + bstr * j :][:bstr] = u[512 : 512 + bstr]
+    return np.flatnonzero(mem[ST : ST + 2 * want.size].view(np.uint16) != want)
 
 
 def sim_a16_tail(seed=0, pos=37, blk=2):
-    """att16_tail against the C++ row placement"""
+    """att16_tail against the row placement"""
     rng = np.random.default_rng(seed)
     mem = np.zeros(1 << 17, np.uint8)
     KVB, ST, KN, W = 0x1000, 0x3000, 0x4000, 0x6000
@@ -2679,8 +2711,7 @@ def dra_perm_items():
 
 
 def dra_touch_items():
-    """dra_touch(b): only the call, which makes the core b's writer for AIR (the C++ b[1023] = b[1023] compiles to
-    nothing)"""
+    """dra_touch(b): only the call, which makes the core b's writer for AIR"""
     return [[]]
 
 
@@ -2755,6 +2786,665 @@ def sim_a24_small():
     return bad
 
 
+# ---------------------------------------------------------------- draft_pre: the drafters' pre core (q / k norms)
+
+# st (bf16 elements): RoPE rows and q bias at RW + 1024 j, the low limbs at LO, per head at B + BSTR j: k / v
+# biases' limbs, sinks, zeros, q_norm (QN), k_norm (KN)
+DP_RW, DP_LO, DP_B, DP_BSTR, DP_QN, DP_KN = 0, 2048, 2560, 416, 288, 352
+EPS = f32(1e-5)
+
+for _k, _v in {
+    "INVSQRT_mRx": (
+        "II_INVSQRT_mRx",
+        "alu",
+        {"d0": 4, "s0": 1},
+        {},
+        [("R_WA_PORT", 3)],
+        None,
+    ),
+    "VEXTRACT_32_vec_extract_imm_vaddSign1": (
+        "II_VEXTRACT_32_vec_extract_imm_vaddSign1",
+        "mv",
+        {"dst": 2, "s1": 1, "idx": 1},
+        {"dst": "NoBypass", "s1": "MV_Bypass", "idx": "NoBypass"},
+        [("L_WM_PORT", 1)],
+        None,
+    ),
+}.items():
+    itin.TABLE.setdefault(_k, _v)
+
+
+def invsqrt_model(x):
+    """host stand-in for the core's invsqrt instruction (within an ulp of it), which the kernel issues"""
+    return (1.0 / np.sqrt(np.asarray(x, np.float64))).astype(f32)
+
+
+def fmul(a, b):
+    """IEEE float32 product"""
+    return (np.asarray(a, f32) * np.asarray(b, f32)).astype(f32)
+
+
+def norm_scale_model(m):
+    """head_norm's scalar part: the sum of squares m -> r = 1 / sqrt(m / 64 + eps), two Newton steps"""
+    m = np.asarray(m, f32)
+    x = hw_add(fmul(m, f32(1 / 64)), EPS)
+    r, h = invsqrt_model(x), fmul(x, f32(0.5))
+    for _ in range(2):
+        r = fmul(r, hw_add(fmul(fmul(h, -r), r), f32(1.5)))
+    return r
+
+
+def head_norm_model(a, b, w):
+    """head_norm: a, b a head's dims 0-31 / 32-63 (bf16 values), w its weight [64]"""
+    s = hw_mac(hw_mul(a, a), b, b)
+    m = np.zeros(1, f32)
+    for v in s:
+        m = hw_add(m, v)
+    r = norm_scale_model(m)
+    rh = bf(r)
+    rl = bf(hw_add(r, -rh))
+    na, nb = hw_mac(hw_mul(a, rh), a, rl), hw_mac(hw_mul(b, rh), b, rl)
+    return bf(hw_mul(bf(na), w[:32])), bf(hw_mul(bf(nb), w[32:]))
+
+
+def dpre_head_model(qr, kv, st, j):
+    """qr bf16 bits [2][4096], kv f32 [2][1024], st bf16 bits -> (kn bf16 bits [1056], qb bytes)"""
+    v = bytes_bf16(np.asarray(st, np.uint16).view(np.uint8))
+    bias = v[DP_B + DP_BSTR * j :][:DP_BSTR]
+    ch, cl = v[DP_RW + 1024 * j :][:256], v[DP_LO:][:256]
+    sh, sl = v[DP_RW + 1024 * j + 256 :][:256], v[DP_LO + 256 :][:256]
+    kr, vr = kv[j, :512].reshape(TOK, 64), kv[j, 512:].reshape(TOK, 64)
+
+    def biased(x, bh, bl):
+        return hw_mac(hw_mac(np.asarray(x, f32), bh, 1.0), bl, 1.0)
+
+    kn = np.zeros(1056, f32)
+    for t in range(TOK):
+        a = bf(biased(kr[t, :32], bias[:32], bias[64:96]))
+        b = bf(biased(kr[t, 32:], bias[32:64], bias[96:128]))
+        a, b = head_norm_model(a, b, bias[DP_KN:][:64])
+        c, cc, n, nn = (r[32 * t :][:32] for r in (ch, cl, sh, sl))
+        lo = hw_mac(hw_mac(hw_mac(hw_mul(a, c), a, cc), b, n, -1.0), b, nn, -1.0)
+        hi = hw_mac(hw_mac(hw_mac(hw_mul(b, c), b, cc), a, n), a, nn)
+        kn[64 * t :][:32], kn[64 * t + 32 :][:32] = bf(lo), bf(hi)
+        for h in range(2):
+            kn[512 + 64 * t + 32 * h :][:32] = bf(
+                biased(
+                    vr[t, 32 * h :][:32],
+                    bias[128 + 32 * h :][:32],
+                    bias[192 + 32 * h :][:32],
+                )
+            )
+    kn[1024:] = bias[256:288]
+    rw = v[DP_RW + 1024 * j :][:1024]
+    cos, sin, bq = (
+        rw[:256].reshape(TOK, 32),
+        rw[256:512].reshape(TOK, 32),
+        rw[512:].reshape(QH, DH),
+    )
+    q = bytes_bf16(np.asarray(qr[j], np.uint16).view(np.uint8)).reshape(TOK, QH, DH)
+    out = []
+    for t in range(TOK):
+        qq = np.zeros((QH, DH), f32)
+        for h in range(QH):
+            a = bf(hw_mac(hw_mul(q[t, h, :32], 1.0), bq[h, :32], 1.0))
+            c = bf(hw_mac(hw_mul(q[t, h, 32:], 1.0), bq[h, 32:], 1.0))
+            a, c = head_norm_model(a, c, bias[DP_QN:][:64])
+            lo = hw_mac(hw_mul(a, cos[t]), c, sin[t], -1.0)
+            hi = hw_mac(hw_mul(c, cos[t]), a, sin[t])
+            qq[h, :32], qq[h, 32:] = bf(hw_mul(bf(lo), 0.125)), bf(
+                hw_mul(bf(hi), 0.125)
+            )
+        for d in range(DT):
+            hb, lb, _, _ = split(qq[:, 8 * d : 8 * d + 8].reshape(-1))
+            out += [hb, lb]
+    return bf16_bytes(kn).view(np.uint16), np.concatenate(out)
+
+
+def invsqrt_op(d, s):
+    return Op(
+        "INVSQRT_mRx", f"invsqrt {d}, {s}", [(s, "s0")], [(d, "d0")], ("invsqrt", d)
+    )
+
+
+def vextract32(r, x, i=0):
+    return Op(
+        "VEXTRACT_32_vec_extract_imm_vaddSign1",
+        f"vextract.32 {r}, {x}, #{i}, vaddsign1",
+        [(x, "s1")],
+        [(r, "dst")],
+        ("ext32", r, i),
+    )
+
+
+DP_SCR = -1088  # 1 KB scratch: squares (P0, P1), then the q rows (P3)
+DP_MS = DP_SCR - 320  # the 72 sums of squares (64 q, then 8 k)
+DP_R = DP_MS - 320  # the 72 scales
+DP_FRAME = 1984
+
+
+def lane_op_ops(name, out, s, kdm):
+    """out = the device's fp32 add (name add) or difference (sub: k - s) of scalar s and the constant in kdm's
+    first lane: the scalar fp32 add, done as vadd.f / vsub.f on lane 0"""
+    return [
+        P.vbcst32("x0", s),
+        sm_gen.vmov_bm("bmll0", "x0"),
+        (
+            P.vfadd(name, "dm1", kdm, "dm0", CFG_F)
+            if name == "sub"
+            else P.vfadd(name, "dm1", "dm0", kdm, CFG_F)
+        ),
+        vmov_x("x2", "bmll1"),
+        vextract32(out, "x2"),
+    ]
+
+
+def norm_body(K):
+    """one norm's scale r from its sum of squares m (lda [p0], st [p1]): r = invsqrt(m / 64 + eps), two Newton
+    steps r (1.5 - x / 2 r r), the products by inline IEEE multiplies. dm2 / dm3: eps / 1.5 in every lane;
+    r1 (vadd.f's configuration) and r2 .. r15 (K's constants) are kept"""
+    T = ["r20", "r21", "r22", "r23", "r24"]
+    m, xs, x, r, h, u = "r16", "r17", "r18", "r25", "r26", "r28"
+    s0, s1, s2 = "r29", "r30", "r31"  # the split of h, then of h r, then of 1.5 - h r r
+    er, r1, r0 = "r0", "r19", "r16"  # the split of r
+    ops = [
+        P.lda_p(m, "p0"),
+        P.a2("sub", xs, m, K(6 << 23)),
+        P.a2("lt", "r27", xs, K(0)),
+        P.sel(
+            xs, K(0), xs
+        ),  # m / 64, exact; a smaller m vanishes against eps either way
+        *lane_op_ops("add", x, xs, "dm2"),
+        invsqrt_op(r, x),
+        P.a2("sub", h, x, K(1 << 23)),  # x / 2, exact
+    ]
+    for _ in range(2):
+        ops += P.split_ops(K, h, s0, s1, s2) + P.split_ops(K, r, er, r1, r0)
+        ops += P.fmul_ops(K, u, s0, s1, s2, er, r1, r0, T)  # h r
+        ops += P.split_ops(K, u, s0, s1, s2)
+        ops += P.fmul_ops(K, u, s0, s1, s2, er, r1, r0, T)  # h r r
+        ops += lane_op_ops("sub", u, u, "dm3")  # 1.5 - h r r
+        ops += P.split_ops(K, u, s0, s1, s2)
+        ops += P.fmul_ops(K, r, er, r1, r0, s0, s1, s2, T)
+    ops += [P.st_p(r, "p1")]
+    return ops
+
+
+def norm_items(n):
+    """the norm loop over n sums at sp + DP_MS into sp + DP_R"""
+    K = P.Pool(["r%d" % i for i in range(2, 16)])
+    body = norm_body(K)
+    setup = K.setup() + [
+        movxm("r16", 0x3727C5AC),
+        movxm("r17", 0x3FC00000),
+        P.vbcst32("x4", "r16"),
+        P.vbcst32("x6", "r17"),
+        sm_gen.vmov_bm("bmll2", "x4"),
+        sm_gen.vmov_bm("bmll3", "x6"),
+        movxm(CFG_F, 60, True),
+        *P.ptr_ops("p0", DP_MS, "m0"),
+        *P.ptr_ops("p1", DP_R, "m1"),
+        *P.loop_setup("nm", n, KEY),
+    ]
+    return [*schedule(setup), P.Loop(schedule(body), "nm")]
+
+
+M_ZLO, M_ZHI, M_HI8 = (
+    "r6",
+    "r7",
+    "r8",
+)  # shuffle modes 16, 17 (zip 32-bit lanes), 11 (lanes 8-15 down)
+
+
+def sum8_ops(at, out):
+    """the sequential sums of the 8 rows of 32 f32 at sp + at (128 B apart) into the 8 f32 at [out]
+    (lane i = row i): the rows transposed by 3 rounds of 32-bit zips per 16 columns, then the lane-wise adds
+    """
+    ops = []
+    first = True
+    for blk in range(2):
+        cur = ["x%d" % i for i in range(8)]
+        ops += [Q.ld_sp(cur[i], at + 128 * i + 64 * blk) for i in range(8)]
+        spare = ["x8", "x9", "x10", "x11"]
+        for _ in range(3):
+            nxt = []
+            for j in range(4):
+                lo, hi = spare[0], spare[1]
+                ops += [
+                    vshuffle(lo, cur[j], cur[j + 4], M_ZLO),
+                    vshuffle(hi, cur[j], cur[j + 4], M_ZHI),
+                ]
+                nxt += [lo, hi]
+                spare = spare[2:] + [cur[j], cur[j + 4]]
+            cur = nxt
+        # cur[k]: columns 2k (lanes 0-7) and 2k + 1 (lanes 8-15)
+        for k in range(8):
+            for odd in range(2):
+                src = cur[k]
+                if odd:
+                    ops += [vshuffle(spare[0], src, src, M_HI8)]
+                    src = spare[0]
+                if first:
+                    ops += [sm_gen.vmov_bm("bmll4", src)]
+                    first = False
+                else:
+                    ops += [
+                        sm_gen.vmov_bm("bmll0", src),
+                        P.vfadd("add", "dm4", "dm4", "dm0", CFG_F),
+                    ]
+    ops += [vmov_x("x0", "bmll4"), P.st_w_i("wl0", out, 0)]
+    return ops
+
+
+def k_rows_ops(t_ptr, bias):
+    """a token's k + bk as bf16 (a: dims 0-31 in x1, b: 32-63 in x3), its f32 row from [t_ptr] (post-increment),
+    the bias limbs at [bias]"""
+    ops = []
+    for half, x in ((0, "x1"), (1, "x3")):
+        dm = "dm%d" % half
+        ops += [
+            sm_gen.vlda_bm("bmll" + dm[2:], t_ptr),
+            sm_gen.vlda_bm("bmlh" + dm[2:], t_ptr),
+        ]
+        for off in (64 * half, 128 + 64 * half):
+            ops += [sm_gen.vldb_xi("x5", bias, off), xx("mac", dm, "x5", "x11", dm)]
+        ops += [sm_gen.vconv_tox(x, "cml" + dm[2:])]
+    return ops
+
+
+def q_rows_ops(qp, bq, h, ones, xa, xc, dms):
+    """head h's q + bq as bf16 (dims 0-31 in xa, 32-63 in xc): rows at [qp - 512], biases at [bq - 512], 128 B a
+    head"""
+    ops = []
+    for x, off, dm in ((xa, 0, dms[0]), (xc, 64, dms[1])):
+        ops += [
+            sm_gen.vldb_xi("x5", qp, 128 * h + off - 512),
+            xx("mul", dm, "x5", ones),
+        ]
+        ops += [
+            sm_gen.vldb_xi("x5", bq, 128 * h + off - 512),
+            xx("mac", dm, "x5", ones, dm),
+        ]
+        ops += [sm_gen.vconv_tox(x, "cml" + dm[2:])]
+    return ops
+
+
+def squares_ops(xa, xc, dm, at):
+    """xa^2 + xc^2 (32 f32) to sp + at"""
+    return [
+        xx("mul", dm, xa, xa),
+        xx("mac", dm, xc, xc, dm),
+        P.st_bm_sp("bmll" + dm[2:], at),
+        P.st_bm_sp("bmlh" + dm[2:], at + 64),
+    ]
+
+
+def scale_ops(rp, off, xh, xl):
+    """rh / rl of the scale at [rp + off], broadcast to 32 bf16 lanes: rh = bf16(r), rl = bf16(r - rh)"""
+    return [
+        lda_i("r20", rp, off),
+        P.vbcst32("x0", "r20"),
+        sm_gen.vmov_bm("bmll3", "x0"),
+        sm_gen.vmov_bm("bmlh3", "x0"),
+        sm_gen.vconv_tox(xh, "cml3"),
+        sm_gen.vconv_toacc("cml4", xh),
+        P.vfadd("sub", "dm4", "dm3", "dm4", CFG_F),
+        sm_gen.vconv_tox(xl, "cml4"),
+    ]
+
+
+def normed_ops(xa, xh, xl, w, dm):
+    """xa = bf16(bf16(xa rh + xa rl) w)"""
+    return [
+        xx("mul", dm, xa, xh),
+        xx("mac", dm, xa, xl, dm),
+        sm_gen.vconv_tox(xa, "cml" + dm[2:]),
+        xx("mul", dm, xa, w),
+        sm_gen.vconv_tox(xa, "cml" + dm[2:]),
+    ]
+
+
+DP_SAVE = DP_R - 64  # j, qr, kv, st, qb, kn
+DP_NI = DP_SAVE - 64  # the -I tile's mantissas
+SAVED = {"j": 0, "qr": 4, "kv": 8, "st": 12, "qb": 16, "kn": 20}
+
+
+def saved(*names):
+    """the saved scalars into r31 (j) and r28, r29, ... (the rest, in order) through p7"""
+    ops = P.ptr_ops("p7", DP_SAVE, "m7")
+    regs = {}
+    for i, n in enumerate(names):
+        r = (
+            "r31"
+            if n == "j"
+            else "r%d" % (28 + len([m for m in names[:i] if m != "j"]))
+        )
+        ops += [lda_i(r, "p7", SAVED[n])]
+        regs[n] = r
+    return ops, regs
+
+
+def based(p, base, mul, add, m):
+    """p = base + j mul + add (j in r31)"""
+    return [
+        k("r20", mul),
+        P.a2("mul", "r20", "r31", "r20"),
+        k("r21", add),
+        P.a2("add", "r20", "r20", "r21"),
+    ] + [
+        P.movs(m, "r20"),
+        P.mov_p(p, base),
+        P.padd_m(p, m),
+    ]
+
+
+def dpre_q_out_ops():
+    """a token's 8 heads: q + bq, the norm, RoPE, 1/8, then its 8 dim tiles' two limbs into the stream.
+    p0 its q rows, p1 the q bias, p3 its scales, p4 q_norm, p5 its cos (sin 512 B on), p6 / p7 the q row
+    scratch (+256 / +768); x11 ones, x10 1/8, ex4 -I"""
+    ones, eighth, cs, sn, wl, wh = "x11", "x10", "x8", "x9", "x6", "x7"
+    ops = [
+        sm_gen.vldb_xi(cs, "p5", 0),
+        vlda_xj(sn, "p5", "dj0"),
+        sm_gen.vldb_xi(wl, "p4", 0),
+        sm_gen.vldb_xi(wh, "p4", 64),
+    ]
+    stores = []
+    for h in range(QH):
+        a, c, rh, rl = "x1", "x2", "x3", "x0"
+        ops += q_rows_ops("p0", "p1", h, ones, a, c, ("dm0", "dm1"))
+        ops += scale_ops("p3", 4 * h, rh, rl)
+        ops += normed_ops(a, rh, rl, wl, "dm0") + normed_ops(c, rh, rl, wh, "dm1")
+        pq, at = ("p6" if h < 4 else "p7"), 128 * (h % 4) - 256
+        for out, chain in (
+            (0, [("mul", a, cs), ("msc", c, sn)]),
+            (64, [("mul", c, cs), ("mac", a, sn)]),
+        ):
+            for kind, x, y in chain:
+                ops += [xx(kind, "dm2", x, y, None if kind == "mul" else "dm2")]
+            ops += [
+                sm_gen.vconv_tox("x5", "cml2"),
+                xx("mul", "dm2", "x5", eighth),
+                sm_gen.vconv_tox("x5", "cml2"),
+            ]
+            st = sm_gen.vst_xi("x5", pq, at + out)
+            stores.append(st)
+            ops += [st]
+    # the tiles: piece pairs k of head pairs [h | h + 1], shuffled into dim tiles 2k, 2k + 1
+    X_ = Ring(["x0", "x1", "x2", "x3", "x5", "x6", "x7", "x8", "x9"])
+    D_ = Ring(["dm0", "dm1", "dm2", "dm3", "dm4"])
+    loads = []
+    for kk in range(4):
+        src = []
+        for hp in range(4):
+            x = X_.get()
+            pq, off = ("p6" if hp < 2 else "p7"), (2 * (hp % 2) - 2) * 128
+            ld = [
+                ld_w_i("wl" + x[1:], pq, off + 32 * kk),
+                ldb_w_i("wh" + x[1:], pq, off + 128 + 32 * kk),
+            ]
+            loads += ld
+            ops += ld
+            src.append(x)
+        for mode in ("r8", "r9"):
+            dt = D_.get()
+            for half, (a, b) in (("l", src[:2]), ("h", src[2:])):
+                x = X_.get()
+                ops += [
+                    vshuffle(x, a, b, mode),
+                    sm_gen.vconv_toacc("cm%s%s" % (half, dt[2:]), x),
+                ]
+                X_.put(x)
+            ex, du = X_.get(), D_.get()
+            ops += split_push("ex" + ex[1:], dt, du)
+            X_.put(ex)
+            D_.put(dt, du)
+        X_.put(*src)
+    mem_after(stores, loads, "qrows")
+    ops += [P.padd_m("p0", "m1"), P.padd_m("p3", "m2"), P.padd_m("p5", "m3")]
+    return ops
+
+
+def dpre_k_out_ops():
+    """a token's k + bk, the norm, RoPE (two-limb cos / sin) into kn. p0 its k rows (f32, post-increment), p1 the
+    biases, p3 its scale, p4 k_norm, p5 / p6 its cos hi / lo (sin 512 B on), p7 its kn row; x11 ones
+    """
+    ops = [
+        sm_gen.vldb_xi("x6", "p4", 0),
+        sm_gen.vldb_xi("x7", "p4", 64),
+        sm_gen.vldb_xi("x8", "p5", 0),
+        vlda_xj("x9", "p5", "dj0"),
+        sm_gen.vldb_xi("x10", "p6", 0),
+        vlda_xj("x4", "p6", "dj0"),
+    ]
+    ops += k_rows_ops("p0", "p1")  # a in x1, b in x3
+    ops += scale_ops("p3", 0, "x0", "x2")
+    ops += normed_ops("x1", "x0", "x2", "x6", "dm0") + normed_ops(
+        "x3", "x0", "x2", "x7", "dm1"
+    )
+    a, b, c, n, cc, nn = "x1", "x3", "x8", "x9", "x10", "x4"
+    for out, dm, xo, chain in (
+        (
+            0,
+            "dm2",
+            "x5",
+            [("mul", a, c), ("mac", a, cc), ("msc", b, n), ("msc", b, nn)],
+        ),
+        (
+            64,
+            "dm3",
+            "x0",
+            [("mul", b, c), ("mac", b, cc), ("mac", a, n), ("mac", a, nn)],
+        ),
+    ):
+        for kind, x, y in chain:
+            ops += [xx(kind, dm, x, y, None if kind == "mul" else dm)]
+        ops += [sm_gen.vconv_tox(xo, "cml" + dm[2:]), sm_gen.vst_xi(xo, "p7", out)]
+    ops += [
+        P.padd_m("p3", "m1"),
+        P.padd_m("p5", "m2"),
+        P.padd_m("p6", "m2"),
+        P.padd_m("p7", "m3"),
+    ]
+    return ops
+
+
+def dpre_v_out_ops():
+    """a token's v + bv as bf16 rows: p0 its v rows (f32, post-increment), p1 the biases, p7 its vn row"""
+    ops = []
+    for h in range(2):
+        dm = "dm%d" % h
+        ops += [
+            sm_gen.vlda_bm("bmll" + dm[2:], "p0"),
+            sm_gen.vlda_bm("bmlh" + dm[2:], "p0"),
+        ]
+        for i, off in enumerate((256 + 64 * h, 384 + 64 * h)):
+            x = "x%d" % (2 + 2 * h + i)
+            ops += [sm_gen.vldb_xi(x, "p1", off), xx("mac", dm, x, "x11", dm)]
+        ops += [
+            sm_gen.vconv_tox("x%d" % (8 + h), "cml" + dm[2:]),
+            sm_gen.vst_xi("x%d" % (8 + h), "p7", 64 * h),
+        ]
+    ops += [P.padd_m("p7", "m3")]
+    return ops
+
+
+def dpre_head_items():
+    """dpre_head(qr, kv, st, qb, kn, cnt) for head j = cnt's head count: the k rows' squares and their sums, the q
+    rows' per token, the 72 scales, then the q tiles, the k rows, the v rows and the sinks
+    """
+    bias = (2 * DP_BSTR, 2 * DP_B)
+    entry = [
+        lda_i("r31", "p5", C_HEAD),
+        P.addi("r20", "r31", 1),
+        P.st_i("r20", "p5", C_HEAD),
+        *P.ptr_ops("p7", DP_SAVE, "m7"),
+        P.st_i("r31", "p7", SAVED["j"]),
+        P.mov_p("r28", "p0"),
+        P.mov_p("r29", "p1"),
+        P.mov_p("r30", "p2"),
+        P.st_i("r28", "p7", SAVED["qr"]),
+        P.st_i("r29", "p7", SAVED["kv"]),
+        P.st_i("r30", "p7", SAVED["st"]),
+        P.mov_p("r24", "p3"),
+        P.st_i("r24", "p7", SAVED["qb"]),
+        P.mov_p("r24", "p4"),
+        P.st_i("r24", "p7", SAVED["kn"]),
+        movxm(CFG_Q, 828),
+        movxm(CFG_F, 60, True),
+        movxm(M_ZLO, 16, True),
+        movxm(M_ZHI, 17, True),
+        movxm(M_HI8, 11, True),
+        *bcst("x11", "r20", 0x3F80),
+        k("dj0", 512),
+    ]
+    # P0: the k rows' squares
+    p0 = entry + based("p0", "r29", 4096, 0, "m0") + based("p1", "r30", *bias, "m1")
+    p0 += [*P.ptr_ops("p6", DP_SCR, "m2"), *P.loop_setup("dk", TOK, KEY)]
+    body0 = k_rows_ops("p0", "p1") + [
+        xx("mul", "dm2", "x1", "x1"),
+        xx("mac", "dm2", "x3", "x3", "dm2"),
+        sm_gen.vst_bm("bmll2", "p6"),
+        sm_gen.vst_bm("bmlh2", "p6"),
+    ]
+    p0b = [*P.ptr_ops("p6", DP_MS + 4 * 64, "m0")] + sum8_ops(DP_SCR, "p6")
+    # P1: the q rows' squares, a token a trip
+    l1, r1 = saved("j", "qr", "st")
+    p1 = (
+        l1
+        + based("p0", r1["qr"], 8192, 512, "m0")
+        + based("p1", r1["st"], 2048, 1536, "m1")
+    )
+    p1 += [
+        *P.ptr_ops("p6", DP_MS, "m2"),
+        k("m3", 1024),
+        k("m4", 32),
+        *P.loop_setup("dq", TOK, KEY),
+    ]
+    body1, stores = [*bcst("x11", "r20", 0x3F80)], []
+    for h in range(QH):
+        body1 += q_rows_ops("p0", "p1", h, "x11", "x1", "x2", ("dm0", "dm1"))
+        sq = squares_ops("x1", "x2", "dm2", DP_SCR + 128 * h)
+        stores += sq[2:]
+        body1 += sq
+    sums = sum8_ops(DP_SCR, "p6")
+    mem_after(stores, [o for o in sums if o.sem[0] == "ldxi"], "squares")
+    body1 += sums + [P.padd_m("p0", "m3"), P.padd_m("p6", "m4")]
+    # P3q: the q tiles
+    l3, r3 = saved("j", "qr", "st", "qb")
+    p3q = l3 + [
+        movxm(CFG_Q, 828),
+        movxm(CFG_F, 60, True),
+        movxm(CFG_B, 780),
+        movxm("r8", 8, True),
+        movxm("r9", 9, True),
+        *bcst("x11", "r20", 0x3F80),
+        *bcst("x10", "r21", 0x3E00),
+        Q.ld_sp("x4", DP_NI),
+        movxm("r22", 0x85858585),
+        X.eset_half(4, "l", "r22"),
+        X.eset_half(4, "h", "r22"),
+        P.mov_p("p2", r3["qb"]),
+        movxm("r26", 0, True),
+        k("dj0", 512),
+    ]
+    p3q += based("p0", r3["qr"], 8192, 512, "m0") + based(
+        "p1", r3["st"], 2048, 1536, "m1"
+    )
+    p3q += [*P.ptr_ops("p3", DP_R, "m2")]
+    p3q += based("p4", r3["st"], *[bias[0], bias[1] + 2 * DP_QN], "m3")
+    p3q += based("p5", r3["st"], 2048, 0, "m4")
+    p3q += [*P.ptr_ops("p6", DP_SCR + 256, "m5"), *P.ptr_ops("p7", DP_SCR + 768, "m6")]
+    p3q += [k("m1", 1024), k("m2", 32), k("m3", 64), *P.loop_setup("oq", TOK, KEY)]
+    # P3k: the k rows; P3v: the v rows; then the sinks
+    l4, r4 = saved("j", "kv", "st", "kn")
+    p3k = l4 + [
+        movxm(CFG_Q, 828),
+        movxm(CFG_F, 60, True),
+        *bcst("x11", "r20", 0x3F80),
+        k("dj0", 512),
+    ]
+    p3k += based("p0", r4["kv"], 4096, 0, "m0") + based("p1", r4["st"], *bias, "m1")
+    p3k += [*P.ptr_ops("p3", DP_R + 4 * 64, "m2")]
+    p3k += based("p4", r4["st"], bias[0], bias[1] + 2 * DP_KN, "m3")
+    p3k += based("p5", r4["st"], 2048, 0, "m4")
+    p3k += [
+        k("m5", 2 * DP_LO),
+        P.mov_p("p6", r4["st"]),
+        P.padd_m("p6", "m5"),
+        P.mov_p("p7", r4["kn"]),
+    ]
+    p3k += [k("m1", 4), k("m2", 64), k("m3", 128), *P.loop_setup("ok", TOK, KEY)]
+    l5, r5 = saved("j", "kv", "st", "kn")
+    p3v = l5 + [movxm(CFG_Q, 828), *bcst("x11", "r20", 0x3F80)]
+    p3v += based("p0", r5["kv"], 4096, 2048, "m0") + based("p1", r5["st"], *bias, "m1")
+    p3v += [
+        k("m2", 1024),
+        P.mov_p("p7", r5["kn"]),
+        P.padd_m("p7", "m2"),
+        k("m3", 128),
+        *P.loop_setup("ov", TOK, KEY),
+    ]
+    sinks = [k("m0", 512), P.padd_m("p1", "m0"), sm_gen.vldb_xi("x0", "p1", 0)]
+    sinks += [
+        k("m1", 2048),
+        P.mov_p("p6", r5["kn"]),
+        P.padd_m("p6", "m1"),
+        sm_gen.vst_xi("x0", "p6", 0),
+    ]
+    ni = [
+        movxm("r16", 0x08040201),
+        movxm("r17", 0x80402010),
+        movxm("r18", 0, True),
+        movxm("r19", 255, True),
+        Q.vbcst8("x8", "r18"),
+        Q.vbcst8("x9", "r19"),
+        X.vsel8("x4", "x8", "x9", "r17:r16"),
+        Q.st_sp("x4", DP_NI),
+    ]
+    return [
+        *schedule(p0 + ni),
+        P.Loop(schedule(body0), "dk"),
+        *schedule(p0b + p1),
+        P.Loop(schedule(body1), "dq"),
+        *norm_items(QH * TOK + TOK),
+        *schedule(p3q),
+        P.Loop(schedule(dpre_q_out_ops()), "oq"),
+        *schedule(p3k),
+        P.Loop(schedule(dpre_k_out_ops()), "ok"),
+        *schedule(p3v),
+        P.Loop(schedule(dpre_v_out_ops()), "ov"),
+        *schedule(sinks),
+    ]
+
+
+def sim_dpre_head(seed=0, j=1):
+    rng = np.random.default_rng(seed)
+    qr = (
+        bf16_bytes(bf(rng.normal(0, 2, 2 * 4096).astype(f32)))
+        .view(np.uint16)
+        .reshape(2, 4096)
+    )
+    kv = rng.normal(0, 2, (2, 1024)).astype(f32)
+    stv = bf(rng.normal(0, 0.5, 3392).astype(f32))
+    stv[DP_LO : DP_LO + 512] *= f32(1 / 256)  # the RoPE rows' low limbs are small
+    st = bf16_bytes(stv).view(np.uint16)
+    mem = np.zeros(1 << 17, np.uint8)
+    QR, KV, ST, QB, KN, CN, SP = 0x1000, 0x6000, 0x8000, 0xA000, 0xD000, 0xE000, 0x1E000
+    mem[QR : QR + qr.nbytes] = qr.view(np.uint8).ravel()
+    mem[KV : KV + kv.nbytes] = kv.view(np.uint8).ravel()
+    mem[ST : ST + st.nbytes] = st.view(np.uint8)
+    mem[CN + C_HEAD : CN + C_HEAD + 4] = np.array([j], np.int32).view(np.uint8)
+    run_items(
+        AttnSim(mem, dict(p0=QR, p1=KV, p2=ST, p3=QB, p4=KN, p5=CN, sp=SP)),
+        dpre_head_items(),
+    )
+    kn, qb = dpre_head_model(qr, kv, st, j)
+    bad_kn = np.flatnonzero(mem[KN : KN + 2112].view(np.uint16) != kn)
+    bad_qb = np.flatnonzero(mem[QB : QB + qb.size] != qb)
+    return bad_kn, bad_qb
+
+
 # ---------------------------------------------------------------- functions
 
 ARGS = {
@@ -2805,6 +3495,10 @@ ARGS = {
     "a24_perm": (2, [], 0),
     "a24_touch": (1, [], 0),
     "a24_pad": (1, [], 0),
+    "dpre_init": (1, [], 0),
+    "dpre_blob": (4, [], 0),
+    "dpre_feed": (4, [], 0),
+    "dpre_head": (6, [], DP_FRAME),
     "pre_init": (1, [], 0),
     "pre_blob": (4, [], 0),
     "pre_feed": (4, [], 0),
@@ -2825,6 +3519,7 @@ A16_FUNCS = (
     "att16_fin",
 )
 PRE_FUNCS = ("pre_init", "pre_blob", "pre_feed", "pre_head")
+DPRE_FUNCS = ("dpre_init", "dpre_blob", "dpre_feed", "dpre_head")
 LA_FUNCS = A16_FUNCS + ("a24_setup", "a24_perm", "a24_touch", "a24_pad")
 DRA_FUNCS = (
     "dra_setup",
@@ -2849,6 +3544,7 @@ SCALAR_ONLY = (
     "a24_perm",
     "a24_touch",
     "a24_pad",
+    "dpre_init",
 )
 
 
@@ -2877,6 +3573,10 @@ def items_of(f):
         "a24_perm": dra_perm_items,
         "a24_touch": dra_touch_items,
         "a24_pad": a24_pad_items,
+        "dpre_init": pre_init_items,
+        "dpre_blob": lambda: pre_blob_items(DP_BSTR),
+        "dpre_feed": pre_feed_items,
+        "dpre_head": dpre_head_items,
         "pre_init": pre_init_items,
         "pre_blob": pre_blob_items,
         "pre_feed": pre_feed_items,

@@ -1757,8 +1757,9 @@ def live_loop(tag, per_row):
 PHASES = (("pa", 1), ("pc", 4), ("pe", 4), ("pf", 1), ("pg", 4), ("ph", 1))
 
 
-def plan_items():
-    """function() items for pl_plan(lg, plan, ebase, nlive): the phases over the live rows, skipped when nlive is 0"""
+def plan_items(entry=()):
+    """function() items for pl_plan(lg, plan, ebase, nlive): the phases over the live rows, skipped when nlive is 0.
+    entry: ops first"""
     ka, a_setup = plan_a_setup()
     c_setup, c = plan_c()
     e_setup, e = plan_e()
@@ -1767,7 +1768,7 @@ def plan_items():
     g_setup, g = plan_g()
     per = dict(PHASES)
     items = [
-        *schedule(plan_zero_ops() + [movxm("r26", 0, True)]),
+        *schedule(list(entry) + plan_zero_ops() + [movxm("r26", 0, True)]),
         "jz r1, #.L%s_h" % KEY,
     ]
     items += ["nop"] * 5

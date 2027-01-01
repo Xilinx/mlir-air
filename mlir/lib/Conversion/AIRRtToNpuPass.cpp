@@ -2400,7 +2400,7 @@ struct DmaToNpuPattern : public OpConversionPattern<airrt::DmaMemcpyNdOp> {
           /*burst_length=*/nullptr, /*axcache=*/nullptr,
           /*iteration=*/nullptr,
           stepOffParam ? FlatSymbolRefAttr::get(stepOffParam) : nullptr,
-          /*offset_state_table_idx=*/nullptr,
+          /*offset_unit=*/nullptr, /*offset_state_table_idx=*/nullptr,
           FlatSymbolRefAttr::get(stepLenParam),
           rewriter.getI32IntegerAttr(stepUnit),
           /*length_state_table_idx=*/nullptr,
@@ -2435,8 +2435,8 @@ struct DmaToNpuPattern : public OpConversionPattern<airrt::DmaMemcpyNdOp> {
           /*out_of_order_tag=*/nullptr,
           /*burst_length=*/nullptr, /*axcache=*/nullptr, iteration,
           offParam ? FlatSymbolRefAttr::get(offParam) : nullptr,
-          /*offset_state_table_idx=*/nullptr, FlatSymbolRefAttr::get(lenParam),
-          rewriter.getI32IntegerAttr(lenUnit),
+          /*offset_unit=*/nullptr, /*offset_state_table_idx=*/nullptr,
+          FlatSymbolRefAttr::get(lenParam), rewriter.getI32IntegerAttr(lenUnit),
           /*length_state_table_idx=*/nullptr,
           /*length_core_encoded=*/nullptr, /*next_bd_id=*/nullptr);
     } else if (dynLenI32) {
@@ -2455,7 +2455,7 @@ struct DmaToNpuPattern : public OpConversionPattern<airrt::DmaMemcpyNdOp> {
           /*out_of_order_id=*/nullptr, /*bd_tag=*/nullptr,
           /*out_of_order_tag=*/nullptr,
           /*burst_length=*/nullptr, /*axcache=*/nullptr, iteration,
-          /*offset_parameter=*/nullptr,
+          /*offset_parameter=*/nullptr, /*offset_unit=*/nullptr,
           /*offset_state_table_idx=*/nullptr, /*length_parameter=*/nullptr,
           /*length_unit=*/nullptr, /*length_state_table_idx=*/nullptr,
           /*length_core_encoded=*/nullptr, /*next_bd_id=*/nullptr);
@@ -3396,7 +3396,7 @@ void xilinx::airrt::addResidentSequences(ModuleOp module) {
     AIEX::ConfigureOp keep = configureOf(cfg);
     for (Operation &op : llvm::make_early_inc_range(keep.getBody().front()))
       op.erase();
-    keep->setAttr("keep", UnitAttr::get(ctx));
+    keep.setKeep(true);
     auto td = AIE::RuntimeSequenceOp::create(
         b, keep.getLoc(), StringAttr::get(ctx, "td_" + device),
         /*emit_parameter_sync_preamble=*/nullptr, /*trace_buffer=*/nullptr,
@@ -3412,7 +3412,7 @@ void xilinx::airrt::addResidentSequences(ModuleOp module) {
     for (AIE::RuntimeSequenceOp seq : seqs) {
       auto run = cast<AIE::RuntimeSequenceOp>(b.clone(*seq));
       rename(run, "run_" + seq.getSymName());
-      configureOf(run)->setAttr("resident", UnitAttr::get(ctx));
+      configureOf(run).setResident(true);
     }
   }
 }
@@ -8095,7 +8095,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                 else {
                   orule->scale /= k;
                   orule->addend /= k;
-                  bd->setAttr("offset_unit", lb.getI32IntegerAttr(k));
+                  bd.setOffsetUnit(k);
                 }
               }
               if (!orule)
