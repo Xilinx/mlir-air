@@ -4297,22 +4297,27 @@ static void coalesceShimDmaOrder(ModuleOp module) {
 
 // Index of the outermost dim whose stride exceeds the hardware field, or
 // std::nullopt. Dims of wrap 1 are ignored: they contribute a single address
-// and the stride is dead, so the BD builder drops them.
+// and the stride is dead, so the BD builder drops them. Strides are in
+// elements of `dma`'s memref and the field counts address granules, so an
+// i8 stride of 1179648 (294912 words) fits.
 static std::optional<unsigned>
-findIllegalStrideDim(SmallVector<OpFoldResult> wraps,
+findIllegalStrideDim(airrt::DmaMemcpyNdOp dma, SmallVector<OpFoldResult> wraps,
                      SmallVector<OpFoldResult> strides,
                      const air::DmaBdLimits &limits) {
+  auto ty = dyn_cast<BaseMemRefType>(dma.getMemref().getType());
+  int64_t bits = ty ? ty.getElementTypeBitWidth() : 32;
   for (unsigned i = 0; i < strides.size(); i++) {
     auto s = getConstantIntValue(strides[i]);
     auto w = getConstantIntValue(wraps[i]);
-    if (s && w && !limits.strideFits(*s) && *w > 1)
+    if (s && w && *w > 1 &&
+        !limits.strideFits(limits.bytesToGranules(*s * bits / 8)))
       return i;
   }
   return std::nullopt;
 }
 
 bool violatesAIE2StrideLimit(airrt::DmaMemcpyNdOp dma) {
-  return findIllegalStrideDim(dma.getMixedLengths(), dma.getMixedStrides(),
+  return findIllegalStrideDim(dma, dma.getMixedLengths(), dma.getMixedStrides(),
                               air::getDmaBdLimits(dma, air::MemorySpace::L3))
       .has_value();
 }
@@ -4380,7 +4385,7 @@ LogicalResult unrollIllegalStrideDim(airrt::DmaMemcpyNdOp memcpy_op,
   folded = false;
   air::DmaBdLimits limits =
       air::getDmaBdLimits(memcpy_op, air::MemorySpace::L3);
-  auto dim = findIllegalStrideDim(wraps, strides, limits);
+  auto dim = findIllegalStrideDim(memcpy_op, wraps, strides, limits);
   if (!dim)
     return success();
   unsigned i = *dim;
@@ -9623,10 +9628,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     }
   }
 
-  // A host loop whose trips each send several buffers in turn on one shim
-  // channel, each from an address that moves by a fixed amount every trip
-  // (air-opt-shim-dma-bds keeps such a loop rolled), is issued as one task:
-  // a chain of one descriptor per buffer, repeated once per trip, each
+  // A host loop whose trips each send several transfers in turn on one shim
+  // channel, each from an address that moves by a fixed amount (or zero) every
+  // trip (air-opt-shim-dma-bds keeps such a loop rolled), is issued as one
+  // task: a chain of one descriptor per transfer, repeated once per trip, each
   // descriptor stepping by its own amount in its iteration dimension. Here
   // each transfer of such a loop is replaced, ahead of the loop, by one whose
   // outermost dimension is the loop's trips, marked with the loop's chain;
@@ -9682,11 +9687,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         continue;
       // Each transfer's address advance per trip, in elements.
       SmallVector<int64_t> advances;
-      llvm::SmallPtrSet<Value, 4> memrefs;
       for (airrt::DmaMemcpyNdOp dma : dmas) {
-        if (dma->getAttr("metadata") != symbol ||
-            !memrefs.insert(dma.getMemref()).second ||
-            inBody(dma.getMemref()) ||
+        if (dma->getAttr("metadata") != symbol || inBody(dma.getMemref()) ||
             llvm::any_of(dma->getAttrs(), [](NamedAttribute a) {
               StringRef n = a.getName().getValue();
               return n == air::attrs::PreserveShimDmaOrder ||

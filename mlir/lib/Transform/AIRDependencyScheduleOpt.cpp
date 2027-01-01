@@ -4035,13 +4035,17 @@ static bool fillsL2BufferReadUnevenly(scf::ForOp for_op) {
   return uneven;
 }
 
-// Whether `for_op` sends several host buffers in turn on one channel slot,
-// each from an address that moves by a fixed amount every trip: all of its
-// transfers are puts of distinct L3 buffers with static sizes and strides,
-// the loop's static trip count fits a descriptor's iteration count, and each
-// transfer leaves the descriptor's iteration dimension free. Left as a loop,
-// airrt-to-npu issues it as one task, a chain of one descriptor per buffer
-// repeated once per trip.
+// Whether `for_op` sends several host transfers in turn on one channel slot,
+// each from an address that moves by a fixed amount every trip (zero for one
+// the trips re-send): all of its transfers are puts from L3 with static sizes
+// and strides, the loop's static trip count fits a descriptor's iteration
+// count, and each transfer leaves the descriptor's iteration dimension free.
+// Left as a loop, airrt-to-npu issues it as one task, a chain of one
+// descriptor per transfer repeated once per trip. Unrolled, each trip would
+// be a task per transfer, and the shim weave, which counts a channel's tasks
+// as its progress, would see this channel that many times behind the others.
+// The transfers may be pieces of one buffer: the rows of a block whose row
+// stride a descriptor cannot hold, say.
 static bool isInterleavedHostTransferLoop(scf::ForOp for_op) {
   SmallVector<air::ChannelInterface> chans(
       for_op.getBody()->getOps<air::ChannelInterface>());
@@ -4057,12 +4061,9 @@ static bool isInterleavedHostTransferLoop(scf::ForOp for_op) {
       air::getDmaBdLimits(first.getOperation(), air::MemorySpace::L3);
   if (limits.dims < 0 || *trip > limits.maxIterWrap)
     return false;
-  llvm::SmallPtrSet<Value, 4> memrefs;
-  bool moves = false;
   for (air::ChannelInterface c : chans) {
     auto ty = dyn_cast<BaseMemRefType>(c.getMemref().getType());
-    if (!ty || !air::isL3(ty) || !memrefs.insert(c.getMemref()).second ||
-        !isa<air::ChannelPutOp>(c.getOperation()) ||
+    if (!ty || !air::isL3(ty) || !isa<air::ChannelPutOp>(c.getOperation()) ||
         c.getChanName() != first.getChanName() ||
         !llvm::equal(c.getIndices(), first.getIndices(), [](Value a, Value b) {
           auto ca = getConstantIntValue(a);
@@ -4090,10 +4091,7 @@ static bool isInterleavedHostTransferLoop(scf::ForOp for_op) {
     if (dims > limits.dims || advance < 0 || (advance * bits) % 32 ||
         !limits.strideFits(limits.bytesToGranules(advance * bits / 8)))
       return false;
-    moves |= advance != 0;
   }
-  if (!moves)
-    return false;
   // airrt-to-npu waits for the chain to finish before a loop around it
   // configures the next trip's. A loop around it must then issue every other
   // slot's host sends too: in a nest of the slot's own, the others come only

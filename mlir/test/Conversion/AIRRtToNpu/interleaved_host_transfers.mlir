@@ -500,3 +500,65 @@ module {
     return
   }
 }
+
+// -----
+
+// Pieces of one buffer re-sent every trip (no advance): the rows of a block
+// that lie further apart than a descriptor's stride reaches. One task
+// chaining the four descriptors, repeated once per trip, instead of 28 tasks.
+
+// CHECK-LABEL: aie.runtime_sequence @pieces_sequence
+// CHECK-NOT: scf.for
+// CHECK: %[[T:.*]] = aiex.dma_configure_task_for @in0 {
+// CHECK: aie.dma_bd(%arg0 : memref<16x256x4608xi8> offset = 0 len = 239616
+// CHECK: aie.next_bd
+// CHECK: aie.dma_bd(%arg0 : memref<16x256x4608xi8> offset = 4718592 len = 239616
+// CHECK: aie.next_bd
+// CHECK: aie.dma_bd(%arg0 : memref<16x256x4608xi8> offset = 9437184 len = 239616
+// CHECK: aie.next_bd
+// CHECK: aie.dma_bd(%arg0 : memref<16x256x4608xi8> offset = 14155776 len = 239616
+// CHECK: aie.end
+// CHECK: } {issue_token = true, repeat_count = 6 : i32}
+// CHECK: aiex.dma_start_task(%[[T]])
+// CHECK-NOT: aiex.dma_configure_task_for
+// CHECK: aiex.dma_await_task(%[[T]])
+module {
+  aie.device(npu2) @pieces {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @in0(%tile_0_0, MM2S, 0)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "pieces"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "pieces"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @pieces_host(%arg0: memref<16x256x4608xi8>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c7 = arith.constant 7 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c239616_i64 = arith.constant 239616 : i64
+    %o1 = arith.constant 4718592 : i64
+    %o2 = arith.constant 9437184 : i64
+    %o3 = arith.constant 14155776 : i64
+    %id = arith.constant 4 : i32
+    %p = airrt.segment_load "pieces" : i64
+    %h = airrt.herd_load "herd_0" () {segment_name = "pieces"} : () -> i64
+    %e0 = airrt.wait_all : !airrt.event
+    %r = scf.for %k = %c0 to %c7 step %c1 iter_args(%prev = %e0) -> (!airrt.event) {
+      %a = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<16x256x4608xi8>) : !airrt.event
+      %b = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o1], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<16x256x4608xi8>) : !airrt.event
+      %c = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o2], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<16x256x4608xi8>) : !airrt.event
+      %d = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o3], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<16x256x4608xi8>) : !airrt.event
+      %w = airrt.wait_all %prev, %a, %b, %c, %d : !airrt.event
+      scf.yield %w : !airrt.event
+    }
+    airrt.wait_all %r {"air.launch_end"}
+    return
+  }
+}

@@ -92,10 +92,11 @@ module {
 // -----
 
 // A split oversized stride must give each group a distinct runtime address.
+// (4194304 bf16 elements is 2^21 words, over the 2^20-word field.)
 
 // CHECK-LABEL: aie.runtime_sequence @split_stride
 // CHECK-SAME: %[[BASE:[a-zA-Z0-9_]+]]: i64
-// CHECK-DAG: %[[C:.*]] = arith.constant 2097152 : i64
+// CHECK-DAG: %[[C:.*]] = arith.constant 4194304 : i64
 // CHECK-DAG: %[[SUM:.*]] = arith.addi %[[BASE]], %[[C]] : i64
 // CHECK-DAG: %[[SECOND:.*]] = arith.trunci %[[SUM]] : i64 to i32
 // CHECK-DAG: %[[FIRST:.*]] = arith.trunci %[[BASE]] : i64 to i32
@@ -106,15 +107,15 @@ module {
     %tile = aie.tile(0, 0)
     aie.shim_dma_allocation @transfer(%tile, S2MM, 0)
   } {sym_name = "segment"}
-  func.func @split_stride(%buf: memref<4194304xbf16>, %base: i64) {
+  func.func @split_stride(%buf: memref<8388608xbf16>, %base: i64) {
     %c0 = arith.constant 0 : i64
     %c1 = arith.constant 1 : i64
     %c2 = arith.constant 2 : i64
     %c256 = arith.constant 256 : i64
-    %c2097152 = arith.constant 2097152 : i64
+    %c4194304 = arith.constant 4194304 : i64
     %id = arith.constant 2 : i32
     %seg = airrt.segment_load "segment" : i64
-    airrt.dma_memcpy_nd(%id, %c0, %c0, %buf[%c0, %c0, %c0, %base], [%c1, %c1, %c2, %c256], [%c0, %c0, %c2097152, %c1]) {metadata = @transfer} : (i32, i64, i64, memref<4194304xbf16>)
+    airrt.dma_memcpy_nd(%id, %c0, %c0, %buf[%c0, %c0, %c0, %base], [%c1, %c1, %c2, %c256], [%c0, %c0, %c4194304, %c1]) {metadata = @transfer} : (i32, i64, i64, memref<8388608xbf16>)
     return
   }
 }
