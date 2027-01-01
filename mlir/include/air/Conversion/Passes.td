@@ -380,8 +380,8 @@ def AIRCtrlPktShimSharing : Pass<"air-ctrl-pkt-shim-sharing", "ModuleOp"> {
       (aie-generate-column-control-overlay, with its configuration transport);
     - each overlay shim channel lists the application shim inputs of its
       column as allowed to share it (`aie.shareable_with`);
-    - a device that several funcs drive (one runtime sequence each) gets
-      main-device sequences that keep its configuration between dispatches:
+    - in a module of several funcs, each device gets main-device sequences
+      that keep its configuration between dispatches:
       `cfg_<device>` (`aiex.configure {keep}`), `td_<device>`
       (`aiex.npu.write_teardown {resident}`) and, beside each of its main
       sequences `<seq>`, `run_<seq>` (`aiex.configure {resident}`). aiecc

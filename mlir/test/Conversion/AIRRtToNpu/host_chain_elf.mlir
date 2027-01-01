@@ -340,3 +340,139 @@ module {
     return
   }
 }
+
+// -----
+
+// A host chain's run-time run count (2 fixed runs and y of its transfer's)
+// is the task queue's repeat field, y + 1, which the host writes to a
+// scratchpad parameter: the task itself allows the queue's most, 256 runs.
+// CHECK-DAG: aiex.scratchpad_parameter @__air_param_argrep_1_x1_p1 : i32
+// CHECK: %[[T:.*]] = aiex.dma_configure_task(%{{.*}}, S2MM, 0) {
+// CHECK: } {issue_token = true, repeat_count = 255 : i32}
+// CHECK: aiex.dma_start_task(%[[T]]) {repeat_parameter = @__air_param_argrep_1_x1_p1}
+// CHECK-NOT: air.host_chain
+module {
+  aie.device(npu2) @seg {
+    %mem_tile_0_1 = aie.tile(0, 1)
+    %lock_0_1 = aie.lock(%mem_tile_0_1, 1) {init = 1 : i32}
+    %lock_0_1_3 = aie.lock(%mem_tile_0_1, 0) {init = 0 : i32}
+    %buf2 = aie.buffer(%mem_tile_0_1) {sym_name = "buf2"} : memref<8x256xi32, 1 : i32>
+    %memtile_dma_0_1 = aie.memtile_dma(%mem_tile_0_1) {
+      aie.end
+    }
+    aie.runtime_sequence @__air_issue_templates() {
+      %c1_i32 = arith.constant 1 : i32
+      %1 = aiex.dma_configure_task(%mem_tile_0_1, S2MM, 0) {
+        aie.use_lock(%lock_0_1, AcquireGreaterEqual, %c1_i32)
+        aie.dma_bd(%buf2 : memref<8x256xi32, 1 : i32> offset = 0 len = 2048) {air.host_chain = 3 : i64, task_id = 0 : i32}
+        aie.use_lock(%lock_0_1_3, Release, %c1_i32)
+        aie.end
+      } {air.host_chain, air.host_chain_runs_div = 1 : i32, air.host_chain_runs_from = array<i64: 3>, air.host_chain_runs_static = 2 : i32, issue_token = true, repeat_count = 0 : i32}
+    }
+  }
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {dma_allocations = [], sym_name = "seg"} {
+    }
+  }
+  func.func @runs(%arg0: i32, %arg1: i32) {
+    affine.for %arg3 = 0 to 1 {
+      %p = airrt.segment_load "seg" : i64
+      %1 = arith.index_cast %arg0 : i32 to index
+      %2 = arith.index_cast %arg1 : i32 to index
+      affine.for %arg4 = 0 to 1 {
+        %6 = airrt.wait_all : !airrt.event
+        air.channel.issue @KvIn[] length(%1) count(%2) {air.host_chain, air.length_bound = 8 : i64, issue_id = 3 : i64}
+        airrt.wait_all %6 {air.segment_end}
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// A BD standing for two runs of its transfer: floor(y / 2) runs, repeat field
+// floor(y / 2) - 1, a rule with a floor division for the host (air.source).
+// CHECK-DAG: aiex.scratchpad_parameter @__air_param_argrep_1_x1_m1_d2_p0 : i32 {air.source = array<i64: 1, 1, -1, 0, 2>}
+// CHECK: aiex.dma_start_task(%{{.*}}) {repeat_parameter = @__air_param_argrep_1_x1_m1_d2_p0}
+module {
+  aie.device(npu2) @seg {
+    %mem_tile_0_1 = aie.tile(0, 1)
+    %lock_0_1 = aie.lock(%mem_tile_0_1, 1) {init = 1 : i32}
+    %lock_0_1_3 = aie.lock(%mem_tile_0_1, 0) {init = 0 : i32}
+    %buf2 = aie.buffer(%mem_tile_0_1) {sym_name = "buf2"} : memref<8x256xi32, 1 : i32>
+    %memtile_dma_0_1 = aie.memtile_dma(%mem_tile_0_1) {
+      aie.end
+    }
+    aie.runtime_sequence @__air_issue_templates() {
+      %c1_i32 = arith.constant 1 : i32
+      %1 = aiex.dma_configure_task(%mem_tile_0_1, S2MM, 0) {
+        aie.use_lock(%lock_0_1, AcquireGreaterEqual, %c1_i32)
+        aie.dma_bd(%buf2 : memref<8x256xi32, 1 : i32> offset = 0 len = 2048) {air.host_chain = 3 : i64, task_id = 0 : i32}
+        aie.use_lock(%lock_0_1_3, Release, %c1_i32)
+        aie.end
+      } {air.host_chain, air.host_chain_runs_div = 2 : i32, air.host_chain_runs_from = array<i64: 3>, issue_token = true, repeat_count = 0 : i32}
+    }
+  }
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {dma_allocations = [], sym_name = "seg"} {
+    }
+  }
+  func.func @runs_halved(%arg0: i32, %arg1: i32) {
+    affine.for %arg3 = 0 to 1 {
+      %p = airrt.segment_load "seg" : i64
+      %1 = arith.index_cast %arg0 : i32 to index
+      %2 = arith.index_cast %arg1 : i32 to index
+      affine.for %arg4 = 0 to 1 {
+        %6 = airrt.wait_all : !airrt.event
+        air.channel.issue @KvIn[] length(%1) count(%2) {air.host_chain, air.length_bound = 8 : i64, issue_id = 3 : i64}
+        airrt.wait_all %6 {air.segment_end}
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// A run count from two arguments is no rule of one: an error.
+// expected-error@+13 {{of a host chain has a run-time repeat count that a full ELF cannot hold}}
+
+module {
+  aie.device(npu2) @seg {
+    %mem_tile_0_1 = aie.tile(0, 1)
+    %lock_0_1 = aie.lock(%mem_tile_0_1, 1) {init = 1 : i32}
+    %lock_0_1_3 = aie.lock(%mem_tile_0_1, 0) {init = 0 : i32}
+    %buf2 = aie.buffer(%mem_tile_0_1) {sym_name = "buf2"} : memref<8x256xi32, 1 : i32>
+    %memtile_dma_0_1 = aie.memtile_dma(%mem_tile_0_1) {
+      aie.end
+    }
+    aie.runtime_sequence @__air_issue_templates() {
+      %c1_i32 = arith.constant 1 : i32
+      %1 = aiex.dma_configure_task(%mem_tile_0_1, S2MM, 0) {
+        aie.use_lock(%lock_0_1, AcquireGreaterEqual, %c1_i32)
+        aie.dma_bd(%buf2 : memref<8x256xi32, 1 : i32> offset = 0 len = 2048) {air.host_chain = 3 : i64, task_id = 0 : i32}
+        aie.use_lock(%lock_0_1_3, Release, %c1_i32)
+        aie.end
+      } {air.host_chain, air.host_chain_runs_div = 1 : i32, air.host_chain_runs_from = array<i64: 3>, issue_token = true, repeat_count = 0 : i32}
+    }
+  }
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {dma_allocations = [], sym_name = "seg"} {
+    }
+  }
+  func.func @runs_two_args(%arg0: i32, %arg1: i32) {
+    affine.for %arg3 = 0 to 1 {
+      %p = airrt.segment_load "seg" : i64
+      %1 = arith.index_cast %arg0 : i32 to index
+      %2 = arith.index_cast %arg1 : i32 to index
+      %3 = arith.addi %1, %2 : index
+      affine.for %arg4 = 0 to 1 {
+        %6 = airrt.wait_all : !airrt.event
+        air.channel.issue @KvIn[] length(%1) count(%3) {air.host_chain, air.length_bound = 8 : i64, issue_id = 3 : i64}
+        airrt.wait_all %6 {air.segment_end}
+      }
+    }
+    return
+  }
+}
