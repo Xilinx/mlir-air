@@ -370,12 +370,14 @@ class StampTest(unittest.TestCase):
     def test_kernel_sources(self):
         import verify_b8
 
-        text = 'attributes {link_with = "layers24_res.o"} {link_with = "q41_b8.o"}'
+        text = 'attributes {link_with = "layers24_array.o"} {link_with = "q41_b8.o"}'
         names = {f.name for f in verify_b8.kernel_sources(text)}
         self.assertEqual(
             names,
             {
-                "layers24_res.cc",
+                "layers24_array.cc",
+                "q41_b8.cc",
+                "mx_b8.cc",
                 "b8_common.h",
                 "q41_gen.py",
                 "itin.py",
@@ -384,12 +386,12 @@ class StampTest(unittest.TestCase):
             },
         )
         everything = {f.name for f in verify_b8.kernel_sources('link_with = "x.o"')}
-        self.assertIn("layers24_res.cc", everything)
-        self.assertGreater(len(everything), len(names))
+        self.assertIn("layers24_array.cc", everything)
+        self.assertIn("moe16.cc", everything - names)
         # an object with no source of its own still keeps the generator's inputs
         mixed = 'attributes {link_with = "x.o"} {link_with = "q41_b8.o"}'
         names = {f.name for f in verify_b8.kernel_sources(mixed)}
-        self.assertTrue({"layers24_res.cc", "q41_gen.py", "sm_gen.py"} <= names)
+        self.assertTrue({"layers24_array.cc", "q41_gen.py", "sm_gen.py"} <= names)
 
 
 class ProvenanceTest(unittest.TestCase):

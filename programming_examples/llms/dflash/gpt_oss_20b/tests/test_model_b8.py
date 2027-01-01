@@ -114,7 +114,7 @@ class EmulationTest(unittest.TestCase):
 
 
 class ResidualSumTest(unittest.TestCase):
-    """The residual cores' integer sums (layers24_res.cc), by their emulation."""
+    """The residual cores' integer sums (layers24_gen.py's layers24_res.o), by their emulation."""
 
     def setUp(self):
         rng = np.random.default_rng(11)

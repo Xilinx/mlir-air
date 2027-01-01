@@ -86,5 +86,71 @@ class FunctionTests(unittest.TestCase):
         self.assertNotIn("movxm", ret[0])
 
 
+class LoopSetupDistance(unittest.TestCase):
+    """A zero-overhead loop's end label must be LOOP_SETUP_BYTES past the last write of ls / le / lc; closer,
+    the hardware runs the body once."""
+
+    ARGS = {"t": (1, [], 0)}
+    LS, LE = ".L%s_ls_0" % Q.KEY, ".L%s_le_0" % Q.KEY
+
+    def loop(self, body_bundles, between=0):
+        setup = Q.schedule(
+            [Q.movxm_lbl("ls", self.LS), Q.movxm_lbl("le", self.LE), Q.movxm("lc", 9)]
+        )
+        filler = [[Q.movxm("r2", i, True)] for i in range(between)]
+        body = [[Q.movxm("r3", i, True)] for i in range(body_bundles)]
+        return setup + filler + [Q.Loop(body, 0, compact=True)]
+
+    def test_chain(self):
+        items = self.loop(4, between=2)
+        n, chain, setup, texts = Q.setup_chains(items)[0]
+        self.assertEqual(n, len(items) - 1)
+        # body bundles but the last (nearest the end first), then the two between
+        self.assertEqual(chain, [(n, 2), (n, 1), (n, 0), n - 1, n - 2])
+        self.assertTrue(any(r == "lc" for op in items[setup] for r, _ in op.writes))
+        self.assertEqual(texts, 0)
+
+    def test_text_bundles_count(self):
+        # hand-written 16-byte nops between the setup and the loop count toward the distance
+        items = self.loop(2)
+        items = (
+            items[:-1] + ["nopa ; nopb ; nops ; nopx ; nopm ; nopv"] * 6 + items[-1:]
+        )
+        self.assertEqual(Q.setup_chains(items)[0][3], 6)
+        text = Q.function("t", items, args=self.ARGS, rnd=False)
+        self.assertEqual(text.count("nopa ; nopb"), 6)
+
+    def test_short_text_bundles_do_not_count(self):
+        # a bare nop is 2 bytes: six of them leave the loop short, so it still gets its 16-byte nops
+        items = self.loop(2)
+        items = items[:-1] + ["nop"] * 6 + items[-1:]
+        self.assertEqual(Q.setup_chains(items)[0][3], 0)
+        text = Q.function("t", items, args=self.ARGS, rnd=False)
+        self.assertEqual(text.split(self.LS + ":")[0].count(Q.full_text([])), 6)
+
+    def test_without_layout_widens_and_pads(self):
+        # 2 bundles between the setup and the end label: both widened, 5 16-byte nops ahead of the loop
+        text = Q.function("t", self.loop(3), args=self.ARGS, rnd=False)
+        body = text.split(self.LS + ":")[1].split(self.LE + ":")[0]
+        self.assertEqual(body.count("nopv"), 2)
+        self.assertEqual(text.split(self.LS + ":")[0].count(Q.full_text([])), 5)
+
+    def test_layout_widens_the_nearest(self):
+        items = self.loop(6)
+        Q.PROBES.clear()
+        Q.function("t", items, args=self.ARGS, rnd=False, grow=set(), probe=True)
+        n, chain, setup, _ = Q.PROBES["t"][0]
+        # 4-byte bundles from the setup's end: 5 of them and the end label 20 bytes on
+        sym = {Q.probe_label("t", setup, True): 0, Q.probe_label("t", "le%d" % n): 20}
+        for k, bid in enumerate(reversed(chain)):
+            sym[Q.probe_label("t", bid)] = 4 * k
+            sym[Q.probe_label("t", bid, True)] = 4 * k + 4
+        grow = Q.layout_grow(sym, Q.PROBES)["t"]
+        # 92 bytes short: all 5 widened (60 bytes), then 2 nop bundles
+        self.assertEqual(grow, set(chain) | {("pad", n, 2)})
+        sym[Q.probe_label("t", "le%d" % n)] = Q.LOOP_SETUP_BYTES
+        self.assertEqual(Q.layout_grow(sym, Q.PROBES), {})
+
+
 if __name__ == "__main__":
     unittest.main()

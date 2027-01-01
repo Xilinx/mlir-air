@@ -2824,10 +2824,10 @@ def fmul(a, b):
     return (np.asarray(a, f32) * np.asarray(b, f32)).astype(f32)
 
 
-def norm_scale_model(m):
-    """head_norm's scalar part: the sum of squares m -> r = 1 / sqrt(m / 64 + eps), two Newton steps"""
+def norm_scale_model(m, n=64):
+    """head_norm's scalar part: the sum of squares m of n values -> r = 1 / sqrt(m / n + eps), two Newton steps"""
     m = np.asarray(m, f32)
-    x = hw_add(fmul(m, f32(1 / 64)), EPS)
+    x = hw_add((m.astype(np.float64) / n).astype(f32), EPS)
     r, h = invsqrt_model(x), fmul(x, f32(0.5))
     for _ in range(2):
         r = fmul(r, hw_add(fmul(fmul(h, -r), r), f32(1.5)))
@@ -2939,8 +2939,17 @@ def lane_op_ops(name, out, s, kdm):
     ]
 
 
-def norm_body(K):
-    """one norm's scale r from its sum of squares m (lda [p0], st [p1]): r = invsqrt(m / 64 + eps), two Newton
+def div64_ops(K, m, xs, t):
+    """xs = m / 64, exact; a smaller m vanishes against eps either way"""
+    return [
+        P.a2("sub", xs, m, K(6 << 23)),
+        P.a2("lt", "r27", xs, K(0)),
+        P.sel(xs, K(0), xs),
+    ]
+
+
+def norm_body(K, div=div64_ops):
+    """one norm's scale r from its sum of squares m (lda [p0], st [p1]): r = invsqrt(div(m) + eps), two Newton
     steps r (1.5 - x / 2 r r), the products by inline IEEE multiplies. dm2 / dm3: eps / 1.5 in every lane;
     r1 (vadd.f's configuration) and r2 .. r15 (K's constants) are kept"""
     T = ["r20", "r21", "r22", "r23", "r24"]
@@ -2949,11 +2958,7 @@ def norm_body(K):
     er, r1, r0 = "r0", "r19", "r16"  # the split of r
     ops = [
         P.lda_p(m, "p0"),
-        P.a2("sub", xs, m, K(6 << 23)),
-        P.a2("lt", "r27", xs, K(0)),
-        P.sel(
-            xs, K(0), xs
-        ),  # m / 64, exact; a smaller m vanishes against eps either way
+        *div(K, m, xs, T + [r, h, u, s0, s1, s2, er, r1]),
         *lane_op_ops("add", x, xs, "dm2"),
         invsqrt_op(r, x),
         P.a2("sub", h, x, K(1 << 23)),  # x / 2, exact
@@ -3586,21 +3591,22 @@ def items_of(f):
 
 def kernel_object(directory, name="attn_b8", funcs=FUNCS):
     """Writes directory/<name>.o (needs Peano) and returns its path."""
-    import subprocess
 
-    text = "".join(
-        Q.function(f, items_of(f), args=ARGS, key=KEY, rnd=f not in SCALAR_ONLY)
-        for f in funcs
-    )
-    src = os.path.join(directory, name + ".s")
-    obj = os.path.join(directory, name + ".o")
-    with open(src, "w") as f:
-        f.write(text)
-    clang = os.path.join(os.environ["PEANO_INSTALL_DIR"], "bin", "clang")
-    subprocess.check_call(
-        [clang, "--target=aie2p-none-unknown-elf", "-c", src, "-o", obj]
-    )
-    return obj
+    def emit(grow, probe):
+        return "".join(
+            Q.function(
+                f,
+                items_of(f),
+                args=ARGS,
+                key=KEY,
+                rnd=f not in SCALAR_ONLY,
+                grow=grow.get(f, set()),
+                probe=probe,
+            )
+            for f in funcs
+        )
+
+    return Q.assemble(directory, name, emit)
 
 
 def main():

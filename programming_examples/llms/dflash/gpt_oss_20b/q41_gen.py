@@ -844,10 +844,125 @@ class Loop:
         self.body, self.tag, self.compact = body, tag, compact
 
 
-def function(name, pro, body=None, trips=0, epi=(), args=None, key=KEY, rnd=True):
+LOOP_SETUP_BYTES = 112  # from the last write of ls / le / lc to a loop's end label (else the loop runs once)
+
+
+def is_full_bundle_text(it):
+    """a str item that is a 16-byte bundle: an op or a nop in each of the 6 slots"""
+    return len([p for p in it.split(";") if p.strip()]) == 6
+
+
+def setup_chains(items):
+    """For each loop: (its item index, the bundles between the last ls / le / lc write before it and its end label,
+    nearest the end first, the item index of that write or None, the 16-byte str bundles among them). A bundle is
+    an item index or (loop item, body index)."""
+    out = []
+
+    def sets_loop(b):
+        return any(r in ("ls", "le", "lc") for op in b for r, _ in op.writes)
+
+    for n, it in enumerate(items):
+        if not isinstance(it, Loop):
+            continue
+        chain = [(n, i) for i in range(len(it.body) - 2, -1, -1)]
+        m, texts = n - 1, 0
+        while m >= 0 and not (isinstance(items[m], list) and sets_loop(items[m])):
+            if isinstance(items[m], list):
+                chain.append(m)
+            elif isinstance(items[m], str) and is_full_bundle_text(items[m]):
+                texts += 1
+            m -= 1
+        out.append((n, chain, m if m >= 0 else None, texts))
+    return out
+
+
+PROBES = {}  # function -> setup_chains of its last probe emission
+
+
+def probe_label(name, bid, end=False):
+    """the label at a bundle's start (end: just past it)"""
+    b = "%d_%d" % bid if isinstance(bid, tuple) else str(bid)
+    return "SZ%s_%s_%s" % ("E" if end else "", name, b)
+
+
+def layout_grow(sym, probes):
+    """{function: bundles to widen} so that every loop's setup distance holds in the assembled probe object sym
+    (label -> address), with ("pad", loop, k) for k more nop bundles ahead of a loop that widening cannot cover;
+    {} when it holds already"""
+    grow = {}
+    for name, chains in probes.items():
+        for n, chain, setup, _ in chains:
+            if setup is None:
+                continue
+            le = sym[probe_label(name, "le%d" % n)]
+            deficit = LOOP_SETUP_BYTES - (le - sym[probe_label(name, setup, True)])
+            for bid in chain:
+                if deficit <= 0:
+                    break
+                size = sym[probe_label(name, bid, True)] - sym[probe_label(name, bid)]
+                if size < 16:
+                    grow.setdefault(name, set()).add(bid)
+                    deficit -= 16 - size
+            if deficit > 0:
+                grow.setdefault(name, set()).add(("pad", n, -(-deficit // 16)))
+    return grow
+
+
+def assemble(directory, name, emit):
+    """directory/<name>.o from emit(grow, probe) -> assembler text (grow: {function: bundles to widen}), laid out
+    so that each loop's setup distance holds: probe, widen, re-probe until it does."""
+    import subprocess
+
+    peano = os.path.join(os.environ["PEANO_INSTALL_DIR"], "bin")
+    src = os.path.join(directory, name + ".s")
+    obj = os.path.join(directory, name + ".o")
+
+    def run(text):
+        with open(src, "w") as fh:
+            fh.write(text)
+        subprocess.check_call(
+            [peano + "/clang", "--target=aie2p-none-unknown-elf", "-c", src, "-o", obj]
+        )
+
+    grow = {}
+    for _ in range(8):
+        PROBES.clear()
+        run(emit(grow, True))
+        sym = {}
+        for line in subprocess.run(
+            [peano + "/llvm-nm", obj], capture_output=True, text=True, check=True
+        ).stdout.splitlines():
+            f = line.split()
+            if len(f) == 3:
+                sym[f[2]] = int(f[0], 16)
+        more = layout_grow(sym, PROBES)
+        if not more:
+            break
+        for f, bids in more.items():
+            grow.setdefault(f, set()).update(bids)
+    else:
+        raise RuntimeError("loop setup distance not met in %s" % name)
+    run(emit(grow, False))
+    return obj
+
+
+def function(
+    name,
+    pro,
+    body=None,
+    trips=0,
+    epi=(),
+    args=None,
+    key=KEY,
+    rnd=True,
+    grow=None,
+    probe=False,
+):
     """One generated function for Peano's AIE2P calling convention (pointer arguments in p0..; r8..r15, p6, p7 and
     lr callee-saved; ret lr has 5 delay slots), crRnd = 12 unless rnd is False (no rounding op); body, if any, a
     zero-overhead loop of trips trips, then epi. A str in pro is emitted as it is, a Loop as a zero-overhead loop.
+    grow: the bundles to emit at full width (assemble's layout; None: each loop's last LOOP_SETUP_BYTES / 16);
+    probe: labels around every bundle, for assemble to measure.
     """
     import re as _re
 
@@ -894,10 +1009,33 @@ def function(name, pro, body=None, trips=0, epi=(), args=None, key=KEY, rnd=True
         ):
             ret_at += 1
         items = list(items) + [[]] * max(0, ret_at + 6 - len(items))
+    chains = setup_chains(items)
+    if probe:
+        PROBES[name] = chains
+    if grow is None:
+        # no layout pass: the bundles nearest each loop's end widened, nops where there are too few
+        need = LOOP_SETUP_BYTES // 16
+        grow = {
+            bid
+            for _, chain, _, texts in chains
+            for bid in chain[: max(0, need - texts)]
+        }
+        pad = {n: max(0, need - texts - len(chain)) for n, chain, _, texts in chains}
+    else:
+        pad = {}
+        for g in grow:
+            if isinstance(g, tuple) and g[0] == "pad":
+                pad[g[1]] = pad.get(g[1], 0) + g[2]
+
+    def mark(bid, text):
+        lbl = (lambda e: [probe_label(name, bid, e) + ":"]) if probe else (lambda e: [])
+        return lbl(False) + [text] + lbl(True)
+
     for n, b in enumerate(items):
+        out += [full_text([])] * pad.get(n, 0)
         if early_ret and n == ret_at:
-            out.append(
-                "; ".join([bundle_text(b)] * bool(b) + ["ret lr"]) if b else "ret lr"
+            out += mark(
+                n, "; ".join([bundle_text(b)] * bool(b) + ["ret lr"]) if b else "ret lr"
             )
             continue
         if isinstance(b, Loop):
@@ -907,11 +1045,20 @@ def function(name, pro, body=None, trips=0, epi=(), args=None, key=KEY, rnd=True
             for i, bb in enumerate(b.body):
                 if i == len(b.body) - 1:
                     out += [".p2align 4"] * b.compact + [".L%s_le_%s:" % (key, b.tag)]
-                    out.append(full_text(bb))
+                    out += mark("le%d" % n, full_text(bb))
                 else:
-                    out.append(bundle_text(bb) if b.compact else full_text(bb))
+                    out += mark(
+                        (n, i),
+                        (
+                            bundle_text(bb)
+                            if b.compact and (n, i) not in grow
+                            else full_text(bb)
+                        ),
+                    )
+        elif isinstance(b, str):
+            out.append(b)
         else:
-            out.append(b if isinstance(b, str) else bundle_text(b))
+            out += mark(n, full_text(b) if n in grow else bundle_text(b))
     if early_ret:
         return "\n".join(out + [".p2align 4"]) + "\n"
     out += ["nop"] * 4
@@ -932,23 +1079,17 @@ def function(name, pro, body=None, trips=0, epi=(), args=None, key=KEY, rnd=True
 
 def kernel_object(directory, name="q41_b8"):
     """Writes directory/<name>.o (needs Peano) and returns its path."""
-    import subprocess
-
     pro, body = kernel()
-    text = (
-        function("q41_b8_zero", schedule(zero_ops()))
-        + function("q41_b8_flush", schedule(flush_ops()))
-        + function("q41_b8_block", pro, body, GROUPS // PER)
-    )
-    src = os.path.join(directory, name + ".s")
-    obj = os.path.join(directory, name + ".o")
-    with open(src, "w") as f:
-        f.write(text)
-    clang = os.path.join(os.environ["PEANO_INSTALL_DIR"], "bin", "clang")
-    subprocess.check_call(
-        [clang, "--target=aie2p-none-unknown-elf", "-c", src, "-o", obj]
-    )
-    return obj
+
+    def emit(grow, probe):
+        g = lambda f: dict(grow=grow.get(f, set()), probe=probe)  # noqa: E731
+        return (
+            function("q41_b8_zero", schedule(zero_ops()), **g("q41_b8_zero"))
+            + function("q41_b8_flush", schedule(flush_ops()), **g("q41_b8_flush"))
+            + function("q41_b8_block", pro, body, GROUPS // PER, **g("q41_b8_block"))
+        )
+
+    return assemble(directory, name, emit)
 
 
 def main():
