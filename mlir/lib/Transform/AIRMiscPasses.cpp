@@ -612,8 +612,26 @@ public:
     SmallVector<AffineExpr, 2> herdDimConstExpr = {nullptr, nullptr};
     SmallVector<Value, 2> herdDimToDmaOperand = {nullptr, nullptr};
 
+    // The destination offsets that pick the receiving core's own slice of a
+    // buffer partitioned by tile index stay as they are. The buffer is
+    // narrowed to that slice in each core only while they are herd ids; with
+    // constants in their place every core keeps the whole buffer.
+    llvm::SmallDenseSet<Value, 4> ownSlice;
+    {
+      auto memcpy = cast<air::MemcpyInterface>(memcpyOp.getOperation());
+      auto offsets = memcpy.getMixedDstOffsets();
+      for (unsigned d = 0, e = air::dmaDstOwnSliceDims(memcpyOp); d < e; ++d)
+        if (auto v = dyn_cast_if_present<Value>(offsets[d]))
+          if (!llvm::is_contained(memcpyOp.getDynamicSrcOffsets(), v) &&
+              !llvm::is_contained(memcpyOp.getDynamicSrcSizes(), v) &&
+              !llvm::is_contained(memcpyOp.getDynamicSrcStrides(), v))
+            ownSlice.insert(v);
+    }
+
     // Analyze dependency tuples to extract constant expressions for herd dims
     for (const auto &depTuple : depTuples) {
+      if (ownSlice.contains(std::get<0>(depTuple)))
+        continue;
       for (Value v : std::get<1>(depTuple)) {
         auto herdArgOwner = air::getHerdArgOwner(v);
         if (!herdArgOwner)

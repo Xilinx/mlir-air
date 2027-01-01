@@ -123,6 +123,11 @@
 -air-dependency -air-annotate-packet-ids=assign=true: AIRAnnotatePacketIDs/dest_survives_dependency.mlir#0 @f: fragment
 -air-dependency -air-annotate-packet-ids=assign=true: AIRAnnotatePacketIDs/header_into_loop_write.mlir#0 @loop: fragment
 -air-dependency -air-annotate-packet-ids=assign=true: AIRAnnotatePacketIDs/header_into_loop_write.mlir#1 @branch_in_loop: fragment
+-air-dependency -air-broadcast-detection -mlir-print-local-scope: AIRDependencyScheduleOpt/broadcast_detection_own_slice.mlir#0 @own_slice: ok
+-air-dependency -air-broadcast-detection -mlir-print-local-scope: AIRDependencyScheduleOpt/broadcast_detection_own_slice.mlir#1 @buffer_in_herd: ok
+-air-dependency -air-broadcast-detection -mlir-print-local-scope: AIRDependencyScheduleOpt/broadcast_detection_own_slice.mlir#2 @wide_dim: ok
+-air-dependency -air-broadcast-detection -mlir-print-local-scope: AIRDependencyScheduleOpt/broadcast_detection_own_slice.mlir#3 @both_ids_in_source: ok
+-air-dependency -air-broadcast-detection -mlir-print-local-scope: AIRDependencyScheduleOpt/broadcast_detection_own_slice.mlir#4 @own_slice_computed_offset: ok
 -air-dependency -air-broadcast-detection: AIRDependencyScheduleOpt/broadcast_detection_guarded.mlir#0 @guarded: ok
 -air-dependency -air-broadcast-detection: AIRDependencyScheduleOpt/broadcast_detection_guarded.mlir#1 @unguarded: ok
 -air-dependency -air-dependency-parse-graph=output-dir=%t.d/dot_output: AIRDependencyParseGraph/dump_dot.mlir#0 @test: ok
@@ -766,6 +771,8 @@
 -air-specialize-channel-wrap-and-stride=scope=func: AIRDependencyScheduleOpt/specialize-run-time-trip-count.mlir#1 @guarded: fragment
 -air-specialize-channel-wrap-and-stride=scope=func: AIRDependencyScheduleOpt/unroll-bd-chain-lock-limit.mlir#0 @at_limit: fragment
 -air-specialize-channel-wrap-and-stride=scope=func: AIRDependencyScheduleOpt/unroll-bd-chain-lock-limit.mlir#0 @below_limit: fragment
+-air-specialize-dma-broadcast -mlir-print-local-scope: AIRMiscPasses/air_specialize_dma_broadcast_own_slice.mlir#0 @own_slice: ok
+-air-specialize-dma-broadcast -mlir-print-local-scope: AIRMiscPasses/air_specialize_dma_broadcast_own_slice.mlir#1 @buffer_in_herd: ok
 -air-specialize-dma-broadcast: AIRMiscPasses/air_specialize_channel_broadcast.mlir#0 @attention_bf16: inherited
 -air-specialize-dma-broadcast: AIRMiscPasses/air_specialize_channel_broadcast.mlir#0 @dynamic_index_puts: inherited
 -air-specialize-dma-broadcast: AIRMiscPasses/air_specialize_channel_broadcast_1d.mlir#0 @one_dim: inherited

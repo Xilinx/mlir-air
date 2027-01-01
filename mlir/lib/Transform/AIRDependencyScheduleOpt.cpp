@@ -4611,13 +4611,41 @@ public:
         dma_op_history.push_back(dma_op);
         SmallVector<Value, 1> loop_dep_history;
         std::vector<Operation *> op_history;
-        auto memcpyif_op =
-            dyn_cast_if_present<MemcpyInterface>(dma_op.getOperation());
-        traceDependentInductionVar(memcpyif_op, loop_dep_history, op_history);
+        traceDependentInductionVar(broadcastCandidates(dma_op),
+                                   loop_dep_history, op_history);
         addConditionHerdIds(dma_op, loop_dep_history);
         dma_op_loop_dep_history.push_back(loop_dep_history);
       }
     });
+  }
+
+  // The scalars that can make a copy into the tiles differ between cores:
+  // those of its access patterns, and of any affine.if around it in the herd.
+  // Destination offsets that only pick the receiving core's own slice of a
+  // buffer partitioned by tile index are left out: each core stores at the
+  // same place in its own slice, so they do not change what the copy carries.
+  SmallVector<Value, 1> broadcastCandidates(air::DmaMemcpyNdOp dma_op) {
+    SmallVector<Value, 1> candidates;
+    auto collect = [&](ArrayRef<OpFoldResult> ofrs, unsigned skip = 0) {
+      for (auto [i, ofr] : llvm::enumerate(ofrs))
+        if (auto v = dyn_cast_if_present<Value>(ofr); v && i >= skip)
+          candidates.push_back(v);
+    };
+    auto memcpy = cast<MemcpyInterface>(dma_op.getOperation());
+    if (memcpy.getSrcMemref()) {
+      collect(memcpy.getMixedSrcOffsets());
+      collect(memcpy.getMixedSrcSizes());
+      collect(memcpy.getMixedSrcStrides());
+    }
+    if (memcpy.getDstMemref()) {
+      collect(memcpy.getMixedDstOffsets(), air::dmaDstOwnSliceDims(dma_op));
+      collect(memcpy.getMixedDstSizes());
+      collect(memcpy.getMixedDstStrides());
+    }
+    if (auto aif = dma_op->getParentOfType<affine::AffineIfOp>())
+      if (aif->getParentOfType<air::HerdOp>())
+        candidates.append(aif->operand_begin(), aif->operand_end());
+    return candidates;
   }
 
   // A dma under a condition on the herd ids runs only on the cores that meet

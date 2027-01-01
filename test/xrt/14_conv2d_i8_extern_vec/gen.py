@@ -45,9 +45,6 @@ with air.ir.Context() as ctx, Location.unknown():
         %c3 = arith.constant 3 : index
         %c4 = arith.constant 4 : index
         %c1 = arith.constant 1 : index
-        %alloc = memref.alloc() : memref<1x1x4x1x8xi32, 2 : i32>
-        %alloc_0 = memref.alloc() : memref<3x3x4x1x8x8xi8, 2 : i32>
-        %alloc_1 = memref.alloc() : memref<1x3x4x6x8xi8, 2 : i32>
         %alloc_2 = memref.alloc() : memref<1x4x4x8xi32, 1 : i32>
         %alloc_3 = memref.alloc() : memref<3x3x32x8xi8, 1 : i32>
         %alloc_4 = memref.alloc() : memref<1x6x6x32xi8, 1 : i32>
@@ -58,6 +55,9 @@ with air.ir.Context() as ctx, Location.unknown():
           memref.copy %subview, %alloc_4 : memref<1x6x6x32xi8, strided<[6272, 448, 32, 1], offset: ?>> to memref<1x6x6x32xi8, 1 : i32>
           memref.copy %subview_5, %alloc_3 : memref<3x3x32x8xi8, strided<[6144, 2048, 64, 1], offset: ?>> to memref<3x3x32x8xi8, 1 : i32>
           scf.parallel (%arg4) = (%c0) to (%c4) step (%c1) {
+            %alloc = memref.alloc() : memref<1x1x4x1x8xi32, 2 : i32>
+            %alloc_0 = memref.alloc() : memref<3x3x4x1x8x8xi8, 2 : i32>
+            %alloc_1 = memref.alloc() : memref<1x3x4x6x8xi8, 2 : i32>
             %subview_7 = memref.subview %alloc_4[0, %arg4, 0, 0] [1, 3, 6, 32] [1, 1, 1, 1] : memref<1x6x6x32xi8, 1 : i32> to memref<1x3x6x32xi8, strided<[1152, 192, 32, 1], offset: ?>, 1 : i32>
             %cast = memref.cast %alloc_3 : memref<3x3x32x8xi8, 1 : i32> to memref<3x3x32x8xi8, strided<[768, 256, 8, 1], offset: ?>, 1 : i32>
             %subview_8 = memref.subview %alloc_2[0, %arg4, 0, 0] [1, 1, 4, 8] [1, 1, 1, 1] : memref<1x4x4x8xi32, 1 : i32> to memref<1x1x4x8xi32, strided<[128, 32, 8, 1], offset: ?>, 1 : i32>
@@ -72,6 +72,9 @@ with air.ir.Context() as ctx, Location.unknown():
             %subview_11 = memref.subview %alloc[0, 0, 0, 0, 0] [1, 1, 4, 1, 8] [1, 1, 1, 1, 1] : memref<1x1x4x1x8xi32, 2 : i32> to memref<1x1x4x8xi32, 2 : i32>
             %transpose_12 = memref.transpose %subview_11 (d0, d1, d2, d3) -> (d0, d1, d2, d3) : memref<1x1x4x8xi32, 2 : i32> to memref<1x1x4x8xi32, strided<[32, 32, 8, 1]>, 2 : i32>
             air.dma_memcpy_nd (%subview_8[] [] [], %transpose_12[] [] []) : (memref<1x1x4x8xi32, strided<[128, 32, 8, 1], offset: ?>, 1 : i32>, memref<1x1x4x8xi32, strided<[32, 32, 8, 1]>, 2 : i32>)
+            memref.dealloc %alloc_1 : memref<1x3x4x6x8xi8, 2 : i32>
+            memref.dealloc %alloc_0 : memref<3x3x4x1x8x8xi8, 2 : i32>
+            memref.dealloc %alloc : memref<1x1x4x1x8xi32, 2 : i32>
             scf.reduce 
           }
           memref.copy %alloc_2, %subview_6 : memref<1x4x4x8xi32, 1 : i32> to memref<1x4x4x8xi32, strided<[9216, 768, 64, 1], offset: ?>>
@@ -80,9 +83,6 @@ with air.ir.Context() as ctx, Location.unknown():
         memref.dealloc %alloc_4 : memref<1x6x6x32xi8, 1 : i32>
         memref.dealloc %alloc_3 : memref<3x3x32x8xi8, 1 : i32>
         memref.dealloc %alloc_2 : memref<1x4x4x8xi32, 1 : i32>
-        memref.dealloc %alloc_1 : memref<1x3x4x6x8xi8, 2 : i32>
-        memref.dealloc %alloc_0 : memref<3x3x4x1x8x8xi8, 2 : i32>
-        memref.dealloc %alloc : memref<1x1x4x1x8xi32, 2 : i32>
         return
       }
     }

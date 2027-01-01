@@ -195,6 +195,12 @@ std::optional<std::pair<int64_t, int64_t>> getShrunkOffsetRange(Value offset);
 // kernel operand of `herd` or the herd has a single core.
 bool herdBufferHasCrossCoreDependence(HerdOp herd, Value memrefOperand);
 
+// The leading destination dimensions of a copy into the tiles that pick the
+// receiving core's own slice of a buffer partitioned by tile index: the
+// destination is an L1 buffer the herd takes, and each of these dimensions has
+// size 1 and an offset computed from the herd ids alone.
+unsigned dmaDstOwnSliceDims(DmaMemcpyNdOp dma);
+
 // Whether some core of `herd` may read an element of the L1 buffer passed as
 // `memrefOperand` that it never writes while another core may write it,
 // decided element by element over bounds on the cores' accesses. std::nullopt

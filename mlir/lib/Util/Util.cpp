@@ -2022,6 +2022,58 @@ bool air::herdBufferIsPerCoreScratch(air::HerdOp herd, Value memrefOperand) {
          !crossingWindowsHearOtherCores(herd, memrefOperand);
 }
 
+unsigned air::dmaDstOwnSliceDims(air::DmaMemcpyNdOp dma) {
+  auto herd = dma->getParentOfType<air::HerdOp>();
+  auto arg = dyn_cast_if_present<BlockArgument>(dma.getDstMemref());
+  if (!herd || !arg || !herd.getTiedKernelOperand(arg) ||
+      !air::isL1(cast<BaseMemRefType>(arg.getType())))
+    return 0;
+  // Whether `v` is computed from the herd ids alone, by pure ops in the herd,
+  // air.execute included.
+  auto fromHerdIds = [&](Value v) {
+    SmallVector<Value> worklist{v};
+    llvm::SmallPtrSet<Value, 8> seen;
+    bool anyId = false;
+    while (!worklist.empty()) {
+      Value w = worklist.pop_back_val();
+      if (!seen.insert(w).second)
+        continue;
+      if (llvm::is_contained(herd.getIds(), w)) {
+        anyId = true;
+        continue;
+      }
+      Operation *def = w.getDefiningOp();
+      if (!def || !herd->isProperAncestor(def))
+        return false;
+      if (auto exec = dyn_cast<air::ExecuteOp>(def)) {
+        auto result = dyn_cast<OpResult>(w);
+        if (!result || result.getResultNumber() == 0)
+          return false;
+        for (Operation &op : exec.getChildOps())
+          if (!isa<air::ExecuteTerminatorOp>(op) && !mlir::isPure(&op))
+            return false;
+        worklist.push_back(exec.getRegion().front().getTerminator()->getOperand(
+            result.getResultNumber() - 1));
+        continue;
+      }
+      if (def->getNumRegions() || !mlir::isPure(def))
+        return false;
+      worklist.append(def->operand_begin(), def->operand_end());
+    }
+    return anyId;
+  };
+  auto memcpy = cast<air::MemcpyInterface>(dma.getOperation());
+  unsigned dims = 0;
+  for (auto [offset, size] :
+       llvm::zip(memcpy.getMixedDstOffsets(), memcpy.getMixedDstSizes())) {
+    auto v = dyn_cast_if_present<Value>(offset);
+    if (getConstantIntValue(size) != 1 || !v || !fromHerdIds(v))
+      break;
+    dims++;
+  }
+  return dims;
+}
+
 bool air::herdBufferHasCrossCoreDependence(air::HerdOp herd,
                                            Value memrefOperand) {
   auto memrefTy = dyn_cast<MemRefType>(memrefOperand.getType());
