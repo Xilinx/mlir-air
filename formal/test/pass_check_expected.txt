@@ -1041,7 +1041,6 @@
 -air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#19: unchanged
 -air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#1: unchanged
 -air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#20: unchanged
--air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#21: unchanged
 -air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#2: unchanged
 -air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#3: unchanged
 -air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#4: unchanged

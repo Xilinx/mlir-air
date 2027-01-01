@@ -413,6 +413,28 @@ module {
 }
 
 // -----
+// Every core receives into the first quarter of the buffer, on its own
+// channel index, and sends that region out. The buffer is one buffer the
+// cores share: each may send what another core received there.
+module {
+  air.channel @in [2, 2]
+  air.channel @out [2, 2]
+  func.func @same_region_on_per_core_channels() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<16x16xi32, 2 : i32>
+    // expected-error@+1 {{kernel operand #0}}
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<16x16xi32, 2 : i32> {
+      // expected-note@+1 {{access here}}
+      air.channel.get @in[%x, %y] (%arg[0, 0] [8, 8] [16, 1]) : (memref<16x16xi32, 2 : i32>)
+      air.channel.put @out[%x, %y] (%arg[0, 0] [8, 8] [16, 1]) : (memref<16x16xi32, 2 : i32>)
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
 // Each instance writes elements 0 and 5 past its start, and the next instance
 // starts 5 later: the two meet at the far end of the first one's footprint.
 module {
