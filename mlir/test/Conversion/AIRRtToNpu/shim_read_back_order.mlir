@@ -63,9 +63,9 @@ module {
 // CHECK: aiex.dma_await_task(%[[LD]])
 // CHECK: %[[READER:.*]] = aiex.dma_configure_task_for @po_a
 // CHECK: aiex.dma_start_task(%[[READER]])
-// CHECK: %[[LAST:.*]] = aiex.dma_configure_task_for @po_c
 // CHECK: aiex.dma_await_task(
-// CHECK-NEXT: aiex.dma_start_task(%[[LAST]])
+// CHECK-NEXT: %[[LAST:.*]] = aiex.dma_configure_task_for @po_c
+// CHECK: aiex.dma_start_task(%[[LAST]])
 
 module {
   aie.device(npu2) {

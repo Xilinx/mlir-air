@@ -27,9 +27,11 @@ module {
   } {sym_name = "seg"}
   airrt.module_metadata{}
   // CHECK-LABEL: aie.runtime_sequence @late_peer
-  // CHECK-COUNT-6: dma_configure_task_for @A
+  // CHECK-COUNT-4: dma_configure_task_for @A
   // CHECK: dma_await_task
+  // CHECK: dma_configure_task_for @A
   // CHECK: dma_await_task
+  // CHECK: dma_configure_task_for @A
   // CHECK: dma_configure_task_for @B
   func.func @late_peer(%arg0: memref<64xi32>, %arg1: memref<64xi32>) {
     %c0 = arith.constant 0 : i64

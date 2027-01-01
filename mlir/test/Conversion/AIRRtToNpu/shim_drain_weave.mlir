@@ -37,14 +37,14 @@
 // CHECK: aiex.dma_await_task(%[[D0]])
 // CHECK: %[[D4:.*]] = aiex.dma_configure_task_for @even_out
 // CHECK: aiex.dma_start_task(%[[D4]])
-// CHECK: %[[F4:.*]] = aiex.dma_configure_task_for @even_in
 // CHECK: aiex.dma_await_task(%[[F0]])
+// CHECK: %[[F4:.*]] = aiex.dma_configure_task_for @even_in
 // CHECK: aiex.dma_start_task(%[[F4]])
 // CHECK: aiex.dma_await_task(%[[D1]])
 // CHECK: %[[D5:.*]] = aiex.dma_configure_task_for @even_out
 // CHECK: aiex.dma_start_task(%[[D5]])
-// CHECK: %[[F5:.*]] = aiex.dma_configure_task_for @even_in
 // CHECK: aiex.dma_await_task(%[[F1]])
+// CHECK: %[[F5:.*]] = aiex.dma_configure_task_for @even_in
 // CHECK: aiex.dma_start_task(%[[F5]])
 // The launch end awaits only the drains not already awaited.
 // CHECK-NOT: aiex.dma_await_task(%[[D0]])
@@ -383,6 +383,7 @@ module {
 // CHECK: %[[D:.*]] = aiex.dma_configure_task_for @drb_out
 // CHECK: aie.dma_bd(%arg1 : memref<256xi32> offset = 64
 // CHECK: aiex.dma_await_task(%[[D]])
+// CHECK-NEXT: aiex.dma_await_task(
 // CHECK-NEXT: aiex.dma_configure_task_for @drb_a
 // CHECK-NEXT: aie.dma_bd(%arg1 : memref<256xi32> offset = 0
 module {

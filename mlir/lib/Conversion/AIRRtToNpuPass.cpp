@@ -4596,7 +4596,7 @@ static bool pureDefsAfter(Operation *op, Operation *anchor,
 struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // Tasks in flight per shim feed channel: the shim DMA task queue depth,
   // which a channel holds regardless of how large its tasks are.
-  static constexpr unsigned kShimFeedsInFlight = 4;
+  static constexpr unsigned kShimFeedsInFlight = air::kShimTasksInFlight;
 
   // Track pending main device creation - stores info needed to create main
   // device AFTER all argument-modifying patterns have run
@@ -6280,8 +6280,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           for (Operation *a : trailing)
             a->moveBefore(fence);
           for (auto &kv : byChan)
-            capChannel(kv.second,
-                       [&](unsigned i) { return kv.second[i].start; });
+            capChannel(kv.second, [&](unsigned i) {
+              return kv.second[i].cfg.getOperation();
+            });
           // Free a drain's BD before configuring its replacement.
           for (auto &kv : allDrainsByChan)
             capChannel(kv.second, [&](unsigned i) {
@@ -9710,6 +9711,37 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     }
   }
 
+  // maxInterleavedHostTransfers for `alloc`'s channel: the tile's other
+  // allocations, and whether the channel carries transfers outside `loop`.
+  static int64_t chainRoom(AIE::DeviceOp device, AIE::ShimDMAAllocationOp alloc,
+                           scf::ForOp loop, const air::DmaBdLimits &limits) {
+    auto channelOf = [](AIE::ShimDMAAllocationOp a) {
+      return std::make_tuple(a.getTile().getDefiningOp(),
+                             int64_t(a.getChannelDir()),
+                             int64_t(a.getChannelIndex()));
+    };
+    auto own = channelOf(alloc);
+    SmallVector<std::tuple<Operation *, int64_t, int64_t>> others;
+    for (auto a : device.getOps<AIE::ShimDMAAllocationOp>())
+      if (a.getTile().getDefiningOp() == alloc.getTile().getDefiningOp() &&
+          channelOf(a) != own && !llvm::is_contained(others, channelOf(a)))
+        others.push_back(channelOf(a));
+    // Transfers of the same program only: another func runs at other times.
+    Operation *program = loop->getParentOfType<func::FuncOp>();
+    if (!program)
+      program = device;
+    bool shared = false;
+    program->walk([&](airrt::DmaMemcpyNdOp dma) {
+      auto sym = dma->getAttrOfType<FlatSymbolRefAttr>("metadata");
+      if (!sym || loop->isAncestor(dma))
+        return;
+      auto a = AIE::ShimDMAAllocationOp::getForSymbol(device, sym.getValue());
+      shared |= a && channelOf(a) == own;
+    });
+    return air::maxInterleavedHostTransfers(limits.numBDs, others.size(),
+                                            shared);
+  }
+
   // A host loop whose trips each send several transfers in turn on one shim
   // channel, each from an address that moves by a fixed amount (or zero) every
   // trip (air-opt-shim-dma-bds keeps such a loop rolled), is issued as one
@@ -9749,7 +9781,6 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             }))
           onlyTransfers = false;
       if (!onlyTransfers || dmas.size() < 2 ||
-          (int64_t)dmas.size() > air::kMaxInterleavedHostTransfers ||
           !llvm::all_of(loop.getResultTypes(), llvm::IsaPred<airrt::EventType>))
         continue;
       auto trips = air::getStaticScfForTripCountAsInt(loop);
@@ -9766,6 +9797,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       air::DmaBdLimits limits =
           air::getDmaBdLimits(device.getTargetModel(), air::MemorySpace::L3);
       if (*trips > limits.maxIterWrap)
+        continue;
+      if ((int64_t)dmas.size() > air::kMaxInterleavedHostTransfers &&
+          (int64_t)dmas.size() > chainRoom(device, alloc, loop, limits))
         continue;
       // Each transfer's address advance per trip, in elements.
       SmallVector<int64_t> advances;

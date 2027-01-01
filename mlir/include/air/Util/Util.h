@@ -80,9 +80,22 @@ DmaBdLimits getDmaBdLimits(const AIE::AIETargetModel &tm, MemorySpace space);
 
 // A host loop sending several buffers in turn on one shim channel is issued
 // as one task chaining a descriptor per buffer: air-opt-shim-dma-bds keeps
-// the loop, airrt-to-npu chains it. Such a task holds at most this many of
-// the shim tile's descriptors.
+// the loop, airrt-to-npu chains it. Such a task holds at least this many of
+// the shim tile's descriptors; maxInterleavedHostTransfers says when it may
+// hold more.
 constexpr int64_t kMaxInterleavedHostTransfers = 4;
+
+// Tasks a shim channel has configured at once: airrt-to-npu waits for task
+// i-4 of a channel before configuring task i.
+constexpr int64_t kShimTasksInFlight = 4;
+
+// The most transfers such a chained task may take on a shim tile of `numBDs`
+// descriptors whose other `otherChannels` channels are in use: what those
+// leave at kShimTasksInFlight tasks each, less the chain's own channel's other
+// tasks when it has some (`sharedChannel`), and never fewer than
+// kMaxInterleavedHostTransfers.
+int64_t maxInterleavedHostTransfers(int64_t numBDs, int64_t otherChannels,
+                                    bool sharedChannel);
 
 // Same, for the device that is or contains `op`, else the first device in the
 // module that is or contains `op`, else the npu1 device.
