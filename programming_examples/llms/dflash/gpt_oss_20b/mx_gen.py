@@ -346,11 +346,11 @@ def acc_tile(j):
     return ("p3", 256 * j) if j < 2 else ("p2", 256 * (j - 2))
 
 
-def trip_ops():
-    """Two groups. Pointers (the derive of mx_b8_block): p0 / p1 the hi / lo limb's tiles, p4 / p5 stripe 0 / 1's
-    nibbles, p6 the scales; r24 = r25 = 0 before the first."""
+def trip_ops(per=PER):
+    """per groups, the fifos filled once. Pointers (the derive of mx_b8_block): p0 / p1 the hi / lo limb's tiles,
+    p4 / p5 stripe 0 / 1's nibbles, p6 the scales; r24 = r25 = 0 before the first."""
     ops = []
-    for g in range(PER):
+    for g in range(per):
         if g == 0:
             ops += [Q.fill("a"), Q.fill("b")]
         # the group's exponents: rows 0-7, 8-15 of stripe 0, then of stripe 1
@@ -515,8 +515,21 @@ def glu_const_ops():
     return ops
 
 
-def glu_pair_ops(q):
-    """tokens 2q, 2q + 1. p0 / p1 gate / up, p3 / p4 the same + 512, p2 y. Lanes: [row tile][token][row]."""
+def padd(p, m, v):
+    """p += m (= v)"""
+    return Op(
+        "PADDA_pstm_nrm",
+        f"padda [{p}], {m}",
+        [(p, "ptr"), (m, "mod")],
+        [(p, "ptr_out")],
+        ("padd", p, v),
+    )
+
+
+def glu_pair_ops(q=None):
+    """tokens 2q, 2q + 1 (q None: the next two, each pointer moving on to the next pair). p0 / p1 gate / up, p3 /
+    p4 the same + 512, p2 y. Lanes: [row tile][token][row]."""
+    at = 0 if q is None else q
     A, B, U = "dm1", "dm2", "dm3"
     yy = lambda d, a, b: sm_gen.vmul_yy(d, a, b, CFG_GLU)  # noqa: E731
     mac = lambda d, acc, a, b: vmac_yy(d, acc, a, b, CFG_GLU)  # noqa: E731
@@ -530,7 +543,7 @@ def glu_pair_ops(q):
     def load(dm, p):
         # row tiles 2 and 3 through the second pointer: offsets stay in [-512, 511]
         return [
-            Q.ld_bm(bm, p[j // 2], 256 * (j % 2) + 64 * q)
+            Q.ld_bm(bm, p[j // 2], 256 * (j % 2) + 64 * at)
             for j, bm in enumerate(Q.bm4(dm))
         ]
 
@@ -585,8 +598,17 @@ def glu_pair_ops(q):
     ops += [yy(A, "y2", "y4")] + conv("y5", A)
     # rows back in token order: [tile][token] pieces of 8 -> [token][tile]
     ops += [vshuffle("x6", "x10", "x11", "r13"), vshuffle("x7", "x10", "x11", "r14")]
-    ops += [sm_gen.vst_xi("x6", "p2", 128 * q), sm_gen.vst_xi("x7", "p2", 128 * q + 64)]
-    return ops
+    ops += [
+        sm_gen.vst_xi("x6", "p2", 128 * at),
+        sm_gen.vst_xi("x7", "p2", 128 * at + 64),
+    ]
+    if q is not None:
+        return ops
+    return (
+        ops
+        + [padd(p, "m1", 64) for p in ("p0", "p3", "p1", "p4")]
+        + [padd("p2", "m2", 128)]
+    )
 
 
 def glu_ops():
@@ -598,6 +620,25 @@ def glu_ops():
     for q in range(4):
         ops += glu_pair_ops(q)
     return ops
+
+
+def glu_items(small=False):
+    """the flat schedule; small: a loop of a pair a trip, no overlap between the pairs"""
+    if not small:
+        return schedule(glu_ops())
+    setup = [
+        movxm_lbl("ls", ".L%s_ls_glu" % KEY),
+        movxm_lbl("le", ".L%s_le_glu" % KEY),
+        movxm("lc", 4),
+        movxm("m1", 64),
+        movxm("m2", 128),
+        movxm("r12", 2, True),
+        movxm("r13", 8, True),
+        movxm("r14", 9, True),
+    ]
+    body, late = Q.trim_loop(schedule(glu_pair_ops()))
+    pro = schedule(setup + glu_const_ops())
+    return pro + [Q.Loop(body, "glu", compact=True)] + [[]] * late
 
 
 def glu_model(gate, up):
@@ -792,21 +833,22 @@ def sim(bundles, cb, seed=0):
     return np.flatnonzero(got.view(np.uint32) != want.view(np.uint32)), got, want
 
 
-def schedule_setup():
+def schedule_setup(per=PER):
     return schedule(
         [
             movxm_lbl("ls", ".L%s_ls_0" % KEY),
             movxm_lbl("le", ".L%s_le_0" % KEY),
-            movxm("lc", GROUPS // PER),
+            movxm("lc", GROUPS // per),
         ]
     )
 
 
-def kernel():
-    """(prologue, bias + loop setup, loop body, epilogue) bundles; the body runs GROUPS / PER times, set up after
-    the bias branch as Peano sets its loops up."""
-    setup = schedule_setup()
-    body, late = Q.trim_loop(schedule(trip_ops()))
+def kernel(per=PER):
+    """(prologue, bias + loop setup, loop body, epilogue) bundles; the body runs GROUPS / per times, set up after
+    the bias branch as Peano sets its loops up. per = 1 is the smaller, slower loop (a fill a group).
+    """
+    setup = schedule_setup(per)
+    body, late = Q.trim_loop(schedule(trip_ops(per)))
     return (
         schedule(const_ops() + load_ops()),
         schedule(bias_ops()) + setup,
@@ -815,11 +857,11 @@ def kernel():
     )
 
 
-def block_bundles(cb):
+def block_bundles(cb, per=PER):
     """the bundles a call with this cb runs, for the simulator"""
-    pro, bias, body, epi = kernel()
-    n = len(bias) - len(schedule_setup())
-    return pro + (bias if cb == 0 else bias[n:]) + body * (GROUPS // PER) + epi
+    pro, bias, body, epi = kernel(per)
+    n = len(bias) - len(schedule_setup(per))
+    return pro + (bias if cb == 0 else bias[n:]) + body * (GROUPS // per) + epi
 
 
 ARGS = {
@@ -898,37 +940,56 @@ movs p1, p7
 """
 
 
-def block_function():
-    pro, bias, body, epi = kernel()
-    n = len(bias) - len(schedule_setup())
+def block_function(grow=None, probe=False, per=PER):
+    pro, bias, body, epi = kernel(per)
+    n = len(bias) - len(schedule_setup(per))
     lines = list(pro) + ["jnz r0, #.L%s_nobias" % KEY] + ["nop"] * 5
     # a branch target starts on a 16-byte boundary, as Peano lays it out
     lines += list(bias[:n]) + [".p2align 4", ".L%s_nobias:" % KEY] + list(bias[n:])
     return Q.function(
-        "mx_b8_block", lines, body, GROUPS // PER, epi, args=ARGS, key=KEY
+        "mx_b8_block",
+        lines,
+        body,
+        GROUPS // per,
+        epi,
+        args=ARGS,
+        key=KEY,
+        grow=grow,
+        probe=probe,
     )
+
+
+FUNCS = ("mx_b8_zero", "mx_b8_flush", "mx_b8_block", "mx_b8_block2", "mx_b8_glu")
+
+
+def emit(grow, probe, names=FUNCS, small=False):
+    """the functions' text for Q.assemble (other objects take some of them too); small: the block a group a trip
+    and the SwiGLU a pair a trip, slower, for a core short of program memory"""
+
+    def g(f):
+        return dict(args=ARGS, key=KEY, grow=grow.get(f, set()), probe=probe)
+
+    text = {
+        "mx_b8_zero": lambda: Q.function(
+            "mx_b8_zero", schedule(Q.zero_ops()), **g("mx_b8_zero")
+        ),
+        "mx_b8_flush": lambda: Q.function(
+            "mx_b8_flush", schedule(Q.flush_ops()), **g("mx_b8_flush")
+        ),
+        "mx_b8_block": lambda: block_function(
+            grow.get("mx_b8_block", set()), probe, 1 if small else PER
+        ),
+        "mx_b8_block2": lambda: BLOCK2,
+        "mx_b8_glu": lambda: Q.function(
+            "mx_b8_glu", glu_items(small), **g("mx_b8_glu")
+        ),
+    }
+    return "".join(text[f]() for f in names)
 
 
 def kernel_object(directory, name="mx_b8"):
     """Writes directory/<name>.o (needs Peano) and returns its path."""
-    import subprocess
-
-    text = (
-        Q.function("mx_b8_zero", schedule(Q.zero_ops()), args=ARGS, key=KEY)
-        + Q.function("mx_b8_flush", schedule(Q.flush_ops()), args=ARGS, key=KEY)
-        + block_function()
-        + BLOCK2
-        + Q.function("mx_b8_glu", schedule(glu_ops()), args=ARGS, key=KEY)
-    )
-    src = os.path.join(directory, name + ".s")
-    obj = os.path.join(directory, name + ".o")
-    with open(src, "w") as f:
-        f.write(text)
-    clang = os.path.join(os.environ["PEANO_INSTALL_DIR"], "bin", "clang")
-    subprocess.check_call(
-        [clang, "--target=aie2p-none-unknown-elf", "-c", src, "-o", obj]
-    )
-    return obj
+    return Q.assemble(directory, name, emit)
 
 
 def main():

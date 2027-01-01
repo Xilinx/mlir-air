@@ -562,10 +562,14 @@ class Q41Sim(Sim):
             v = dict(v, ptr=v["sp"])
         if k in ("fill", "pop"):
             p = int(v["ptr"])
-            # the stream's bytes, in program order
+            # the stream's bytes, in program order; a fill loads while the fifo has room for it, a pop when it
+            # holds less than a tile (the bytes popped are the same whenever the loads happen)
             lf = op.sem[3]
-            q = self.stream.get(lf, b"") + bytes(self.mem[p : p + 64])
-            out = [(op.sem[2], p + 64, d("ptr_out"))]
+            q = self.stream.get(lf, b"")
+            if len(q) <= 64 if k == "fill" else len(q) < 72:
+                q += bytes(self.mem[p : p + 64])
+                p += 64
+            out = [(op.sem[2], p, d("ptr_out"))]
             if k == "pop":
                 blk = np.frombuffer(q[:72], np.uint8).reshape(8, 9)
                 q = q[72:]
@@ -957,12 +961,14 @@ def function(
     rnd=True,
     grow=None,
     probe=False,
+    tail=None,
 ):
     """One generated function for Peano's AIE2P calling convention (pointer arguments in p0..; r8..r15, p6, p7 and
     lr callee-saved; ret lr has 5 delay slots), crRnd = 12 unless rnd is False (no rounding op); body, if any, a
     zero-overhead loop of trips trips, then epi. A str in pro is emitted as it is, a Loop as a zero-overhead loop.
     grow: the bundles to emit at full width (assemble's layout; None: each loop's last LOOP_SETUP_BYTES / 16);
-    probe: labels around every bundle, for assemble to measure.
+    probe: labels around every bundle, for assemble to measure; tail: a function to jump to instead of returning
+    (its arguments in place, the stores landed).
     """
     import re as _re
 
@@ -979,6 +985,7 @@ def function(
         _re.findall(r"(?<![\w.])(r\d+|p\d)(?!\w)", " ".join(list(derive) + text))
     )
     csr = [r for r in ["r%d" % i for i in range(8, 16)] + ["p6", "p7"] if r in used]
+    csr += ["lr"] * any(_re.match(r"(.*;)?\s*jl\s", t) for t in text)
     frame = max(frame, (4 * len(csr) + 63) // 64 * 64)
     out = [
         "\t.section .text." + name + ',"ax",@progbits',
@@ -991,21 +998,33 @@ def function(
         out += ["paddxm [sp], #%d" % frame]
         out += ["st %s, [sp, #-%d]" % (r, frame - 4 * i) for i, r in enumerate(csr)]
     out += derive + ["mov crrnd, #12"] * rnd
+    exit_ = "j #" + tail if tail else "ret lr"
     # a leaf with nothing to restore returns from inside its last bundles: they are ret's delay slots
     early_ret = not frame and not csr and items and isinstance(items[-1], list)
     if early_ret:
         # ret goes where its 5 delay slots cover the last issue and every register write has landed when it
-        # takes effect (stores may still be in flight); it takes the alu slot of the first such bundle
-        while items and items[-1] == []:
+        # takes effect (stores may still be in flight); it takes the alu slot of the first such bundle. A tail
+        # jump's callee may read what the stores wrote: it waits for the schedule's end, stores landed.
+        while items and items[-1] == [] and not tail:
             items = items[:-1]
-        ret_at = 0
+        # and not before the last label: the ret belongs to the final straight-line run
+        last = max(
+            [n + 1 for n, b in enumerate(items) if not isinstance(b, list)] + [0]
+        )
+        ret_at = max(last, len(items) - 6 if tail else 0)
         for n, b in enumerate(items):
             for op in b if isinstance(b, list) else []:
-                lands = [op.it["ops"][w] for r, w in op.writes if not r.startswith("p")]
+                lands = [
+                    op.it["ops"][w]
+                    for r, w in op.writes
+                    if tail or not r.startswith("p")
+                ]
                 ret_at = max(ret_at, n - 5, n + max(lands, default=1) - 6)
+        # ret takes the alu slot, a jump the long one (alu and move)
+        busy = {"alu", "mv", "lng"} if tail else {"alu"}
         while ret_at < len(items) and not (
             isinstance(items[ret_at], list)
-            and all("alu" not in o.slots() for o in items[ret_at])
+            and all(not set(o.slots()) & busy for o in items[ret_at])
         ):
             ret_at += 1
         items = list(items) + [[]] * max(0, ret_at + 6 - len(items))
@@ -1034,9 +1053,7 @@ def function(
     for n, b in enumerate(items):
         out += [full_text([])] * pad.get(n, 0)
         if early_ret and n == ret_at:
-            out += mark(
-                n, "; ".join([bundle_text(b)] * bool(b) + ["ret lr"]) if b else "ret lr"
-            )
+            out += mark(n, "; ".join([bundle_text(b)] * bool(b) + [exit_]))
             continue
         if isinstance(b, Loop):
             # the loop starts on a 16-byte boundary and ends with a 16-byte bundle that ends on one; a compact
@@ -1066,7 +1083,7 @@ def function(
     if csr:
         out += ["nop"] * 6
     out += [
-        "ret lr",
+        exit_,
         "nop",
         "nop",
         "nop",
@@ -1077,18 +1094,28 @@ def function(
     return "\n".join(out) + "\n"
 
 
+FUNCS = ("q41_b8_zero", "q41_b8_flush", "q41_b8_block")
+
+
+def emit(grow, probe, names=FUNCS):
+    """the functions' text for assemble (other objects take some of them too)"""
+    g = lambda f: dict(grow=grow.get(f, set()), probe=probe)  # noqa: E731
+    text = {
+        "q41_b8_zero": lambda: function(
+            "q41_b8_zero", schedule(zero_ops()), **g("q41_b8_zero")
+        ),
+        "q41_b8_flush": lambda: function(
+            "q41_b8_flush", schedule(flush_ops()), **g("q41_b8_flush")
+        ),
+        "q41_b8_block": lambda: function(
+            "q41_b8_block", *kernel(), GROUPS // PER, **g("q41_b8_block")
+        ),
+    }
+    return "".join(text[f]() for f in names)
+
+
 def kernel_object(directory, name="q41_b8"):
     """Writes directory/<name>.o (needs Peano) and returns its path."""
-    pro, body = kernel()
-
-    def emit(grow, probe):
-        g = lambda f: dict(grow=grow.get(f, set()), probe=probe)  # noqa: E731
-        return (
-            function("q41_b8_zero", schedule(zero_ops()), **g("q41_b8_zero"))
-            + function("q41_b8_flush", schedule(flush_ops()), **g("q41_b8_flush"))
-            + function("q41_b8_block", pro, body, GROUPS // PER, **g("q41_b8_block"))
-        )
-
     return assemble(directory, name, emit)
 
 

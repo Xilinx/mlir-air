@@ -52,6 +52,26 @@ class MxGenTests(unittest.TestCase):
                 bad, _, _ = X.glu_sim(bundles, seed)
                 self.assertEqual(list(bad), [])
 
+    def test_small_block_matches_model_bit_for_bit(self):
+        # a group a loop trip, the fifos filled each group (layers24_array.o's block)
+        for cb in (0, 1):
+            bundles = X.block_bundles(cb, per=1)
+            for seed in (0, 1):
+                with self.subTest(cb=cb, seed=seed):
+                    bad, _, _ = X.sim(bundles, cb, seed)
+                    self.assertEqual(list(bad), [])
+
+    def test_small_glu_matches_model_bit_for_bit(self):
+        # a pair a loop trip, the pointers moving on (layers24_array.o's SwiGLU)
+        items = X.glu_items(small=True)
+        bundles = []
+        for b in items:
+            bundles += b.body * 4 if isinstance(b, X.Q.Loop) else [b]
+        for seed in (0, 1):
+            with self.subTest(seed=seed):
+                bad, _, _ = X.glu_sim(bundles, seed)
+                self.assertEqual(list(bad), [])
+
     def test_trip(self):
         # per group: 4 column tiles x 4 row tiles x 2 limbs; 7 ALU ops per 64 codes
         _, _, body, _ = X.kernel()

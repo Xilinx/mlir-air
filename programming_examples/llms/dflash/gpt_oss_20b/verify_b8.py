@@ -156,6 +156,13 @@ GENERATED = {
         "mx_gen.py",
         "q41_gen.py",
     ],
+    "layers24_array": [
+        "layers24_gen.py",
+        "attn_gen.py",
+        "plan_gen.py",
+        "mx_gen.py",
+        "q41_gen.py",
+    ],
     "layers24_res": [
         "layers24_gen.py",
         "attn_gen.py",

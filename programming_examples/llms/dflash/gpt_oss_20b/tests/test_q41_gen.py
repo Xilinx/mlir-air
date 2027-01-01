@@ -85,6 +85,61 @@ class FunctionTests(unittest.TestCase):
         self.assertEqual(len(ret), 1)
         self.assertNotIn("movxm", ret[0])
 
+    def bundle_of(self, text, needle):
+        """index of the instruction line holding needle, counting only instruction lines"""
+        lines = [
+            ln
+            for ln in text.splitlines()
+            if ln and not ln.startswith(("\t", ".")) and not ln.endswith(":")
+        ]
+        return next(i for i, ln in enumerate(lines) if needle in ln)
+
+    def test_tail_jump_replaces_return(self):
+        bundles = Q.schedule([Q.movxm("r0", 5, True)])
+        text = Q.function("t", bundles, args={"t": (0, [], 0)}, rnd=False, tail="f")
+        self.assertIn("j #f", text)
+        self.assertNotIn("ret lr", text)
+
+    def test_tail_waits_for_pointer_arguments(self):
+        # a return may leave a pointer write in flight; the callee of a tail jump reads it at once
+        op = Q.movxm("p2", 64)
+        bundles = Q.schedule([op])
+        args = {"t": (0, [], 0)}
+        ret = Q.function("t", bundles, args=args, rnd=False)
+        tail = Q.function("t", bundles, args=args, rnd=False, tail="f")
+        lands = op.it["ops"]["dst"]
+        self.assertGreaterEqual(self.bundle_of(tail, "j #f"), lands - 6)
+        self.assertGreaterEqual(
+            self.bundle_of(tail, "j #f"), self.bundle_of(ret, "ret lr")
+        )
+
+    def test_tail_waits_for_stores(self):
+        # the callee may load what was just stored: the jump's delay slots end with the schedule, pads kept
+        bundles = Q.schedule([Q.movxm("r0", 5, True), Q.st_w("wl0", "p0", 32)])
+        self.assertEqual(bundles[-1], [])
+        text = Q.function("t", bundles, args={"t": (0, [], 0)}, rnd=False, tail="f")
+        self.assertGreaterEqual(self.bundle_of(text, "j #f"), len(bundles) - 6)
+
+    def test_return_after_the_last_label(self):
+        # a short run after a label: the ret / tail jump stays in it, not in the path before the label
+        items = Q.schedule([Q.movxm("r0", 5, True)]) + ["jnz r0, #.Lx", "nop", ".Lx:"]
+        items += Q.schedule([Q.movxm("r1", 6, True)])
+        for tail in (None, "f"):
+            text = Q.function("t", items, args={"t": (0, [], 0)}, rnd=False, tail=tail)
+            after = text.split(".Lx:")[1]
+            self.assertIn("j #f" if tail else "ret lr", after)
+
+    def test_call_saves_the_link_register(self):
+        items = [".p2align 4", "nopa ; nopb ; nops ; jl #g ; nopv"]
+        items += [Q.full_text([])] * 5 + Q.schedule([Q.movxm("r0", 5, True)])
+        text = Q.function("t", items, args={"t": (0, [], 0)}, rnd=False)
+        self.assertRegex(text, r"st lr, \[sp, #-\d+\]")
+        self.assertRegex(text, r"lda lr, \[sp, #-\d+\]")
+        self.assertIn("ret lr", text)
+        # a leaf does not
+        leaf = Q.function("t", items[-1:], args={"t": (0, [], 0)}, rnd=False)
+        self.assertNotIn("st lr", leaf)
+
 
 class LoopSetupDistance(unittest.TestCase):
     """A zero-overhead loop's end label must be LOOP_SETUP_BYTES past the last write of ls / le / lc; closer,
