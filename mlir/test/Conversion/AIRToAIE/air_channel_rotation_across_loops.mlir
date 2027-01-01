@@ -457,17 +457,17 @@ module {
 module {
   air.channel @to_core [1, 1]
   func.func private @use(memref<256xi32, 2>)
-  func.func @loops_in_core_body(%src: memref<2560xi32>) {
+  func.func @loops_in_core_body(%src: memref<3072xi32>) {
     %c1 = arith.constant 1 : index
-    air.launch (%arg0) in (%arg1=%c1) args(%a=%src) : memref<2560xi32> {
+    air.launch (%arg0) in (%arg1=%c1) args(%a=%src) : memref<3072xi32> {
       air.segment @seg0 {
         %c0 = arith.constant 0 : index
         %c1_0 = arith.constant 1 : index
         %c256 = arith.constant 256 : index
-        %cn = arith.constant 2560 : index
-        %l2 = memref.alloc() : memref<2560xi32, 1>
+        %cn = arith.constant 3072 : index
+        %l2 = memref.alloc() : memref<3072xi32, 1>
         scf.for %i = %c0 to %cn step %c256 {
-          air.channel.put @to_core[] (%l2[%i] [%c256] [%c1_0]) {id = 1 : i32} : (memref<2560xi32, 1>)
+          air.channel.put @to_core[] (%l2[%i] [%c256] [%c1_0]) {id = 1 : i32} : (memref<3072xi32, 1>)
         }
         air.herd @herd_0 tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) {
           %c0_h = arith.constant 0 : index
@@ -494,7 +494,7 @@ module {
           memref.dealloc %r0 : memref<256xi32, 2>
           memref.dealloc %r1 : memref<256xi32, 2>
         }
-        memref.dealloc %l2 : memref<2560xi32, 1>
+        memref.dealloc %l2 : memref<3072xi32, 1>
       }
     }
     return
