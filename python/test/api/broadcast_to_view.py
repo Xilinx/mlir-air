@@ -16,6 +16,7 @@ is one transfer whose pattern repeats the region in place.
 """
 
 from air import api as air
+from air.api._index import coerce_index
 from air.api.types import i32
 
 
@@ -211,3 +212,33 @@ def not_a_load_destination():
         launch.mlir()
 
     refused(go)
+
+
+# CHECK-LABEL: TEST: runtime_extent_carries_over
+# A region whose extent is known only at run time (a row of n * 8 elements)
+# broadcasts behind a new leading axis when that axis is given as the region's
+# own size: the transfer carries the run-time size, the new axis repeats it.
+# CHECK: air.channel.put @Tiles[] (%{{.*}}[0, 2, 0] [3, 1, %{{.*}}] [0, 64, 1]) : (memref<32x64xi32>)
+@run
+def runtime_extent_carries_over():
+    n = air.tensor([], i32, name="n")
+
+    def src(A):
+        v = A[2:3, 0 : coerce_index(n) * 8]
+        return v.broadcast_to(3, *v.sizes)
+
+    build(src)
+
+
+# CHECK-LABEL: TEST: runtime_extent_respelled
+# Spelled again rather than passed through, the run-time extent is refused:
+# the view cannot tell that the two expressions are equal.
+# CHECK: only carries over as the region's own size
+@run
+def runtime_extent_respelled():
+    n = air.tensor([], i32, name="n")
+
+    def src(A):
+        return A[2:3, 0 : coerce_index(n) * 8].broadcast_to(3, 1, coerce_index(n) * 8)
+
+    refused(lambda: build(src))

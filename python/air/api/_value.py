@@ -18,7 +18,7 @@ Three rules shape this module:
     package replaces.
 """
 
-from ._index import coerce_index
+from ._index import IndexExpr, coerce_index
 from .types import require_signless
 
 __all__ = ["Token", "Tensor", "TensorSlice", "Buffer", "BufferSlice", "BufferExpr"]
@@ -373,31 +373,41 @@ class _StridedView:
         """This region read as ``shape``, numpy's broadcast_to: shapes align
         on the right, new leading axes and axes of extent 1 repeat with stride
         0, every other axis must match. Nothing is copied, and like numpy's
-        the result is read-only -- a transfer cannot write it."""
-        self._require_static("broadcast_to")
-        if len(shape) == 1 and not isinstance(shape[0], int):
+        the result is read-only -- a transfer cannot write it. An axis whose
+        extent is known only at run time carries over as it is, given as the
+        region's own size (``v.broadcast_to(n, *v.sizes)``)."""
+        if len(shape) == 1 and not isinstance(shape[0], (int, IndexExpr)):
             shape = tuple(shape[0])
-        if any(isinstance(n, bool) or not isinstance(n, int) or n < 1 for n in shape):
-            raise ValueError(
-                f"broadcast_to takes positive integer extents, got {shape}"
-            )
         new = len(shape) - len(self.sizes)
         if new < 0:
             raise ValueError(
                 f"broadcast_to{tuple(shape)} has fewer axes than the region {tuple(self.sizes)}"
             )
+        for d, n in enumerate(shape):
+            kept = d >= new and not isinstance(self.sizes[d - new], int)
+            if kept and n is not self.sizes[d - new]:
+                raise ValueError(
+                    f"broadcast_to: axis {d - new} of the region has the run-time "
+                    f"extent {self.sizes[d - new]}, which only carries over as "
+                    "the region's own size"
+                )
+            if not kept and (isinstance(n, bool) or not isinstance(n, int) or n < 1):
+                raise ValueError(
+                    f"broadcast_to takes positive integer extents, got {shape}"
+                )
         offsets, sizes, strides = [coerce_index(0)] * new, list(shape[:new]), [0] * new
         moved = []  # (offset, stride) of the axes that now repeat
         for d, (n, size, stride) in enumerate(
             zip(shape[new:], self.sizes, self.strides)
         ):
-            if n != size and size != 1:
+            same = n is size or (isinstance(size, int) and n == size)
+            if not same and size != 1:
                 raise ValueError(
                     f"cannot broadcast region {tuple(self.sizes)} to {tuple(shape)}: "
                     f"axis {d} has extent {size}, not 1 or {n}"
                 )
             sizes.append(n)
-            if n == size:
+            if same:
                 offsets.append(self.offsets[d])
                 strides.append(stride)
             else:

@@ -22,6 +22,7 @@
 #include "mlir/Conversion/LinalgToStandard/LinalgToStandard.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
@@ -277,46 +278,43 @@ static FailureOr<int64_t> getViewStartInBuffer(Value view, Operation *buffer) {
 //
 // Herd operands normally arrive through air.launch/segment/herd nesting rather
 // than directly, so the walk resolves each hierarchy block argument to the
-// operand it is tied to and keeps going.
-static bool isRuntimeHerdOperand(Value koperand) {
-  Value v = koperand;
-  while (true) {
-    // Look through the width/type adjustments AIR inserts around scalars.
-    while (Operation *def = v.getDefiningOp()) {
-      if (!llvm::isa<arith::IndexCastOp, arith::TruncIOp, arith::ExtUIOp,
-                     arith::ExtSIOp, arith::BitcastOp>(def))
-        return false;
-      v = def->getOperand(0);
+// operand it is tied to and keeps going (air::getScalarSourceArg). An operand
+// computed from the argument alone, by casts and arithmetic with constants,
+// qualifies too: the parameter holds the argument and the core recomputes the
+// operand from it (replayScalarChain), so all herds the argument reaches read
+// the same parameter.
+
+// Recompute a herd operand in the core from `arg`, the i32 the core read for
+// the function argument it derives from. `chain` holds the casts and
+// arithmetic between the two (getScalarSourceArg, nearest the argument first);
+// each op is cloned with its constant operand, its other operand being the
+// value so far (cast from the i32 read to the argument's type at the start).
+// Returns the operand as the i32 an RTP slot holds.
+static Value replayScalarChain(OpBuilder &b, Location loc, Value arg,
+                               ArrayRef<Operation *> chain) {
+  Value cur = arg;
+  for (Operation *op : chain) {
+    IRMapping map;
+    for (Value o : op->getOperands()) {
+      if (Operation *c = o.getDefiningOp(); c && matchPattern(o, m_Constant()))
+        map.map(o, b.clone(*c)->getResult(0));
+      else
+        map.map(o, getValueOrCreateCastToIndexLike(b, loc, o.getType(), cur));
     }
-    auto blockArg = llvm::dyn_cast<BlockArgument>(v);
-    if (!blockArg)
-      return false;
-    Operation *owner = blockArg.getOwner()->getParentOp();
-    if (llvm::isa<func::FuncOp>(owner))
-      return true;
-    auto hier = llvm::dyn_cast<air::HierarchyInterface>(owner);
-    if (!hier)
-      return false; // a loop IV, or any other region we cannot see through
-    Value tied = hier.getTiedKernelOperand(blockArg);
-    if (!tied) // an induction variable of the hierarchy op itself
-      return false;
-    v = tied;
+    cur = b.clone(*op, map)->getResult(0);
   }
+  return getValueOrCreateCastToIndexLike(b, loc, b.getI32Type(), cur);
 }
 
-// The name both halves of the lowering agree on. AIRRtToNpu re-derives it to
-// decide whether to skip a write, so this must stay a pure function of the
-// herd's symbol, its instance number among herds of that name
-// (air.herd_rtp_index) and the slot. Herds without a symbol keep the RTP path:
-// there would be no stable name to agree on.
-static std::string getHerdParamName(air::HerdOp h, unsigned slot) {
-  auto sym = h->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
-  if (!sym)
-    return "";
-  std::string name = "__air_param_" + sym.getValue().str();
-  if (auto n = h->getAttrOfType<IntegerAttr>(air::attrs::HerdRtpIndex))
-    name += "_rtp" + std::to_string(n.getInt());
-  return name + "_" + std::to_string(slot);
+// The parameter of a herd slot that takes the function's argument `arg`. It
+// is named by the argument, not by the herd: every herd (and every core) the
+// argument reaches reads the one value the host writes for it, so a design of
+// many single-core herds costs one entry of the small per-command state table
+// per argument rather than one per herd. AIRToAIE records the name of each
+// slot's parameter on its herd (air.herd_params), which AIRRtToNpu reads to
+// skip that slot's RTP write.
+static std::string getHerdParamName(BlockArgument arg) {
+  return "__air_param_argrtp_" + std::to_string(arg.getArgNumber());
 }
 
 // Declare the parameter at module scope, once. The scratchpad is one hardware
@@ -338,6 +336,20 @@ static void declareHerdScratchpadParameter(air::HerdOp h, StringRef name,
                                       /*max_value=*/nullptr,
                                       /*joint_bounds=*/nullptr,
                                       /*offset_multiple=*/nullptr);
+}
+
+// Note on the herd that its RTP slot `slot` reads the scratchpad parameter
+// `name` (air.herd_params: one name per slot, "" for one read from the RTP
+// buffer). Every core of the herd records the same.
+static void recordHerdParam(air::HerdOp h, unsigned slot, StringRef name) {
+  MLIRContext *ctx = h->getContext();
+  SmallVector<Attribute> names;
+  if (auto prev = h->getAttrOfType<ArrayAttr>(air::attrs::HerdParams))
+    names.append(prev.begin(), prev.end());
+  if (names.size() <= slot)
+    names.resize(slot + 1, StringAttr::get(ctx, ""));
+  names[slot] = StringAttr::get(ctx, name);
+  h->setAttr(air::attrs::HerdParams, ArrayAttr::get(ctx, names));
 }
 
 // Breakpoint stages for debugging with --test-patterns
@@ -1376,6 +1388,7 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
       }
 
       unsigned rtp_slot = 0;
+      SmallVector<unsigned> viewOperands;
       for (unsigned ki = 0, ke = h.getNumKernelOperands(); ki < ke; ki++) {
         BlockArgument karg = tmpl.getKernelArgument(ki);
 
@@ -1398,16 +1411,20 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
           // buffer, so that nothing downstream has to encode its value into a
           // static instruction stream. Both reads produce an i32 that the
           // conversion below treats identically.
-          std::string paramName = getHerdParamName(h, rtp_slot);
+          SmallVector<Operation *> chain;
+          BlockArgument runtimeArg = air::getScalarSourceArg(koperand, &chain);
+          std::string paramName =
+              runtimeArg ? getHerdParamName(runtimeArg) : std::string();
           Value load;
-          if (options.output_elf && !paramName.empty() &&
-              isRuntimeHerdOperand(koperand)) {
+          if (options.output_elf && !paramName.empty()) {
+            recordHerdParam(h, rtp_slot, paramName);
             declareHerdScratchpadParameter(h, paramName,
                                            IntegerType::get(ctx, 32));
             load = AIEX::ReadScratchpadParameterOp::create(
                 core_builder, hloc, IntegerType::get(ctx, 32),
                 FlatSymbolRefAttr::get(ctx, paramName),
                 /*buffer=*/nullptr);
+            load = replayScalarChain(core_builder, hloc, load, chain);
             // AIR already gates the core on its herd lock, which the runtime
             // sequence releases only after the parameters are synced. Letting
             // --aie-lower-scratchpad-parameters add its own lock as well would
@@ -1470,7 +1487,14 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
         if (air::isL1(memrefTy)) {
           // fused herds sometimes have L1 memref allocation outside of herds.
           // mapping them back
-          remap.map(karg, h.getKernelOperand(ki));
+          Value operand = h.getKernelOperand(ki);
+          // Views are rebuilt after this loop, once the scalar operands
+          // their offsets may use have been read.
+          if (operand.getDefiningOp<ViewLikeOpInterface>()) {
+            viewOperands.push_back(ki);
+            continue;
+          }
+          remap.map(karg, operand);
           continue;
         }
 
@@ -1482,6 +1506,53 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
         auto m = memref::GetGlobalOp::create(
             core_builder, hloc, SmallVector<Type, 1>{karg.getType()}, sym_name);
         remap.map(karg, m);
+      }
+
+      // Rebuild a view of an L1 buffer in the core, on the buffer itself, so
+      // that the buffer and all its views end up as one buffer. Its offsets,
+      // sizes and strides are constants, or values the core already has: a
+      // hierarchy id, or a scalar the herd takes.
+      if (!viewOperands.empty()) {
+        IRMapping inCore;
+        for (unsigned ki = 0, ke = h.getNumKernelOperands(); ki < ke; ki++) {
+          BlockArgument karg = tmpl.getKernelArgument(ki);
+          if (!isa<MemRefType>(karg.getType()) && remap.contains(karg))
+            inCore.map(h.getKernelOperand(ki), remap.lookup(karg));
+        }
+        for (unsigned ki : viewOperands) {
+          Value operand = h.getKernelOperand(ki);
+          SmallVector<Operation *> views;
+          for (Value v = operand;
+               auto view = v.getDefiningOp<ViewLikeOpInterface>();
+               v = view.getViewSource())
+            views.push_back(view);
+          for (Operation *view : llvm::reverse(views)) {
+            Value source = cast<ViewLikeOpInterface>(view).getViewSource();
+            IRMapping viewMap;
+            viewMap.map(source, inCore.lookupOrDefault(source));
+            for (Value o : view->getOperands()) {
+              if (o == source || inCore.contains(o))
+                continue;
+              if (remap.contains(o)) {
+                inCore.map(o, remap.lookup(o));
+              } else if (Operation *def = o.getDefiningOp();
+                         def && def->hasTrait<OpTrait::ConstantLike>()) {
+                inCore.map(o, core_builder.clone(*def)->getResult(0));
+              } else {
+                return view->emitOpError(
+                    "views an L1 buffer a herd takes with an offset, size or "
+                    "stride the core cannot compute; pass the buffer and take "
+                    "the view in the herd");
+              }
+            }
+            for (Value o : view->getOperands())
+              if (o != source)
+                viewMap.map(o, inCore.lookup(o));
+            inCore.map(view->getResult(0),
+                       core_builder.clone(*view, viewMap)->getResult(0));
+          }
+          remap.map(tmpl.getKernelArgument(ki), inCore.lookup(operand));
+        }
       }
 
       // The operands are read: the next arm may overwrite them.
@@ -2423,6 +2494,10 @@ checkUntokenedSharedL1(AIE::BufferOp sharedBuffer,
     // do not count.
     bool touches = coreOp
                        .walk([&](Operation *op) {
+                         // A view does not access the buffer; the uses of
+                         // its result are checked as aliases.
+                         if (isa<ViewLikeOpInterface>(op))
+                           return WalkResult::advance();
                          if (accessReachableInCore(op) &&
                              llvm::any_of(op->getOperands(), [&](Value v) {
                                return aliases.contains(v);
@@ -2966,6 +3041,14 @@ LogicalResult createAIEModulesAndOutlineCores(
   // This includes both local L1 buffers (used by single herd) and shared L1
   // buffers (used by multiple herds for inter-herd communication).
   std::vector<Value> sharedL1Memrefs;
+  // The buffer an L1 operand is a view of, or the operand itself. The cores
+  // use that buffer directly (each rebuilt the view on it), so it is what
+  // gets placed.
+  auto viewedBuffer = [](Value operand) {
+    while (auto view = operand.getDefiningOp<ViewLikeOpInterface>())
+      operand = view.getViewSource();
+    return operand;
+  };
   // The buffer a herd's token operand is bound to, under any views of it.
   auto tokenBuffer = [](Value operand) -> Value {
     auto t = operand.getDefiningOp<air::TokenAllocOp>();
@@ -2989,6 +3072,9 @@ LogicalResult createAIEModulesAndOutlineCores(
         continue;
       if (!air::isL1(memrefTy))
         continue;
+      oper = viewedBuffer(oper);
+      if (!oper.getDefiningOp())
+        continue;
       push_back_if_unique<Value>(sharedL1Memrefs, oper);
     }
     // A herd that orders its work with a buffer's counting tokens but does
@@ -3000,6 +3086,13 @@ LogicalResult createAIEModulesAndOutlineCores(
 
   // Map each L1 memref alloc to the set of cores that use it
   std::map<Operation *, llvm::SmallSet<AIE::CoreOp, 2>> sharedL1AllocsToCoreMap;
+  // A view counts through the uses of its result: one rebuilt in a core that
+  // never uses it there does not make that core a user.
+  std::function<bool(Operation *)> usedInCore = [&](Operation *user) {
+    if (!isa<ViewLikeOpInterface>(user))
+      return accessReachableInCore(user);
+    return llvm::any_of(user->getResult(0).getUsers(), usedInCore);
+  };
   for (auto memref : sharedL1Memrefs) {
     for (auto user : memref.getUsers()) {
       auto coreOp = user->getParentOfType<AIE::CoreOp>();
@@ -3010,7 +3103,7 @@ LogicalResult createAIEModulesAndOutlineCores(
       // core textually references every operand; reachability filtering drops
       // uses in dead per-core branches so a neighbor buffer maps to just its
       // real producer/consumer cores.
-      if (!accessReachableInCore(user))
+      if (!usedInCore(user))
         continue;
       sharedL1AllocsToCoreMap[memref.getDefiningOp()].insert(coreOp);
     }
@@ -3031,6 +3124,9 @@ LogicalResult createAIEModulesAndOutlineCores(
       if (!memrefTy)
         continue;
       if (!air::isL1(memrefTy))
+        continue;
+      oper = viewedBuffer(oper);
+      if (!oper.getDefiningOp())
         continue;
       sharedL1AllocsToHerdMap[oper.getDefiningOp()].insert(h);
     }
@@ -3082,10 +3178,23 @@ LogicalResult createAIEModulesAndOutlineCores(
     // tokens. Nothing to place.
     if (coreOps.empty())
       continue;
+    // Whether the cores of one herd exchange data through the buffer, judged
+    // on what the herd takes: the buffer, or views of it. If it takes the
+    // buffer through more than one operand, assume they do: the analysis
+    // looks at one operand at a time and would miss it.
+    auto exchangesAcrossCores = [&](air::HerdOp herd) {
+      SmallVector<Value> takes;
+      for (Value operand : herd.getKernelOperands())
+        if (isa<MemRefType>(operand.getType()) &&
+            viewedBuffer(operand) == memref)
+          takes.push_back(operand);
+      return takes.size() > 1 || llvm::any_of(takes, [&](Value operand) {
+               return air::herdBufferHasCrossCoreDependence(herd, operand);
+             });
+    };
     bool sharedAcrossCores =
         !sharedAcrossHerds && herds.size() == 1 &&
-        (!tokens.empty() ||
-         air::herdBufferHasCrossCoreDependence(*herds.begin(), memref));
+        (!tokens.empty() || exchangesAcrossCores(*herds.begin()));
 
     if (sharedAcrossHerds || sharedAcrossCores) {
       // SHARED L1 BUFFER: used by multiple cores/herds.

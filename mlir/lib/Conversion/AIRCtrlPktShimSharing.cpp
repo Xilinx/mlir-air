@@ -415,6 +415,10 @@ struct AIRCtrlPktShimSharingPass
         alloc->setAttr("aie.shareable_with",
                        ArrayAttr::get(module.getContext(), names));
       }
+
+    // Configured by control packets, a device several funcs drive can stay
+    // configured between their dispatches.
+    xilinx::airrt::addResidentSequences(module);
   }
 };
 

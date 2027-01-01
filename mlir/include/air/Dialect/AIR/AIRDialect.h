@@ -93,6 +93,10 @@ constexpr StringLiteral LaunchWave = "air.launch_wave";
 // n-th takes its scalars through an RTP buffer of its own,
 // __air_herd_rtp<n>_<col>_<row>.
 constexpr StringLiteral HerdRtpIndex = "air.herd_rtp_index";
+// On an air.herd and its airrt.herd_load, under output-elf: per RTP slot, the
+// scratchpad parameter the herd's cores read the slot from ("" for one read
+// from the RTP buffer), so the runtime sequence writes no RTP word for it.
+constexpr StringLiteral HerdParams = "air.herd_params";
 // Opt-out (unit attr) on a shared-L2 memref.alloc: keep the buffer on the
 // legacy counted-lock template even under use-lock-race-condition-fix-v2,
 // instead of the daisy-chained chain-lock. Honored only for fan-out broadcast

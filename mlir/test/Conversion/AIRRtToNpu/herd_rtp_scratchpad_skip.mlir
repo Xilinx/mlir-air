@@ -330,3 +330,90 @@ module {
     return
   }
 }
+
+// -----
+
+// AIRToAIE records each slot's parameter on the herd (air.herd_params, here
+// one named by the argument, which no herd's name gives): slot 0 reads it, so
+// it gets no write, and the parameter learns its source; slot 1, "", keeps
+// its write.
+
+// CHECK-LABEL: aiex.scratchpad_parameter @__air_param_argrtp_1 : i32 {air.source = array<i64: 1, 1, 0>}
+// CHECK-LABEL: aie.runtime_sequence @ctrl_named
+// CHECK-SAME:    %{{.*}}: memref<64xi32>, %{{.*}}: i32, %[[M:[a-zA-Z0-9_]+]]: i32
+// CHECK-NOT:     aiex.npu.rtp_write(@__air_herd_rtp_0_2, 0
+// CHECK:         aiex.npu.rtp_write(@__air_herd_rtp_0_2, 1, %[[M]]) : i32
+module {
+  aiex.scratchpad_parameter @__air_param_argrtp_1 : i32
+  aie.device(npu2) @seg {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    %__air_herd_lock_0_2 = aie.lock(%tile_0_2, 0) {init = 0 : i32, sym_name = "__air_herd_lock_0_2"}
+    %__air_herd_rtp_0_2 = aie.buffer(%tile_0_2) {sym_name = "__air_herd_rtp_0_2"} : memref<2xi32>
+    aie.shim_dma_allocation @feedIn(%tile_0_0, MM2S, 0)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "seg"}
+
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "seg"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+
+  func.func @ctrl_named(%arg0: memref<64xi32>, %L: i32, %M: i32) {
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %feed = arith.constant 4 : i32
+    %f0 = airrt.dma_memcpy_nd(%feed, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @feedIn} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %h0 = airrt.herd_load "herd_0" (%L, %M) {segment_name = "seg", air.herd_params = ["__air_param_argrtp_1", ""]} : (i32, i32) -> i64
+    airrt.wait_all %f0 {"air.launch_end"}
+    %p = airrt.segment_load "seg" : i64
+    return
+  }
+}
+
+// -----
+
+// A recorded slot whose operand is computed from the argument (here half of
+// it) reads the argument itself -- its core recomputes the operand -- so the
+// parameter's source is the argument unscaled.
+
+// CHECK-LABEL: aiex.scratchpad_parameter @__air_param_argrtp_1 : i32 {air.source = array<i64: 1, 1, 0>}
+// CHECK-LABEL: aie.runtime_sequence @ctrl_derived
+// CHECK-NOT:     aiex.npu.rtp_write(@__air_herd_rtp_0_2, 0
+module {
+  aiex.scratchpad_parameter @__air_param_argrtp_1 : i32
+  aie.device(npu2) @seg {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    %__air_herd_lock_0_2 = aie.lock(%tile_0_2, 0) {init = 0 : i32, sym_name = "__air_herd_lock_0_2"}
+    %__air_herd_rtp_0_2 = aie.buffer(%tile_0_2) {sym_name = "__air_herd_rtp_0_2"} : memref<1xi32>
+    aie.shim_dma_allocation @feedIn(%tile_0_0, MM2S, 0)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "seg"}
+
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "seg"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+
+  func.func @ctrl_derived(%arg0: memref<64xi32>, %L: i32) {
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %one = arith.constant 1 : i32
+    %half = arith.shrui %L, %one : i32
+    %feed = arith.constant 4 : i32
+    %f0 = airrt.dma_memcpy_nd(%feed, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @feedIn} : (i32, i64, i64, memref<64xi32>) : !airrt.event
+    %h0 = airrt.herd_load "herd_0" (%half) {segment_name = "seg", air.herd_params = ["__air_param_argrtp_1"]} : (i32) -> i64
+    airrt.wait_all %f0 {"air.launch_end"}
+    %p = airrt.segment_load "seg" : i64
+    return
+  }
+}

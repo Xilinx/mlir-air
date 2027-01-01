@@ -27,10 +27,10 @@
 // already orders the cores against the parameter write, and a second protocol
 // would only give the two a way to disagree.
 
-// ELF: aiex.scratchpad_parameter @__air_param_rtherd_0 : i32
+// ELF: aiex.scratchpad_parameter @__air_param_argrtp_0 : i32
 // ELF-LABEL: aie.device
 // ELF: aie.core
-// ELF: aiex.read_scratchpad_parameter @__air_param_rtherd_0 : i32
+// ELF: aiex.read_scratchpad_parameter @__air_param_argrtp_0 : i32
 // ELF-NOT: memref.load %{{.*}}[%c0] : memref<1xi32>
 // ELF: emit_parameter_sync_preamble = false
 
@@ -117,11 +117,11 @@ func.func @loop_varying_scalar() {
 // AIRRtToNpu cannot drift on which slot is which. Here that shows as the
 // constant keeping slot 1 in a 2-element buffer.
 
-// ELF: aiex.scratchpad_parameter @__air_param_mherd_0 : i32
+// ELF: aiex.scratchpad_parameter @__air_param_argrtp_0 : i32
 // ELF-LABEL: aie.device
 // ELF: %[[BUF:.*]] = aie.buffer(%{{.*}}) {{{.*}}sym_name = "__air_herd_rtp_{{.*}}} : memref<2xi32>
 // ELF: aie.core
-// ELF-DAG: aiex.read_scratchpad_parameter @__air_param_mherd_0 : i32
+// ELF-DAG: aiex.read_scratchpad_parameter @__air_param_argrtp_0 : i32
 // ELF-DAG: memref.load %[[BUF]][%c1] : memref<2xi32>
 func.func @mixed_scalars(%L: i32) {
   %c1 = arith.constant 1 : index
@@ -134,6 +134,149 @@ func.func @mixed_scalars(%L: i32) {
     %2 = arith.addi %1, %b : i32
     memref.store %2, %buf[%zero] : memref<1xi32, 2>
     air.herd_terminator
+  }
+  return
+}
+
+// -----
+
+// Two herds of one launch take the same argument: under output-elf both read
+// the one parameter named by the argument, so it costs one state-table entry
+// however many herds (or cores) it reaches. Each herd records the parameter of
+// its slot (air.herd_params) for AIRRtToNpu, which then writes no RTP word for
+// it.
+
+// ELF: aiex.scratchpad_parameter @__air_param_argrtp_1 : i32
+// ELF-NOT: aiex.scratchpad_parameter
+// ELF-LABEL: aie.device
+// ELF-COUNT-2: aiex.read_scratchpad_parameter @__air_param_argrtp_1 : i32
+// ELF-DAG: air.herd @sh0 {{.*}}air.herd_params = ["__air_param_argrtp_1"]
+// ELF-DAG: air.herd @sh1 {{.*}}air.herd_params = ["__air_param_argrtp_1"]
+
+// RTP-NOT: air.herd_params
+func.func @shared_scalar(%buf: memref<16xi32>, %n: i32) {
+  %c1 = arith.constant 1 : index
+  air.launch (%lx) in (%ls = %c1) args(%ln = %n) : i32 {
+    air.segment @shseg args(%sn = %ln) : i32 {
+      %c1_0 = arith.constant 1 : index
+      air.herd @sh0 tile(%tx, %ty) in (%sx = %c1_0, %sy = %c1_0) args(%a = %sn) : i32 attributes {x_loc = 0 : i64, y_loc = 2 : i64} {
+        %b = memref.alloc() : memref<1xi32, 2>
+        %zero = arith.constant 0 : index
+        memref.store %a, %b[%zero] : memref<1xi32, 2>
+      }
+      air.herd @sh1 tile(%tx, %ty) in (%sx = %c1_0, %sy = %c1_0) args(%a = %sn) : i32 attributes {x_loc = 1 : i64, y_loc = 2 : i64} {
+        %b = memref.alloc() : memref<1xi32, 2>
+        %zero = arith.constant 0 : index
+        memref.store %a, %b[%zero] : memref<1xi32, 2>
+      }
+    }
+  }
+  return
+}
+
+// -----
+
+// An operand computed from the argument alone (here half of it, through a
+// launch and a segment) is still a runtime scalar: the parameter holds the
+// argument, as for any herd it reaches, and the core recomputes the operand
+// from what it reads.
+
+// ELF: aiex.scratchpad_parameter @__air_param_argrtp_1 : i32
+// ELF-LABEL: aie.device
+// ELF: aie.core
+// ELF: %[[P:.*]] = aiex.read_scratchpad_parameter @__air_param_argrtp_1 : i32
+// ELF-NEXT: %[[H:.*]] = arith.shrui %[[P]], %{{.*}} : i32
+// ELF: memref.store %[[H]]
+// ELF: air.herd @hh {{.*}}air.herd_params = ["__air_param_argrtp_1"]
+
+// RTP-NOT: aiex.scratchpad_parameter
+func.func @derived_scalar(%buf: memref<16xi32>, %n: i32) {
+  %c1 = arith.constant 1 : index
+  %one = arith.constant 1 : i32
+  %half = arith.shrui %n, %one : i32
+  air.launch (%lx) in (%ls = %c1) args(%ln = %half) : i32 {
+    air.segment @hseg args(%sn = %ln) : i32 {
+      %c1_0 = arith.constant 1 : index
+      air.herd @hh tile(%tx, %ty) in (%sx = %c1_0, %sy = %c1_0) args(%a = %sn) : i32 attributes {x_loc = 0 : i64, y_loc = 2 : i64} {
+        %b = memref.alloc() : memref<1xi32, 2>
+        %zero = arith.constant 0 : index
+        memref.store %a, %b[%zero] : memref<1xi32, 2>
+      }
+    }
+  }
+  return
+}
+
+// -----
+
+// The derivation can change type on the way: the argument, an index after a
+// cast, divided as an index, cast back to i32. The core recomputes it with the
+// same types.
+
+// ELF: aiex.scratchpad_parameter @__air_param_argrtp_0 : i32
+// ELF-LABEL: aie.device
+// ELF: aie.core
+// ELF: %[[P:.*]] = aiex.read_scratchpad_parameter @__air_param_argrtp_0 : i32
+// ELF-NEXT: %[[I:.*]] = arith.index_cast %[[P]] : i32 to index
+// ELF-NEXT: %[[Q:.*]] = arith.divui %[[I]], %{{.*}} : index
+// ELF-NEXT: %[[R:.*]] = arith.index_cast %[[Q]] : index to i32
+// ELF: memref.store %[[R]]
+func.func @derived_index_scalar(%n: i32) {
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %ni = arith.index_cast %n : i32 to index
+  %q = arith.divui %ni, %c4 : index
+  %qi = arith.index_cast %q : index to i32
+  air.herd @dh tile(%tx, %ty) in (%sx = %c1, %sy = %c1) args(%a = %qi) : i32 attributes {x_loc = 0 : i64, y_loc = 2 : i64} {
+    %b = memref.alloc() : memref<1xi32, 2>
+    %zero = arith.constant 0 : index
+    memref.store %a, %b[%zero] : memref<1xi32, 2>
+  }
+  return
+}
+
+// -----
+
+// A value of two arguments is not one the core can recompute from one
+// parameter: it keeps the RTP path.
+
+// ELF-NOT: aiex.scratchpad_parameter
+// ELF-LABEL: aie.device
+// ELF: aie.core
+// ELF-NOT: aiex.read_scratchpad_parameter
+func.func @two_argument_scalar(%m: i32, %n: i32) {
+  %c1 = arith.constant 1 : index
+  %s = arith.addi %m, %n : i32
+  air.herd @th tile(%tx, %ty) in (%sx = %c1, %sy = %c1) args(%a = %s) : i32 attributes {x_loc = 0 : i64, y_loc = 2 : i64} {
+    %b = memref.alloc() : memref<1xi32, 2>
+    %zero = arith.constant 0 : index
+    memref.store %a, %b[%zero] : memref<1xi32, 2>
+  }
+  return
+}
+
+// -----
+
+// Casts on the way take part as the arithmetic does: a truncation and a zero
+// extension change the value (257 -> 1 here), so the core replays them.
+
+// ELF-LABEL: aie.device
+// ELF: aie.core
+// ELF: %[[P:.*]] = aiex.read_scratchpad_parameter @__air_param_argrtp_0 : i32
+// ELF-NEXT: %[[T:.*]] = arith.trunci %[[P]] : i32 to i8
+// ELF-NEXT: %[[E:.*]] = arith.extui %[[T]] : i8 to i32
+// ELF-NEXT: %[[M:.*]] = arith.muli %[[E]], %{{.*}} : i32
+// ELF: memref.store %[[M]]
+func.func @trunc_ext_scalar(%n: i32) {
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : i32
+  %t = arith.trunci %n : i32 to i8
+  %e = arith.extui %t : i8 to i32
+  %m = arith.muli %e, %c2 : i32
+  air.herd @teh tile(%tx, %ty) in (%sx = %c1, %sy = %c1) args(%a = %m) : i32 attributes {x_loc = 0 : i64, y_loc = 2 : i64} {
+    %b = memref.alloc() : memref<1xi32, 2>
+    %zero = arith.constant 0 : index
+    memref.store %a, %b[%zero] : memref<1xi32, 2>
   }
   return
 }

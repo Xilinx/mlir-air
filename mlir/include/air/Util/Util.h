@@ -283,6 +283,17 @@ void collectBufferAliases(Value buffer, llvm::SmallDenseSet<Value> &aliases);
 // disjointness.
 Value resolveBufferRoot(Value v);
 
+// The function (or runtime sequence) argument a scalar `v` is computed from,
+// when `v` is a function of that one argument alone: width casts (index_cast,
+// trunci, extui, extsi, bitcast) and integer add / sub / mul / div / shift /
+// and ops whose other operand is a constant, walking up through air.execute
+// results and air.hierarchy block arguments to the operands they are tied to.
+// Null otherwise (a loop induction variable, a value of two arguments, ...).
+// With `chain`, the ops on the way, casts included, the one nearest the
+// argument first: replaying them on the argument's value recomputes `v`.
+BlockArgument getScalarSourceArg(Value v,
+                                 SmallVectorImpl<Operation *> *chain = nullptr);
+
 // How `call` accesses its operand `idx`, added to `reads` and `writes`: for a
 // callee with a body, what the body does with that argument (through its
 // views, and the calls it passes them to); for an external function, the

@@ -176,3 +176,49 @@ module {
     return
   }
 }
+
+// -----
+
+// A runtime row plus a static one on the same axis, (row + 3) * 128: the
+// stride scales both, the static 384 stays on the BD and the parameter holds
+// the row times the stride, the one a transfer at row + 0 would also use. The
+// same with the sum in index, under a cast (row + 5: 640 on the BD), and with
+// the sum an affine.apply inside an offset already folded to the innermost
+// dimension (row + 2, times 128 by hand: 256 on the BD).
+
+// ELF-LABEL: aie.runtime_sequence @seg_rowplus_sequence
+// ELF:         aie.dma_bd(%{{.*}} offset = 384 {{.*}}) {offset_parameter = @__air_param_argoff_1_x128_p0}
+// ELF:         aie.dma_bd(%{{.*}} offset = 640 {{.*}}) {offset_parameter = @__air_param_argoff_1_x128_p0}
+// ELF:         aie.dma_bd(%{{.*}} offset = 256 {{.*}}) {offset_parameter = @__air_param_argoff_1_x128_p0}
+
+// SSA-LABEL: aie.runtime_sequence @rowplus
+// SSA:         aie.dma_bd(%{{.*}} offset = %{{.*}})
+module {
+  aie.device(npu2) {
+    %shim_noc_tile_0_0 = aie.tile(0, 0)
+    aie.shim_dma_allocation @airMemcpyId2(%shim_noc_tile_0_0, MM2S, 0)
+  } {sym_name = "seg_rowplus"}
+  func.func @rowplus(%arg0: memref<65536xi8>, %row: i64) {
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c2_i32 = arith.constant 2 : i32
+    %c3_i64 = arith.constant 3 : i64
+    %c4_i64 = arith.constant 4 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %c128_i64 = arith.constant 128 : i64
+    %r3 = arith.addi %row, %c3_i64 : i64
+    %p = airrt.segment_load "seg_rowplus" : i64
+    airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %r3, %c0_i64], [%c1_i64, %c1_i64, %c4_i64, %c64_i64], [%c0_i64, %c0_i64, %c128_i64, %c1_i64]) {metadata = @airMemcpyId2} : (i32, i64, i64, memref<65536xi8>)
+    %c5 = arith.constant 5 : index
+    %ri = arith.index_cast %row : i64 to index
+    %r5i = arith.addi %ri, %c5 : index
+    %r5 = arith.index_cast %r5i : index to i64
+    airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %r5, %c0_i64], [%c1_i64, %c1_i64, %c4_i64, %c64_i64], [%c0_i64, %c0_i64, %c128_i64, %c1_i64]) {metadata = @airMemcpyId2} : (i32, i64, i64, memref<65536xi8>)
+    %c128 = arith.constant 128 : index
+    %r2 = affine.apply affine_map<()[s0] -> (s0 + 2)>()[%ri]
+    %r2s = arith.muli %r2, %c128 : index
+    %r2o = arith.index_cast %r2s : index to i64
+    airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %r2o], [%c1_i64, %c1_i64, %c4_i64, %c64_i64], [%c0_i64, %c0_i64, %c128_i64, %c1_i64]) {metadata = @airMemcpyId2} : (i32, i64, i64, memref<65536xi8>)
+    return
+  }
+}
