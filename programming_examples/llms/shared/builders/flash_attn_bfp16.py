@@ -120,6 +120,7 @@ def bodies(
     q1=None,
     rows=None,
     runtime=None,
+    segment="attn_seg",
 ):
     """Register the launch body on `launch`: tensors t (qp, kvp, pa), kernels k (bfp16_parts.externs).
 
@@ -444,7 +445,7 @@ def bodies(
         # the two instances u: a segment unrolled over them, or in a run-time build two herds of one segment (the
         # host chains of its run-time lengths are written once per dispatch, not per instance)
         grid = () if RT else ([range(H), range(1)],)
-        with air.segment(*grid, name="attn_seg", **prm) as seg:
+        with air.segment(*grid, name=segment, **prm) as seg:
 
             def instance(seg_x):
                 cup, csp, g2l = (
@@ -872,19 +873,20 @@ def tensors(seq=2048, n_heads=32, n_kv=8, hd=64, nlx=None, window=None):
     return t
 
 
-def build_flash_attn_bfp16(seq=2048, n_heads=32, n_kv=8, hd=64, window=None, q0=0, q1=None, rows=None, nlx=None,):  # fmt: skip
+def build_flash_attn_bfp16(seq=2048, n_heads=32, n_kv=8, hd=64, window=None, q0=0, q1=None, rows=None, nlx=None, name="flash_attn", segment="attn_seg",):  # fmt: skip
     """The kernel (an air.api launch) as an MLIR module; objects from bfp16_parts.kernel_objects. With nlx, a runtime
-    build: nlx q passes from the scalar argument LX0 (bodies' runtime) on tensors of seq rows.
+    build: nlx q passes from the scalar argument LX0 (bodies' runtime) on tensors of seq rows. name, segment: the
+    launch's (its func's) and the segment's, to tell several kernels in one module apart.
     """
     from air_examples.llms.shared.builders.bfp16_parts import externs
 
     k = externs()
     t = tensors(rows or seq, n_heads, n_kv, hd, nlx, window)
     grid = ([range(1)],) if nlx else ()
-    with air.launch(*grid, name="flash_attn") as launch:
+    with air.launch(*grid, name=name) as launch:
         bodies(
             launch, t, k, seq, n_heads, n_kv, hd,
             window=window, q0=q0, q1=q1, rows=rows,
-            runtime=(nlx, t.LX0, t.KC, t.CL, t.NR) if nlx else None,
+            runtime=(nlx, t.LX0, t.KC, t.CL, t.NR) if nlx else None, segment=segment,
         )  # fmt: skip
     return launch.build(target="npu2")

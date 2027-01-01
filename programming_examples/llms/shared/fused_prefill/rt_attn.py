@@ -170,6 +170,84 @@ def name(seq, window, q0, q1, rows):
     )
 
 
+def elf_name(v):
+    """The func of kernel v (kernel's) in a prefill ELF, and the name of its
+    device's segment with "_seg" (elf_texts)."""
+    return name(*v).replace("-", "_")
+
+
+def elf_texts(out_dir, desc, vs):
+    """The kernels vs (kernel's tuples) for a prefill ELF (build.build_elf):
+    each its own func and device (elf_name), and the directories of the
+    objects their cores link."""
+    from air.generators.assemble import assemble_fa
+    from air_examples.llms.shared.builders import flash_attn_bfp16 as FA
+
+    texts, objs = [], []
+    for v in vs:
+        work = Path(out_dir).resolve() / f"work_{elf_name(v)}"
+        work.mkdir(parents=True, exist_ok=True)
+        cwd = Path.cwd()
+        try:
+            os.chdir(work)
+            assemble_fa()
+            if v[0] == "rt":
+                _, nlx, window, cap, rows = v
+                mod = FA.build_flash_attn_bfp16(
+                    cap,
+                    desc.heads,
+                    desc.kv_heads,
+                    desc.dh,
+                    window,
+                    rows=rows,
+                    nlx=nlx,
+                    name=elf_name(v),
+                    segment=elf_name(v) + "_seg",
+                )
+            else:
+                seq, window, q0, q1, rows = v
+                mod = FA.build_flash_attn_bfp16(
+                    seq,
+                    desc.heads,
+                    desc.kv_heads,
+                    desc.dh,
+                    window,
+                    q0,
+                    q1,
+                    rows,
+                    name=elf_name(v),
+                    segment=elf_name(v) + "_seg",
+                )
+        finally:
+            os.chdir(cwd)
+        if v[0] != "rt":
+            _tile_launches(mod, [2, 2])
+        texts.append(str(mod))
+        objs.append(work)
+    return texts, objs
+
+
+def _tile_launches(mod, sizes):
+    """The host-loop tiling of a fixed kernel's own build (build's
+    runtime_loop_tiling_sizes) on its launches, as air.shim_dma_tile_sizes:
+    the prefill ELF sets no tiling of its own, so each kernel keeps its own
+    build's (a run-time build and the GEMMs none)."""
+    from air.ir import DenseI64ArrayAttr
+
+    def walk(op):
+        for region in op.regions:
+            for block in region.blocks:
+                for o in block.operations:
+                    if o.operation.name == "air.launch":
+                        o.attributes["air.shim_dma_tile_sizes"] = DenseI64ArrayAttr.get(
+                            sizes
+                        )
+                    walk(o.operation)
+
+    with mod.context:
+        walk(mod.operation)
+
+
 def build(out_dir, desc, seq, window, q0, q1, rows):
     """flash_attn_bfp16 at (seq, window), the queries of rows [q0, q1), on
     tensors of `rows` rows, into out_dir / name.elf (its kernel objects
@@ -303,10 +381,13 @@ class FaAttn:
     # hw contexts kept open (the last blocks' kernels)
     CONTEXTS = 8
 
-    def __init__(self, fa_dir, desc, layers):
+    def __init__(self, fa_dir, desc, layers, elf=None):
+        """elf: the prefill's ELFs (elf_ctx.ElfCtx by half rows), which hold
+        the kernels instead of their builds in fa_dir."""
         assert desc.dh in (64, 128), desc.dh
         self.op = 64 * desc.dh * 9 // 8
         self.dir = Path(fa_dir)
+        self.elf, self.ec = elf, None
         self.desc = desc
         self.dev = xrt.device(0)
         self.ctx = {}
@@ -338,7 +419,8 @@ class FaAttn:
         qp and every layer's kvp zeroed."""
         nq, nkv, OP = self.desc.heads, self.desc.kv_heads, self.op
         self.runs = runs(self.desc, r0, r1, gm, rt)
-        want = [v for half in self.runs for v in half]
+        want = [] if self.elf else [v for half in self.runs for v in half]
+        self.ec = self.elf[gm] if self.elf else None
         for v in want:
             if v not in self.ctx:
                 if v[0] == "rt":
@@ -382,6 +464,15 @@ class FaAttn:
         self._sync_rows(j, r0, r1)
         v = self.runs[half][1 if windowed else 0]
         bos = (self.bos[0], self.kv_bos[j], self.bos[1])
+        if self.ec is not None:
+            from air_examples.llms.shared.builders.flash_attn_bfp16 import (
+                runtime_args,
+            )
+
+            f, ec = elf_name(v), self.ec
+            scalars = runtime_args(r0 // 256, v[1], v[2]) if v[0] == "rt" else []
+            ec.use(ec.device[f], bos)
+            return ec.run_now(f"run_{f}", bos, scalars), time.perf_counter(), r0, r1
         if v[0] == "rt":
             r = self.ctx[v].run(r0 // 256, bos)
         else:

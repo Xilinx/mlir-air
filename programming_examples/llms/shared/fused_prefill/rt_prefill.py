@@ -72,6 +72,7 @@ def build(build_dir, desc, j=4):
     build_dir = Path(build_dir)
     jobs = [("gemm", (build_dir / "gemm", m, sp.kinds)) for m in desc.gms]
     jobs += [("fa", (build_dir / "fa", desc, *v)) for v in sp.attn]
+    jobs += [("elf", (build_dir / f"elf_m{m}", desc, m)) for m in desc.gms]
     with ProcessPoolExecutor(j) as ex:
         for path in ex.map(_build, jobs):
             print("built", path, flush=True)
@@ -99,14 +100,57 @@ def bench(pf, prompt, lengths, repeat):
 
 def _build(job):
     kind, args = job
-    return (FA.build if kind == "fa" else G.build)(*args)
+    return {"fa": FA.build, "gemm": G.build, "elf": build_elf}[kind](*args)
+
+
+def elf_kernels(desc):
+    """The attention kernels of each half size gm: {gm: [kernel's tuples]},
+    those of every prompt's halves of gm rows (rt_attn.variants' fixed ones)
+    and the run-time builds of the continuations' halves that fit gm."""
+    out = {m: [] for m in desc.gms}
+    for n in range(FA.STEP, FA.padded(desc.max_len) + 1, FA.STEP):
+        for r0, r1 in FA.blocks(desc, n):
+            gm = FA.half_rows(desc, r1 - r0)
+            for v in (v for half in FA.runs(desc, r0, r1, gm) for v in half):
+                if v not in out[gm]:
+                    out[gm].append(v)
+    for v in FA.variants(desc):
+        if v[0] == "rt":
+            for m in desc.gms:
+                if v[1] * 256 <= m and v not in out[m]:
+                    out[m].append(v)
+    return out
+
+
+def build_elf(out_dir, desc, m):
+    """The prefill's kernels for halves of m rows in one full ELF, out_dir:
+    the GEMMs (rt_gemm.elf_texts) and the attention kernels (elf_kernels'),
+    each kernel's device kept configured between its dispatches
+    (elf_ctx.ElfCtx runs it)."""
+    from .build import build_elf as link
+
+    sp = spec(desc)
+    out = Path(out_dir)
+    split = {"gu": sp.gu_split}
+    ops = {kind: (K, N, split.get(op, 1)) for op, (kind, K, N) in sp.rt.items()}
+    gemm, gobj = G.elf_texts(out / "gemm", m, sp.kinds, ops)
+    attn, aobj = FA.elf_texts(out / "fa", desc, elf_kernels(desc)[m])
+    link(
+        out,
+        gemm + attn,
+        [gobj, *aobj],
+        {"omit_pingpong": "L2"},
+    )
+    return out / "prefill.elf"
 
 
 class RtPrefill:
     """The GEMMs (BUILD_DIR/gemm/gemm_m<GM>.xclbin, rt_gemm.RtGemm) and the
     attention (BUILD_DIR/fa, rt_attn.FaAttn) of a model's RtDesc."""
 
-    def __init__(self, build_dir, desc, host_src=None, layers=None, threads=16):
+    def __init__(
+        self, build_dir, desc, host_src=None, layers=None, threads=16, idle=False
+    ):
         build_dir = Path(build_dir)
         self.desc, self.sp = desc, spec(desc)
         self.max_len = desc.max_len
@@ -118,9 +162,23 @@ class RtPrefill:
             H.build(str(build_dir / "host"), threads)
             H.load(str(build_dir / "host"))
         self.layers = list(range(desc.layers)) if layers is None else list(layers)
-        self.fa = FA.FaAttn(build_dir / "fa", desc, len(self.layers))
+        # One full ELF per half size (build_elf), when built: a layer's GEMMs
+        # and attention on one hw context, switching devices between them.
+        # idle: the hw contexts close after every prefill (a prefill wrapped
+        # around this one runs the prompts on kernels of its own). Reopened
+        # for every call, an ELF's many kernels cost more than it saves, so
+        # such a prefill keeps the GEMM and attention contexts apart.
+        elf = {m: build_dir / f"elf_m{m}" for m in desc.gms}
+        if not idle and all((d / "elf.json").exists() for d in elf.values()):
+            from .elf_ctx import ElfCtx
+
+            dev = G.xrt.device(0)
+            self.elf = {m: ElfCtx(dev, d) for m, d in elf.items()}
+        else:
+            self.elf = None
+        self.fa = FA.FaAttn(build_dir / "fa", desc, len(self.layers), self.elf)
         self.lib = host_lib(build_dir, host_src)
-        self.ctxs = ctx = {
+        self.ctxs = ctx = self.elf or {
             m: G.gemm_ctx(build_dir / "gemm" / f"gemm_m{m}.xclbin") for m in desc.gms
         }
         self.suspended = False
@@ -261,8 +319,13 @@ class RtPrefill:
         self.valid = start  # until this prefill's rows are in
         x = np.ascontiguousarray(self.embed(ids[start:]), np.float32)
         self.x0 = start  # the position of x's first row
-        for r0, r1 in FA.blocks(self.desc, n, start):
-            self._run(x, r0, r1)
+        try:
+            for r0, r1 in FA.blocks(self.desc, n, start):
+                self._run(x, r0, r1)
+        finally:
+            # nothing resident while the context idles (elf_ctx)
+            for ec in (self.elf or {}).values():
+                ec.park()
         self.n = n
         self.ids, self.valid = ids, n
         return x[past - start :]
@@ -304,6 +367,10 @@ class RtPrefill:
         # are the block's
         gm = FA.half_rows(self.desc, b1 - b0 // 256 * 256)
         hv = FA.halves(b0, b1, gm)
+        # one ELF's context open at a time
+        for m, ec in (self.elf or {}).items():
+            if m != gm:
+                ec.close()
         # a continuation's blocks (from a row past 0) on the attention's
         # run-time builds; a prompt's from its first row on its fixed kernels
         self.fa.prepare(b0, b1, gm, rt=self.x0 > 0)

@@ -78,6 +78,19 @@ AIE::DMAStartOp findReceiver(AIE::DeviceOp device, AIE::TileOp tile,
   return count == 1 ? found : AIE::DMAStartOp();
 }
 
+// Whether the host programs `tile`'s S2MM `channel`: a host chain (see
+// air-to-aie), whose BDs the runtime sequence writes as a task, so no
+// aie.dma_start of the tile's DMA program names the channel.
+bool hostProgrammed(AIE::DeviceOp device, AIE::TileOp tile, int channel) {
+  bool found = false;
+  device.walk([&](AIEX::DMAConfigureTaskOp task) {
+    found |= task.getTile() == tile.getResult() &&
+             task.getDirection() == AIE::DMAChannelDir::S2MM &&
+             static_cast<int>(task.getChannel()) == channel;
+  });
+  return found;
+}
+
 // The shim inputs of one MM2S channel: its allocations and the circuits or
 // the packet flows out of it.
 struct ShimChannel {
@@ -273,7 +286,10 @@ routeShimInputs(AIE::DeviceOp device,
           if (!receivers.count(d))
             receivers[d] =
                 findReceiver(device, cast<AIE::TileOp>(d.first), d.second);
-          ok &= bool(receivers[d]);
+          // (a host chain's channel keeps its index: its route endpoint is
+          // pinned to it, with no aie.dma_start to name it)
+          ok &= bool(receivers[d]) ||
+                hostProgrammed(device, cast<AIE::TileOp>(d.first), d.second);
         }
       if (!ok)
         drop.push_back(key);
@@ -329,20 +345,30 @@ routeShimInputs(AIE::DeviceOp device,
               ctx, "air_shim_rx_" + std::to_string(tile.colIndex()) + "_" +
                        std::to_string(tile.rowIndex()) + "_" +
                        std::to_string(d.second));
-          receivers[d].setChannelAttr(FlatSymbolRefAttr::get(rxName));
+          if (receivers[d])
+            receivers[d].setChannelAttr(FlatSymbolRefAttr::get(rxName));
           AIE::RouteEndpointOp::create(
               builder, tile.getLoc(), rxName, tile.getResult(), dma,
               pin(d.second), AIE::PacketInfoAttr(), StringAttr(), ArrayAttr());
         }
         dests.push_back(FlatSymbolRefAttr::get(rxName));
-        // A receiving BD that filters on the old id follows it.
-        if (r.id && *r.id != r.newId)
+        // A receiving BD that filters on the old id follows it, in the
+        // tile's DMA program or in a host chain's task on the channel.
+        if (r.id && *r.id != r.newId) {
+          auto follow = [&](AIE::DMABDOp bd) {
+            auto old = bd.getPacketAttr();
+            if (old && old.getPktId() == r.id)
+              bd.setPacketAttr(packet);
+          };
           for (Operation *program : receivingPrograms(device, tile))
-            program->walk([&](AIE::DMABDOp bd) {
-              auto old = bd.getPacketAttr();
-              if (old && old.getPktId() == r.id)
-                bd.setPacketAttr(packet);
-            });
+            program->walk(follow);
+          device.walk([&](AIEX::DMAConfigureTaskOp task) {
+            if (task.getTile() == tile.getResult() &&
+                task.getDirection() == AIE::DMAChannelDir::S2MM &&
+                static_cast<int>(task.getChannel()) == d.second)
+              task.walk(follow);
+          });
+        }
       }
       AIE::RouteOp::create(builder, r.alloc.getLoc(),
                            builder.getArrayAttr({FlatSymbolRefAttr::get(name)}),
