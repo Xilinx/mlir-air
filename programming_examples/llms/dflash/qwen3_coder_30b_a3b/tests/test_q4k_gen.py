@@ -41,8 +41,11 @@ class Q4kGenTests(unittest.TestCase):
     def test_rounding_mode(self):
         # the functions the C++ set it in set it; q8_b8_block and q4k_tiles round as it stands
         text = {f: K.emit({}, False, (f,)) for f in K.FUNCS}
-        for f in K.FUNCS:
-            self.assertEqual("crrnd" in text[f], f != "q4k_tiles", f)
+        text.update({f: K.q8_emit({}, False, (f,)) for f in K.Q8_FUNCS})
+        for f in text:
+            self.assertEqual(
+                "crrnd" in text[f], f not in ("q4k_tiles", "q8_b8_block"), f
+            )
 
 
 if __name__ == "__main__":

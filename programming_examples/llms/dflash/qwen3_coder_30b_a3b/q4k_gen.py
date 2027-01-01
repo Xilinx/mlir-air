@@ -507,24 +507,26 @@ def emit(grow, probe, names=FUNCS):
     )
 
 
+def q8_emit(grow, probe, names=Q8_FUNCS):
+    return "".join(
+        Q.function(
+            f,
+            q8_items_of(f),
+            args=Q8_ARGS,
+            key=KEY,
+            rnd=f != "q8_b8_block",
+            grow=grow.get(f, set()),
+            probe=probe,
+        )
+        for f in names
+    )
+
+
 def kernel_object(directory, name="q4k_b8", funcs=None):
     """Writes directory/<name>.o (needs Peano) and returns its path: q4k_b8 or q8_b8."""
     if name == "q8_b8":
         return Q.assemble(
-            directory,
-            name,
-            lambda grow, probe: "".join(
-                Q.function(
-                    f,
-                    q8_items_of(f),
-                    args=Q8_ARGS,
-                    key=KEY,
-                    rnd=f != "q8_b8_block",
-                    grow=grow.get(f, set()),
-                    probe=probe,
-                )
-                for f in funcs or Q8_FUNCS
-            ),
+            directory, name, lambda g, p: q8_emit(g, p, funcs or Q8_FUNCS)
         )
     return Q.assemble(
         directory, name, lambda grow, probe: emit(grow, probe, funcs or FUNCS)
