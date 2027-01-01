@@ -16,11 +16,12 @@ import time
 from pathlib import Path
 
 import numpy as np
+import torch
 from ml_dtypes import bfloat16
 
 from ..fused_prefill import device as D
 from ..fused_prefill import hostops as H
-from ..fused_prefill.engine import TO, Engine, built_max_len, check_prompt
+from ..fused_prefill.engine import TO, Engine, built_max_len, check_prompt, resume_from
 from ..fused_prefill.packing import row_groups
 from .experts import Experts, prefill_elf
 
@@ -38,7 +39,7 @@ class MoEPrefill(Engine):
     expert slots a layer holds), and gives layer_experts(L) (a layer's expert
     slots as the decode's WE holds them), router(L) (the router's entries of
     the layer's parameters) and route(p, h) (the rows' expert slots and
-    weights, numpy [n, slots a row])."""
+    weights, numpy [n, slots a row]; row_gemm gives its router products)."""
 
     def __init__(self, build_dir, w, layers=None, we=None):
         W, S = self.W, self.S
@@ -81,6 +82,8 @@ class MoEPrefill(Engine):
         self.cs = np.ascontiguousarray(np.cos(ang), np.float32)
         self.sn = np.ascontiguousarray(np.sin(ang), np.float32)
         self.times = {}
+        # the last prompt, and its rows whose K and V the layers' records hold
+        self.ids, self.valid = [], 0
         self._load(we)
         # nothing resident while the context idles (elf_ctx)
         self.elf.park()
@@ -147,22 +150,36 @@ class MoEPrefill(Engine):
     def _t(self, k, t0):
         self.times[k] = self.times.get(k, 0.0) + time.perf_counter() - t0
 
-    def prefill(self, ids):
-        """The prompt's hidden states after the last layer, float32 [n, D]."""
+    def prefill(self, ids, past=0):
+        """The prompt's hidden states after the last layer, float32 [len(ids)
+        - past, D]: those of its rows past on. past: the rows an earlier
+        prefill of the same first rows left in the layers' K | V records,
+        which this one continues. It takes the rows the last prefill left
+        that ids still begins with, and runs from the 128-row chunk those end
+        in, its earlier rows again, so every chunk runs as in a prefill of
+        the whole prompt. A continuation runs every layer's attention on the
+        chunks."""
         try:
-            return self._prefill(ids)
+            return self._prefill(ids, past)
         finally:
             self.elf.park()  # nothing resident while the context idles (elf_ctx)
 
-    def _prefill(self, ids):
+    def _prefill(self, ids, past):
         self.resume()
         ids = [int(t) for t in np.asarray(ids).reshape(-1)]
         n = len(ids)
-        check_prompt(n, 0, self.max_len)
-        x = np.ascontiguousarray(self.w.embed(ids), np.float32)
-        chunks = self.chunk_rows(n)
-        self.kv = {}
-        whole = self.attn_o.bucket(n) is not None
+        check_prompt(n, past, self.max_len)
+        start = resume_from(self.ids, self.valid, ids, past, D.M)
+        self.valid = start  # until this prefill's rows are in
+        x = np.ascontiguousarray(self.w.embed(ids[start:]), np.float32)
+        self.x0 = start  # the row of x's first row
+        chunks = self.chunk_rows(n, start)
+        keep = start // D.M
+        self.kv = {
+            j: (self.kv[j][0][:keep], self.kv[j][1][:keep]) if keep else ([], [])
+            for j in range(len(self.layers))
+        }
+        whole = not past and self.attn_o.bucket(n) is not None
         for j in range(len(self.layers)):
             if whole:  # the attention half over the whole prompt in one dispatch
                 t0 = time.perf_counter()
@@ -173,7 +190,9 @@ class MoEPrefill(Engine):
             else:
                 self._moe(j, x, self._attn_all(j, x, chunks), chunks)
         self.n = n
-        return x
+        # attn_o leaves the layers' records as they were
+        self.ids, self.valid = ids, 0 if whole else n
+        return x[past - start :]
 
     def kv_rows(self):
         """Per layer (K, V) [n, NKV * DH]: K normed and roped, V raw; one
@@ -185,34 +204,36 @@ class MoEPrefill(Engine):
                 yield np.concatenate(self.kv[j][0]), np.concatenate(self.kv[j][1])
 
     def _attn_all(self, j, x, chunks):
-        S = self.S
+        """Chunk r0 // M of the prompt is the one chunk_rows gave rows [r0, r0
+        + t) in a prefill of the whole prompt: the same buffers and pairs."""
+        S, x0 = self.S, self.x0
         kvb = self.kvb[j]
         t0 = time.perf_counter()
-        for c, (r0, t) in enumerate(chunks):
-            a = self.a_chunk(S.D_MODEL, c)
-            H.rms_tile(x[r0 : r0 + t], self.p[j]["n1"], self.W.EPS, a[1], D.TM, D.TK)
+        for r0, t in chunks:
+            a = self.a_chunk(S.D_MODEL, r0 // D.M)
+            xc = x[r0 - x0 : r0 - x0 + t]
+            H.rms_tile(xc, self.p[j]["n1"], self.W.EPS, a[1], D.TM, D.TK)
             a[0].sync(TO)
         self._t("host", t0)
-        pq = [self.gemm_start(f"{j}.qkv", c) for c in range(len(chunks))]
+        pq = [self.gemm_start(f"{j}.qkv", r0 // D.M) for r0, _ in chunks]
         att = []
-        self.kv[j] = ([], [])
-        for c, (r0, t) in enumerate(chunks):
-            qkv = self.gemm_wait(pq[c], t)
+        for i, (r0, t) in enumerate(chunks):
+            qkv = self.gemm_wait(pq[i], t)
             t0 = time.perf_counter()
-            self._qk_post(j, kvb, c, r0, t, qkv)
+            self._qk_post(j, kvb, r0 // D.M, r0, t, qkv)
             self._t("attn_pre", t0)
-            att.append(self.attn_start(kvb, c, r0, t))
+            att.append(self.attn_start(kvb, r0 // D.M, r0, t))
         pend = []
-        for c, (r0, t) in enumerate(chunks):
-            parts = self.attn_wait(att[c])
+        for i, (r0, t) in enumerate(chunks):
+            parts = self.attn_wait(att[i])
             t0 = time.perf_counter()
-            a = self.a_chunk(S.DQ, c)
+            a = self.a_chunk(S.DQ, r0 // D.M)
             h0 = 0
             for p in parts:
                 self.o_read(p, t, h0, S.DQ, a[1])
                 h0 += p["hg"]
             a[0].sync(TO)
-            pend.append(self.gemm_start(f"{j}.o", c))
+            pend.append(self.gemm_start(f"{j}.o", r0 // D.M))
             self._t("attn_post", t0)
         return pend
 
@@ -264,10 +285,11 @@ class MoEPrefill(Engine):
     def _moe(self, j, x, pend, chunks):
         """The attention's residual add (of pend's o GEMMs; none when it is done), then the MoE, in place on x."""
         eps = self.W.EPS
-        for c, (r0, t) in enumerate(chunks if pend else []):
-            o = self.gemm_wait(pend[c], t)
+        for i, (r0, t) in enumerate(chunks if pend else []):
+            o = self.gemm_wait(pend[i], t)
             t0 = time.perf_counter()
-            H.add_rms_tile(x[r0 : r0 + t], o, t, None, eps, None, None, D.TM, D.TK)
+            xc = x[r0 - self.x0 : r0 - self.x0 + t]
+            H.add_rms_tile(xc, o, t, None, eps, None, None, D.TM, D.TK)
             self._t("host", t0)
         t0 = time.perf_counter()
         if self.stream:
@@ -281,6 +303,18 @@ class MoEPrefill(Engine):
         top_i, top_v = self.route(p, h)
         self._t("router", t0)
         x += self._experts(j, h, top_i, top_v)
+
+    def row_gemm(self, h, w):
+        """h @ w (torch) for h's rows from x0 on, each row's product the one a
+        prefill of the whole prompt has: the whole 128-row chunks in one
+        product, a last partial chunk in another. A BLAS product's row can
+        depend on the rows beside it (a product of a few rows takes another
+        kernel)."""
+        t = torch.from_numpy(h)
+        full = len(h) // D.M * D.M
+        if full in (0, len(h)):
+            return t @ w
+        return torch.cat([t[:full] @ w, t[full:] @ w])
 
     def _experts(self, j, h, top_i, top_v):
         """The routed experts' weighted sum of h [n, D], on the experts device."""

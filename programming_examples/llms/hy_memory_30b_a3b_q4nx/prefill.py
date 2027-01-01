@@ -89,7 +89,7 @@ class HyPrefill(MoEPrefill):
         else:
             # transformers' HYV3TopKRouter: float32 sigmoid scores, the top
             # k by score + bias, their unbiased scores renormalized and scaled
-            s = torch.sigmoid(torch.from_numpy(h) @ p["router"])
+            s = torch.sigmoid(self.row_gemm(h, p["router"]))
             _, ti = torch.topk(s + p["bias"], W.TOP_K, -1)
             tv = s.gather(1, ti)
             tv = tv / (tv.sum(-1, keepdim=True) + 1e-20) * W.ROUTER_SCALE
