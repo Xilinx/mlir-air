@@ -2171,6 +2171,55 @@ def dr_items_of(f):
     }[f]()
 
 
+# ---------------------------------------------------------------- the drafters' LM head cores (draft_head.o)
+
+HW = {
+    "XP": 0,
+    "WP": 1,
+    "K2": 8,
+}  # cnt words of drafter_npu_head.py's program; K2: the bounds from
+HD_K = (9, 22, 23)
+HD_NJ = 22  # accumulators, a chunk's row blocks
+
+
+def hd_init_items():
+    """hd_init(cnt): cnt cleared, then the loop bounds"""
+    ops = [k("r1", 0), P.vbcst32("x0", "r1"), sm_gen.vst_x("x0", "p0", 0)]
+    ops += [k("m0", 4 * HW["K2"]), P.mov_p("p1", "p0"), P.padd_m("p1", "m0")]
+    for i, v in enumerate(HD_K):
+        ops += [k("r%d" % (2 + i), v), P.st_p("r%d" % (2 + i), "p1")]
+    return schedule(ops)
+
+
+HD_ARGS = {
+    "hd_init": (1, [], 0),
+    "hd_zero": (1, [], 0),
+    "hd_x": (3, [], 0),
+    "hd_blk": (4, [], 0),
+    "hd_flush": (2, [], 0),
+    "hd_copy": (2, [], 0),
+}
+HD_FUNCS = tuple(HD_ARGS)
+HD_TAIL = {
+    "hd_x": "hd_copy",
+    "hd_blk": "q41_b8_block",
+    "hd_flush": "q41_b8_flush",
+}
+
+
+def hd_items_of(f):
+    return {
+        "hd_init": hd_init_items,
+        "hd_zero": lambda: [*schedule([k("r0", HD_NJ)]), *zero_loop("hz", "p0", "r0")],
+        "hd_x": lambda: schedule(flip("p2", HW["XP"], "r1", "r2", "dj0")),
+        "hd_blk": lambda: schedule(
+            flip("p3", HW["WP"], "r4", "r5", "dj0") + kb_ptr("p2", "r0", "r3", "m0")
+        ),
+        "hd_flush": ar_qflush_items,
+        "hd_copy": lambda: copy_loop("cp", "p0", "p1", CH),
+    }[f]()
+
+
 def tiles_model(pc):
     hs, ls = [], []
     for kt in range(16):
@@ -2734,7 +2783,7 @@ def sim_div2880(ms):
     return bad
 
 
-# the array cores: layers24_array.cc's functions, literally, on byte buffers
+# the array cores' functions as numpy on byte buffers, line for line the C++ they replace
 
 AR_BUFS = {
     "x": CH,
@@ -3143,7 +3192,7 @@ def sim_array_all(seed=0):
     return bad
 
 
-# the drafter's array cores: draft_array.cc's functions, literally
+# the drafter's array cores' functions, the same way
 
 DR_BUFS = dict(AR_BUFS, st=DR_ST_SUM + NRG_DN * 1024)
 DR_USE = {
@@ -3292,9 +3341,77 @@ def sim_draft_all(seed=0):
     return bad
 
 
+# the drafters' LM head cores' functions, the same way
+
+HD_BUFS = dict(AR_BUFS, st=HD_NJ * 1024, cnt=64)
+HD_USE = {
+    "hd_init": "cnt",
+    "hd_zero": "st",
+    "hd_x": "x xc cnt",
+    "hd_blk": "xc w st cnt",
+    "hd_flush": "st yb",
+}
+
+
+def hd_model(f, b, sc=()):
+    cnt, acc = b["cnt"].view(np.int32), b["st"].view(np.float32)
+    if f == "hd_init":
+        cnt[:] = 0
+        cnt[HW["K2"] : HW["K2"] + len(HD_K)] = HD_K
+    elif f == "hd_zero":
+        acc[:] = 0
+    elif f == "hd_x":
+        b["xc"][:] = b["x"]
+        cnt[HW["XP"]] ^= 1
+    elif f == "hd_blk":
+        a = acc[256 * sc[0] : 256 * sc[0] + 256]
+        a[:] = Q.model(b["w"][None], b["xc"][None], a)
+        cnt[HW["WP"]] ^= 1
+    elif f == "hd_flush":
+        b["yb"].view(np.float32)[:] = ar_flush_model(
+            acc[256 * sc[0] : 256 * sc[0] + 256]
+        )
+
+
+def hd_inputs(rng, f, words=None):
+    b = ar_inputs(rng, "ar_qblk")
+    b["st"] = b["st"][: HD_BUFS["st"]].copy()
+    cnt = rng.integers(0, 2, 16).astype(np.int32)
+    for n, v in (words or {}).items():
+        cnt[HW[n]] = v
+    b["cnt"] = cnt.view(np.uint8).copy()
+    return b
+
+
+HD_CASES = [
+    ("hd_init", (), {}),
+    ("hd_zero", (), {}),
+    ("hd_x", (), {}),
+    ("hd_blk", (0,), {}),
+    ("hd_blk", (21,), {}),
+    ("hd_flush", (0,), {}),
+    ("hd_flush", (21,), {}),
+]
+
+
+def sim_head_all(seed=0):
+    bad = []
+    rng = np.random.default_rng(seed)
+    for f, sc, w in [c for c in HD_CASES for _ in range(2)]:
+        b = hd_inputs(rng, f, w)
+        want = {n: v.copy() for n, v in b.items()}
+        hd_model(f, want, sc)
+        got = sim_array(f, b, sc, "head")
+        diff = [n for n in HD_BUFS if not np.array_equal(got[n], want[n])]
+        if diff:
+            bad.append((f, sc, w, diff))
+    return bad
+
+
 CORES = {
     "array": (lambda f: ar_items_of(f), AR_ARGS, AR_TAIL, AR_USE, AR_BUFS),
     "draft": (lambda f: dr_items_of(f), DR_ARGS, DR_TAIL, DR_USE, DR_BUFS),
+    "head": (lambda f: hd_items_of(f), HD_ARGS, HD_TAIL, HD_USE, HD_BUFS),
 }
 
 
@@ -3449,6 +3566,21 @@ def kernel_object(directory, name="layers24_plan", funcs=PLAN_FUNCS):
                     key=KEY,
                     rnd=f in DR_RND,
                     tail=DR_TAIL.get(f),
+                    grow=grow.get(f, set()),
+                    probe=probe,
+                )
+                for f in funcs
+            )
+            return text + Q.emit(grow, probe, ("q41_b8_flush", "q41_b8_block"))
+        if name == "draft_head":
+            text = "".join(
+                Q.function(
+                    f,
+                    hd_items_of(f),
+                    args=HD_ARGS,
+                    key=KEY,
+                    rnd=False,
+                    tail=HD_TAIL.get(f),
                     grow=grow.get(f, set()),
                     probe=probe,
                 )

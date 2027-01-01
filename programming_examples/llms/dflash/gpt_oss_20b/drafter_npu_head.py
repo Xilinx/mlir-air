@@ -18,8 +18,6 @@ gather in the memtile and leave on the column's shim S2MM.
 
 import argparse
 import json
-import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -54,27 +52,9 @@ XP, WP, K9, K22, K23 = 0, 1, 8, 9, 10
 
 
 def compile_kernel():
-    peano = os.environ["PEANO_INSTALL_DIR"]
-    inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    subprocess.run(
-        [
-            f"{peano}/bin/clang++",
-            "-O2",
-            "-std=c++20",
-            "--target=aie2p-none-unknown-elf",
-            "-DNDEBUG",
-            "-D__AIE_API_AIE_ADF_HPP__",
-            "-Wno-deprecated-declarations",
-            "-Wno-unused-function",
-            f"-I{inc}",
-            f"-I{HERE / 'kernels'}",
-            "-c",
-            str(HERE / "kernels" / "draft_head.cc"),
-            "-o",
-            "draft_head.o",
-        ],
-        check=True,
-    )
+    import layers24_gen
+
+    layers24_gen.kernel_object(".", "draft_head", layers24_gen.HD_FUNCS)
 
 
 def build_module():
