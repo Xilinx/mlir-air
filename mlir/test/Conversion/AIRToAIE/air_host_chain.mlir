@@ -128,9 +128,9 @@ module {
 
 // -----
 
-// The same two transfers per trip, now at run-time offsets from their own
-// issues (air.host_chain_offset): the offsets may differ at run time, so each
-// keeps a BD of its own; the reads out (no offset) still fold.
+// The same two transfers per trip, now at two run-time offsets from their
+// own issues: a BD has one address, so each keeps a BD of its own; the reads
+// out (no offset) still fold.
 
 // CHECK-LABEL: aie.device(npu2) @seg_off
 // CHECK: aie.runtime_sequence @__air_issue_templates()
@@ -152,18 +152,19 @@ module {
         %c0_3 = arith.constant 0 : index
         %7 = air.wait_all async
         %8 = arith.index_cast %arg10 : i32 to index
+        %16 = arith.addi %8, %c1_1 : index
         air.channel.issue @KvIn3[] offset(%8 : index) length(%8) {air.host_chain, air.length_bound = 8 : i64, issue_id = 3 : i64}
         air.channel.issue @KvOut3[] length(%8) {air.host_chain, air.length_bound = 8 : i64, issue_id = 4 : i64}
-        air.channel.issue @KvIn3[] offset(%8 : index) length(%8) {air.host_chain, air.length_bound = 8 : i64, issue_id = 5 : i64}
+        air.channel.issue @KvIn3[] offset(%16 : index) length(%8) {air.host_chain, air.length_bound = 8 : i64, issue_id = 5 : i64}
         air.channel.issue @KvOut3[] length(%8) {air.host_chain, air.length_bound = 8 : i64, issue_id = 6 : i64}
         %async_token, %results = air.execute -> (memref<8x256xi32, 1 : i32>) {
           %alloc = memref.alloc() : memref<8x256xi32, 1 : i32>
           air.execute_terminator %alloc : memref<8x256xi32, 1 : i32>
         }
         %9 = scf.for %arg11 = %c0_3 to %c2_2 step %c1_1 iter_args(%arg12 = %async_token) -> (!air.async.token) {
-          %11 = air.channel.get async [%arg12] @KvIn3[] (%results[] [] []) {air.host_chain = 3 : i64, air.host_chain_offset, id = 2 : i32} : (memref<8x256xi32, 1 : i32>)
+          %11 = air.channel.get async [%arg12] @KvIn3[] (%results[] [] []) {air.host_chain = 3 : i64, id = 2 : i32} : (memref<8x256xi32, 1 : i32>)
           %12 = air.channel.put async [%11] @KvOut3[] (%results[] [] []) {air.host_chain = 4 : i64, id = 3 : i32} : (memref<8x256xi32, 1 : i32>)
-          %13 = air.channel.get async [%12] @KvIn3[] (%results[] [] []) {air.host_chain = 5 : i64, air.host_chain_offset, id = 4 : i32} : (memref<8x256xi32, 1 : i32>)
+          %13 = air.channel.get async [%12] @KvIn3[] (%results[] [] []) {air.host_chain = 5 : i64, id = 4 : i32} : (memref<8x256xi32, 1 : i32>)
           %14 = air.channel.put async [%13] @KvOut3[] (%results[] [] []) {air.host_chain = 6 : i64, id = 5 : i32} : (memref<8x256xi32, 1 : i32>)
           scf.yield %14 : !air.async.token
         }

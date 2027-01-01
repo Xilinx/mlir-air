@@ -2719,12 +2719,11 @@ static void renumberHostChains(Operation *root,
       if (it != ids.end())
         issue.setIssueIdAttr(
             IntegerAttr::get(issue.getIssueIdAttr().getType(), it->second));
-    } else {
-      // (a transfer's issue, and the issue its length mark names)
-      for (StringRef name : {"air.host_chain", "air.host_chain_length"})
-        if (auto h = op->getAttrOfType<IntegerAttr>(name))
-          if (auto it = ids.find(h.getInt()); it != ids.end())
-            op->setAttr(name, IntegerAttr::get(h.getType(), it->second));
+    } else if (auto h = op->getAttrOfType<IntegerAttr>("air.host_chain")) {
+      auto it = ids.find(h.getInt());
+      if (it != ids.end())
+        op->setAttr("air.host_chain",
+                    IntegerAttr::get(h.getType(), it->second));
     }
   });
 }
@@ -2900,40 +2899,12 @@ static void narrowCoreCopyToSlice(AIE::CoreOp core, Operation *alloc,
   }
 }
 
-// Marks each host-chain transfer with the first issue of its segment whose
-// run-time length is its own issue's (air.host_chain_length): transfers of
-// two issues share a BD only when the mark is the same
-// (memcpyIMappedToEquivalentBDs). The lengths are compared here, before the
-// segment is cloned into its device, where its arguments are poison.
-static void markHostChainLengths(ModuleOp module) {
-  module.walk([](air::SegmentOp seg) {
-    DenseMap<Value, int64_t> first;
-    DenseMap<int64_t, int64_t> markOf;
-    seg.walk([&](air::ChannelIssueOp issue) {
-      if (!issue->hasAttr("air.host_chain") || !issue.getLength())
-        return;
-      int64_t id = issue.getIssueId();
-      markOf[id] = first.try_emplace(air::peelValueCasts(issue.getLength()), id)
-                       .first->second;
-    });
-    seg.walk([&](Operation *op) {
-      auto h = op->getAttrOfType<IntegerAttr>("air.host_chain");
-      if (!h)
-        return;
-      if (auto it = markOf.find(h.getInt()); it != markOf.end())
-        op->setAttr("air.host_chain_length",
-                    IntegerAttr::get(h.getType(), it->second));
-    });
-  });
-}
-
 LogicalResult createAIEModulesAndOutlineCores(
     ModuleOp module,
     std::vector<std::tuple<AIE::DeviceOp, air::HerdOp,
                            AIRToAIEConversionOptions>> &aie_modules,
     AIRToAIEConversionOptions &options) {
 
-  markHostChainLengths(module);
   SmallVector<air::SegmentOp> segments;
   SmallVector<air::HerdOp> herds;
   module.walk([&](air::SegmentOp s) { segments.push_back(s); });

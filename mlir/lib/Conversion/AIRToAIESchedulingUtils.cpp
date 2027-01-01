@@ -277,30 +277,75 @@ static std::optional<std::pair<int64_t, int64_t>> fillCountsOf(Operation *op) {
   return it->second;
 }
 
+// The segment that numbered the host chain of `op`: the segment around it,
+// or for an op cloned into a device, the segment named as the device (less
+// its unroll suffix). Its issues still hold their run-time lengths; in the
+// device the segment's arguments are poison. Segments of one name in several
+// funcs number their host chains alike (air-to-aie renumbers them to one
+// body), so any of them will do.
+static air::SegmentOp hostChainSegment(Operation *op) {
+  if (auto seg = op->getParentOfType<air::SegmentOp>())
+    return seg;
+  auto dev = op->getParentOfType<AIE::DeviceOp>();
+  auto module = dev ? dev->getParentOfType<ModuleOp>() : ModuleOp();
+  if (!module)
+    return {};
+  std::string name = dev.getSymName().str();
+  auto ux = dev->getAttrOfType<IntegerAttr>("segment_unroll_x");
+  auto uy = dev->getAttrOfType<IntegerAttr>("segment_unroll_y");
+  if (ux && uy) {
+    std::string suffix =
+        "_" + std::to_string(ux.getInt()) + "_" + std::to_string(uy.getInt());
+    if (StringRef(name).ends_with(suffix))
+      name.resize(name.size() - suffix.size());
+  }
+  air::SegmentOp found;
+  module.walk([&](air::SegmentOp seg) {
+    if (seg.getSymName() != name)
+      return WalkResult::advance();
+    found = seg;
+    return WalkResult::interrupt();
+  });
+  return found;
+}
+
+// Whether host-chain transfers `a` and `b` can share a BD, which has one
+// length and one address: true when they are not both in a host chain or
+// come from one issue, else when their issues' run-time lengths are one value
+// and so are their run-time offsets (or neither has one). False when the
+// issues cannot be found.
+static bool sameHostChainIssue(Operation *a, Operation *b) {
+  auto idA = a->getAttrOfType<IntegerAttr>("air.host_chain");
+  auto idB = b->getAttrOfType<IntegerAttr>("air.host_chain");
+  if (!idA || !idB || idA == idB)
+    return true;
+  air::SegmentOp seg = hostChainSegment(a);
+  if (!seg)
+    return false;
+  air::ChannelIssueOp issueA, issueB;
+  seg.walk([&](air::ChannelIssueOp issue) {
+    if (issue.getIssueId() == static_cast<uint64_t>(idA.getInt()))
+      issueA = issue;
+    else if (issue.getIssueId() == static_cast<uint64_t>(idB.getInt()))
+      issueB = issue;
+  });
+  auto same = [](Value x, Value y) {
+    return bool(x) == bool(y) &&
+           (!x || air::peelValueCasts(x) == air::peelValueCasts(y));
+  };
+  return issueA && issueB && same(issueA.getLength(), issueB.getLength()) &&
+         same(issueA.getOffset(), issueB.getOffset());
+}
+
 bool air::memcpyIMappedToEquivalentBDs(Operation *opA, Operation *opB) {
   // Two fills read different numbers of times take different lock counts, so
   // they cannot share a BD.
   if (opA != opB && fillCountsOf(opA) != fillCountsOf(opB))
     return false;
-  // Host-chain transfers with a run-time offset share a BD only when they
-  // come from the same issue: two offsets that look alike statically can
-  // differ at run time.
-  if (opA && opB && opA != opB &&
-      (opA->hasAttr("air.host_chain_offset") ||
-       opB->hasAttr("air.host_chain_offset")) &&
-      opA->getAttr("air.host_chain") != opB->getAttr("air.host_chain"))
-    return false;
-  // A BD moves one length, so host-chain transfers of two issues share one
-  // only when the issues' run-time lengths are one value: the same
-  // air.host_chain_length (air-to-aie marks it).
-  if (opA && opB && opA != opB &&
-      opA->getAttr("air.host_chain") != opB->getAttr("air.host_chain") &&
-      opA->getAttr("air.host_chain_length") !=
-          opB->getAttr("air.host_chain_length"))
-    return false;
   if (auto chanA = dyn_cast_if_present<air::ChannelInterface>(opA))
     if (auto chanB = dyn_cast_if_present<air::ChannelInterface>(opB))
-      return chansMappedToEquivalentBDs(chanA, chanB);
+      return chansMappedToEquivalentBDs(chanA, chanB) &&
+             sameHostChainIssue(opA, opB);
   if (auto dmaA = dyn_cast_if_present<air::DmaMemcpyNdOp>(opA))
     if (auto dmaB = dyn_cast_if_present<air::DmaMemcpyNdOp>(opB))
       return dmasMappedToEquivalentBDs(dmaA, dmaB);

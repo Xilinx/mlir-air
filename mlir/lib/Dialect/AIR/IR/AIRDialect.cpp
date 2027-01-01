@@ -130,9 +130,6 @@ void air::copyChannelSteeringAttrs(Operation *src, Operation *dst) {
   // A transfer of a host chain: the issue that gives its BD its length.
   if (auto chain = src->getAttr("air.host_chain"))
     dst->setAttr("air.host_chain", chain);
-  // A host-chain transfer whose issue also sets a run-time offset.
-  if (auto off = src->getAttr("air.host_chain_offset"))
-    dst->setAttr("air.host_chain_offset", off);
   // The stream port an npu_core_stream channel is pinned to.
   if (auto port = src->getAttr("core_port"))
     dst->setAttr("core_port", port);
