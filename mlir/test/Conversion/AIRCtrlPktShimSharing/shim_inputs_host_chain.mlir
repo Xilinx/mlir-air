@@ -36,7 +36,7 @@
 // CHECK: {packet = #aie.packet_info<pkt_id = [[FREE]]>}
 
 // CHECK-LABEL: aie.device(npu2) @ctrl_pkt_overlay
-// CHECK: aie.shim_dma_allocation @ctrlpkt_col0_mm2s_chan{{[0-9]}}(%{{.*}}, MM2S, {{[0-9]}}) {{{.*}}aie.shareable_with = [@chain_in, @fixed_in]
+// CHECK: aie.shim_dma_allocation @ctrlpkt_col0_mm2s_chan{{[0-9]}}(%{{.*}}, MM2S, {{[0-9]}}) {{{.*}}aie.shareable_with = [@chain_in, @fixed_in, @p_in]
 
 module {
   aie.device(npu2) @seg {
