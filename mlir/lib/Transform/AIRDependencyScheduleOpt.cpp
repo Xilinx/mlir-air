@@ -4611,13 +4611,83 @@ public:
         dma_op_history.push_back(dma_op);
         SmallVector<Value, 1> loop_dep_history;
         std::vector<Operation *> op_history;
-        auto memcpyif_op =
-            dyn_cast_if_present<MemcpyInterface>(dma_op.getOperation());
-        traceDependentInductionVar(memcpyif_op, loop_dep_history, op_history);
+        traceDependentInductionVar(broadcastCandidates(dma_op),
+                                   loop_dep_history, op_history);
         addConditionHerdIds(dma_op, loop_dep_history);
         dma_op_loop_dep_history.push_back(loop_dep_history);
       }
     });
+  }
+
+  // The scalars that can make a copy into the tiles differ between cores:
+  // those of its access patterns, and of any affine.if around it in the herd.
+  // Destination offsets that only pick the receiving core's own slice of a
+  // buffer partitioned by tile index are left out: each core stores at the
+  // same place in its own slice, so they do not change what the copy carries.
+  SmallVector<Value, 1> broadcastCandidates(air::DmaMemcpyNdOp dma_op) {
+    SmallVector<Value, 1> candidates;
+    auto collect = [&](ArrayRef<OpFoldResult> ofrs, unsigned skip = 0) {
+      for (auto [i, ofr] : llvm::enumerate(ofrs))
+        if (auto v = dyn_cast_if_present<Value>(ofr); v && i >= skip)
+          candidates.push_back(v);
+    };
+    auto memcpy = cast<MemcpyInterface>(dma_op.getOperation());
+    if (memcpy.getSrcMemref()) {
+      collect(memcpy.getMixedSrcOffsets());
+      collect(memcpy.getMixedSrcSizes());
+      collect(memcpy.getMixedSrcStrides());
+    }
+    if (memcpy.getDstMemref()) {
+      collect(memcpy.getMixedDstOffsets(), ownSliceDims(dma_op));
+      collect(memcpy.getMixedDstSizes());
+      collect(memcpy.getMixedDstStrides());
+    }
+    if (auto aif = dma_op->getParentOfType<affine::AffineIfOp>())
+      if (aif->getParentOfType<air::HerdOp>())
+        candidates.append(aif->operand_begin(), aif->operand_end());
+    return candidates;
+  }
+
+  // The leading destination dimensions of a copy that select the core's own
+  // slice of a buffer partitioned by tile index: the destination is an L1
+  // buffer the herd takes, and each of these dimensions has size 1 and an
+  // offset computed from the herd ids alone.
+  unsigned ownSliceDims(air::DmaMemcpyNdOp dma_op) {
+    auto herd = dma_op->getParentOfType<air::HerdOp>();
+    auto arg = dyn_cast<BlockArgument>(dma_op.getDstMemref());
+    if (!herd || !arg || !herd.getTiedKernelOperand(arg))
+      return 0;
+    auto fromHerdIds = [&](Value v) {
+      SmallVector<Value> worklist{v};
+      llvm::SmallPtrSet<Value, 8> seen;
+      bool anyId = false;
+      while (!worklist.empty()) {
+        Value w = worklist.pop_back_val();
+        if (!seen.insert(w).second)
+          continue;
+        if (llvm::is_contained(herd.getIds(), w)) {
+          anyId = true;
+          continue;
+        }
+        Operation *def = w.getDefiningOp();
+        if (!def || !herd->isProperAncestor(def) || def->getNumRegions() ||
+            !mlir::isPure(def))
+          return false;
+        worklist.append(def->operand_begin(), def->operand_end());
+      }
+      return anyId;
+    };
+    auto memcpy = cast<MemcpyInterface>(dma_op.getOperation());
+    SmallVector<OpFoldResult> offsets = memcpy.getMixedDstOffsets();
+    SmallVector<OpFoldResult> sizes = memcpy.getMixedDstSizes();
+    unsigned dims = 0;
+    for (auto [offset, size] : llvm::zip(offsets, sizes)) {
+      auto v = dyn_cast_if_present<Value>(offset);
+      if (getConstantIntValue(size) != 1 || !v || !fromHerdIds(v))
+        break;
+      dims++;
+    }
+    return dims;
   }
 
   // A dma under a condition on the herd ids runs only on the cores that meet
