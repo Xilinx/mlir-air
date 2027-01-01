@@ -120,6 +120,14 @@ class LoopSetupDistance(unittest.TestCase):
         text = Q.function("t", items, args=self.ARGS, rnd=False)
         self.assertEqual(text.count("nopa ; nopb"), 6)
 
+    def test_short_text_bundles_do_not_count(self):
+        # a bare nop is 2 bytes: six of them leave the loop short, so it still gets its 16-byte nops
+        items = self.loop(2)
+        items = items[:-1] + ["nop"] * 6 + items[-1:]
+        self.assertEqual(Q.setup_chains(items)[0][3], 0)
+        text = Q.function("t", items, args=self.ARGS, rnd=False)
+        self.assertEqual(text.split(self.LS + ":")[0].count(Q.full_text([])), 6)
+
     def test_without_layout_widens_and_pads(self):
         # 2 bundles between the setup and the end label: both widened, 5 16-byte nops ahead of the loop
         text = Q.function("t", self.loop(3), args=self.ARGS, rnd=False)

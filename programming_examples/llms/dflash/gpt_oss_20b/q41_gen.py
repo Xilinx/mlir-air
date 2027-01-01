@@ -847,15 +847,15 @@ class Loop:
 LOOP_SETUP_BYTES = 112  # from the last write of ls / le / lc to a loop's end label (else the loop runs once)
 
 
-def is_bundle_text(it):
-    """a str item that is an instruction bundle (not a label or a directive)"""
-    return not (it.endswith(":") or it.lstrip().startswith("."))
+def is_full_bundle_text(it):
+    """a str item that is a 16-byte bundle: an op or a nop in each of the 6 slots"""
+    return len([p for p in it.split(";") if p.strip()]) == 6
 
 
 def setup_chains(items):
     """For each loop: (its item index, the bundles between the last ls / le / lc write before it and its end label,
-    nearest the end first, the item index of that write or None, the str bundles among them). A bundle is an item
-    index or (loop item, body index)."""
+    nearest the end first, the item index of that write or None, the 16-byte str bundles among them). A bundle is
+    an item index or (loop item, body index)."""
     out = []
 
     def sets_loop(b):
@@ -869,7 +869,7 @@ def setup_chains(items):
         while m >= 0 and not (isinstance(items[m], list) and sets_loop(items[m])):
             if isinstance(items[m], list):
                 chain.append(m)
-            elif isinstance(items[m], str) and is_bundle_text(items[m]):
+            elif isinstance(items[m], str) and is_full_bundle_text(items[m]):
                 texts += 1
             m -= 1
         out.append((n, chain, m if m >= 0 else None, texts))
