@@ -364,32 +364,23 @@ class DraftSourceTest(unittest.TestCase):
 
 
 class StampTest(unittest.TestCase):
-    """A program's build stamp covers the kernels it links and what they
-    include, not every kernel in kernels/."""
+    """A program's build stamp covers the generators of the objects it links,
+    not every generator."""
 
     def test_kernel_sources(self):
         import verify_b8
 
+        fa = {"itin.py", "shuffle.py", "sm_gen.py"}
+        text = 'attributes {link_with = "q41_b8.o"}'
+        names = {f.name for f in verify_b8.kernel_sources(text)}
+        self.assertEqual(names, {"q41_gen.py"} | fa)
         text = 'attributes {link_with = "moe16.o"} {link_with = "q41_b8.o"}'
         names = {f.name for f in verify_b8.kernel_sources(text)}
-        self.assertEqual(
-            names,
-            {
-                "moe16.cc",
-                "mx_b8.cc",
-                "b8_common.h",
-                "q41_gen.py",
-                "itin.py",
-                "shuffle.py",
-                "sm_gen.py",
-            },
-        )
-        everything = {f.name for f in verify_b8.kernel_sources('link_with = "x.o"')}
-        self.assertIn("moe16.cc", everything)
-        # an object with no source of its own still keeps the generator's inputs
+        self.assertIn("layers24_gen.py", names)
+        # an object no generator writes: every generator
         mixed = 'attributes {link_with = "x.o"} {link_with = "q41_b8.o"}'
         names = {f.name for f in verify_b8.kernel_sources(mixed)}
-        self.assertTrue({"moe16.cc", "q41_gen.py", "sm_gen.py"} <= names)
+        self.assertTrue({"layers24_gen.py", "attn_gen.py", "sm_gen.py"} <= names)
 
 
 class ProvenanceTest(unittest.TestCase):

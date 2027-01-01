@@ -140,6 +140,22 @@ class FunctionTests(unittest.TestCase):
         leaf = Q.function("t", items[-1:], args={"t": (0, [], 0)}, rnd=False)
         self.assertNotIn("st lr", leaf)
 
+    def test_ret_in_the_body_with_saved_registers(self):
+        # a ret before the end would skip the saved registers' restore; a leaf's is fine
+        def body(r):
+            return (
+                Q.schedule([Q.movxm(r, 5, True)])
+                + ["ret lr"]
+                + [[]] * 5
+                + Q.schedule([Q.movxm("r0", 6, True)])
+            )
+
+        with self.assertRaises(ValueError):
+            Q.function("t", body("r8"), args={"t": (0, [], 0)}, rnd=False)
+        self.assertIn(
+            "ret lr", Q.function("t", body("r1"), args={"t": (0, [], 0)}, rnd=False)
+        )
+
 
 class LoopSetupDistance(unittest.TestCase):
     """A zero-overhead loop's end label must be LOOP_SETUP_BYTES past the last write of ls / le / lc; closer,
