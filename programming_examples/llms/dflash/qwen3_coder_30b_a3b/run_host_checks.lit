@@ -1,0 +1,9 @@
+// Copyright (C) 2026, Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+//
+// Host unit tests: the generated Q4_K and Q8_0 block kernels against their
+// numpy models in the cycle simulator.
+// They need no NPU, no weights and no compile, so REQUIRES is empty.
+//
+// RUN: %PYTHON -m unittest discover -s %S/tests -p 'test_*.py' 2>&1 | FileCheck %s
+// CHECK: OK
