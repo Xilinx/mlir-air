@@ -183,6 +183,62 @@ module {
 
 // -----
 
+// The same two transfers per trip, the second with a length of its own (the
+// keys of a second query pass): a BD moves one length, so the two keep a BD
+// each, while the reads out (one length) still fold.
+
+// CHECK-LABEL: aie.device(npu2) @seg_len
+// CHECK: aie.runtime_sequence @__air_issue_templates()
+// CHECK-DAG: aie.dma_bd({{.*}}) {air.host_chain = 3 : i64
+// CHECK-DAG: aie.dma_bd({{.*}}) {air.host_chain = 5 : i64
+// CHECK-DAG: air.host_chain_aliases = array<i64: 6, 4>
+// CHECK-NOT: air.host_chain_aliases = array<i64: 5, 3>
+module {
+  air.channel @KvIn4 []
+  air.channel @KvOut4 []
+  func.func @lengths(%arg0: memref<8x256xi32>, %arg2: i32) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%arg3, %arg4) in (%arg5=%c1, %arg6=%c1) args(%arg7=%arg0, %arg9=%arg2) : memref<8x256xi32>, i32 attributes {id = 1 : i32} {
+      %1 = arith.index_cast %arg9 : i32 to index
+      %2 = air.channel.put async @KvIn4[] (%arg7[0, 0] [%1, 256] [256, 1]) {id = 1 : i32} : (memref<8x256xi32>)
+      %3 = air.segment @seg_len async args(%arg10=%arg9) : i32 attributes {id = 2 : i32, x_loc = 0 : i64, x_size = 8 : i64, y_loc = 2 : i64, y_size = 6 : i64} {
+        %c1_1 = arith.constant 1 : index
+        %c2_2 = arith.constant 2 : index
+        %c0_3 = arith.constant 0 : index
+        %7 = air.wait_all async
+        %8 = arith.index_cast %arg10 : i32 to index
+        %16 = arith.addi %8, %c1_1 : index
+        air.channel.issue @KvIn4[] length(%8) {air.host_chain, air.length_bound = 8 : i64, issue_id = 3 : i64}
+        air.channel.issue @KvOut4[] length(%8) {air.host_chain, air.length_bound = 8 : i64, issue_id = 4 : i64}
+        air.channel.issue @KvIn4[] length(%16) {air.host_chain, air.length_bound = 8 : i64, issue_id = 5 : i64}
+        air.channel.issue @KvOut4[] length(%8) {air.host_chain, air.length_bound = 8 : i64, issue_id = 6 : i64}
+        %async_token, %results = air.execute -> (memref<8x256xi32, 1 : i32>) {
+          %alloc = memref.alloc() : memref<8x256xi32, 1 : i32>
+          air.execute_terminator %alloc : memref<8x256xi32, 1 : i32>
+        }
+        %9 = scf.for %arg11 = %c0_3 to %c2_2 step %c1_1 iter_args(%arg12 = %async_token) -> (!air.async.token) {
+          %11 = air.channel.get async [%arg12] @KvIn4[] (%results[] [] []) {air.host_chain = 3 : i64, id = 2 : i32} : (memref<8x256xi32, 1 : i32>)
+          %12 = air.channel.put async [%11] @KvOut4[] (%results[] [] []) {air.host_chain = 4 : i64, id = 3 : i32} : (memref<8x256xi32, 1 : i32>)
+          %13 = air.channel.get async [%12] @KvIn4[] (%results[] [] []) {air.host_chain = 5 : i64, id = 4 : i32} : (memref<8x256xi32, 1 : i32>)
+          %14 = air.channel.put async [%13] @KvOut4[] (%results[] [] []) {air.host_chain = 6 : i64, id = 5 : i32} : (memref<8x256xi32, 1 : i32>)
+          scf.yield %14 : !air.async.token
+        }
+        %10 = air.herd @fwd4 async tile (%arg11, %arg12) in (%arg13=%c1_1, %arg14=%c1_1) attributes {id = 3 : i32, x_loc = 0 : i64, y_loc = 2 : i64} {
+          %async_token_5, %results_6 = air.execute -> (memref<256xi32, 2 : i32>) {
+            %alloc = memref.alloc() : memref<256xi32, 2 : i32>
+            air.execute_terminator %alloc : memref<256xi32, 2 : i32>
+          }
+          %15 = air.channel.get async [%async_token_5] @KvOut4[] (%results_6[] [] []) {id = 6 : i32} : (memref<256xi32, 2 : i32>)
+        }
+        air.wait_all [%9, %10] {air.segment_end}
+      }
+    }
+    return
+  }
+}
+
+// -----
+
 // A host chain whose fills wait for different numbers of reads: the first fill
 // (sent 3 times), a fill repeated a run-time number of times (each sent 4
 // times) and the last (sent once). Each is a task of its own on the channel,

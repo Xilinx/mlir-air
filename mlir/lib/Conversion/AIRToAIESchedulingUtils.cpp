@@ -290,6 +290,14 @@ bool air::memcpyIMappedToEquivalentBDs(Operation *opA, Operation *opB) {
        opB->hasAttr("air.host_chain_offset")) &&
       opA->getAttr("air.host_chain") != opB->getAttr("air.host_chain"))
     return false;
+  // A BD moves one length, so host-chain transfers of two issues share one
+  // only when the issues' run-time lengths are one value: the same
+  // air.host_chain_length (air-to-aie marks it).
+  if (opA && opB && opA != opB &&
+      opA->getAttr("air.host_chain") != opB->getAttr("air.host_chain") &&
+      opA->getAttr("air.host_chain_length") !=
+          opB->getAttr("air.host_chain_length"))
+    return false;
   if (auto chanA = dyn_cast_if_present<air::ChannelInterface>(opA))
     if (auto chanB = dyn_cast_if_present<air::ChannelInterface>(opB))
       return chansMappedToEquivalentBDs(chanA, chanB);

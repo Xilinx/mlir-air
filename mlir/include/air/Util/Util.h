@@ -272,6 +272,10 @@ void collectBufferAliases(Value buffer, llvm::SmallDenseSet<Value> &aliases);
 // disjointness.
 Value resolveBufferRoot(Value v);
 
+// `v` through index casts and integer extensions: two scalars giving the same
+// value here are one run-time value, whatever type each is cast to.
+Value peelValueCasts(Value v);
+
 // The function (or runtime sequence) argument a scalar `v` is computed from,
 // when `v` is a function of that one argument alone: width casts (index_cast,
 // trunci, extui, extsi, bitcast) and integer add / sub / mul / div / shift /
