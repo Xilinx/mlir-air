@@ -6,7 +6,6 @@
 # bfp16 tiles of the 8 normalised rows and the 8-row block kernel.
 import argparse
 import os
-import subprocess
 import sys
 import tempfile
 import types
@@ -118,26 +117,10 @@ def build_module():
 
 
 def compile_kernel():
-    peano = os.environ["PEANO_INSTALL_DIR"]
-    inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    subprocess.run(
-        [
-            f"{peano}/bin/clang++",
-            "-O2",
-            "-std=c++20",
-            "--target=aie2p-none-unknown-elf",
-            "-DNDEBUG",
-            "-D__AIE_API_AIE_ADF_HPP__",
-            "-Wno-parentheses",
-            "-Wno-deprecated-declarations",
-            f"-I{inc}",
-            "-c",
-            str(HERE / "kernels" / "q8_b8.cc"),
-            "-o",
-            "q8_b8.o",
-        ],
-        check=True,
-    )
+    """q8_b8.o in the current directory, from the generator (q4k_gen.py)"""
+    import q4k_gen
+
+    q4k_gen.kernel_object(".", "q8_b8")
 
 
 # x is queued ahead of the weights on the shim channel they share

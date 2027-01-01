@@ -195,9 +195,19 @@ func.func @interleaved_loops_together(%arg0: memref<65536xi8>, %arg1: memref<655
 // Each slot in a loop nest of its own: the host waits for a slot's chain
 // before the next trip of the loop around it, and the other slot's sends come
 // only after the whole nest, so the cores draining the chain could wait for
-// them forever. The loops are unrolled instead.
+// them forever. The inner loops are unrolled instead. Each outer loop then
+// sends its slot's four transfers in turn every trip and has no loop around
+// it, so it is kept as one chain of its own.
 
 // CHECK-LABEL: func.func @own_nests
+// CHECK: scf.for
+// CHECK-NOT: scf.for
+// CHECK-COUNT-4: air.channel.put {{.*}}@channel_1[%c0{{.*}}, %c0{{.*}}]
+// CHECK: scf.yield
+// CHECK: scf.for
+// CHECK-NOT: scf.for
+// CHECK-COUNT-4: air.channel.put {{.*}}@channel_1[%c1{{.*}}, %c0{{.*}}]
+// CHECK: scf.yield
 // CHECK-NOT: scf.for
 // CHECK: return
 func.func @own_nests(%arg0: memref<65536xi8>, %arg1: memref<65536xi8>, %arg2: memref<65536xi8>, %arg3: memref<65536xi8>) {
@@ -288,6 +298,39 @@ func.func @far_step(%arg0: memref<16777216xi32>, %arg1: memref<16777216xi32>) {
     %a = air.channel.put async [%t] @channel_0[] (%arg0[%o] [%c64] [%c1]) {metadata = @airMemcpyId1} : (memref<16777216xi32>)
     %b = air.channel.put async [%a] @channel_0[] (%arg1[%o] [%c64] [%c1]) {metadata = @airMemcpyId1} : (memref<16777216xi32>)
     scf.yield %b : !air.async.token
+  }
+  return
+}
+
+// Four row blocks of one buffer sent every trip, a block's rows 1179648 words
+// apart: wider than a descriptor's stride, so the inner loop cannot fold into
+// a dimension and is unrolled. The four pieces then take turns on the channel
+// and the outer loop, which re-sends them every trip, is kept for
+// airrt-to-npu to issue as one task. Unrolled, it would be 28 tasks where the
+// other channels have seven.
+
+// CHECK-LABEL: func.func @pieces_of_one_buffer
+// CHECK: scf.for
+// CHECK-COUNT-4: air.channel.put {{.*}}@channel_0[] (%arg0
+// CHECK: scf.yield
+// CHECK-NOT: air.channel.put
+// CHECK: return
+func.func @pieces_of_one_buffer(%arg0: memref<16x256x4608xi8>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %c7 = arith.constant 7 : index
+  %c52 = arith.constant 52 : index
+  %c4608 = arith.constant 4608 : index
+  %c1179648 = arith.constant 1179648 : index
+  %0 = air.wait_all async
+  %1 = scf.for %cg = %c0 to %c7 step %c1 iter_args(%t = %0) -> (!air.async.token) {
+    %2 = scf.for %rb = %c0 to %c4 step %c1 iter_args(%u = %t) -> (!air.async.token) {
+      %r = arith.muli %rb, %c4 : index
+      %p = air.channel.put async [%u] @channel_0[] (%arg0[%r, %c0, %c0] [%c1, %c52, %c4608] [%c1179648, %c4608, %c1]) {metadata = @airMemcpyId1} : (memref<16x256x4608xi8>)
+      scf.yield %p : !air.async.token
+    }
+    scf.yield %2 : !air.async.token
   }
   return
 }
