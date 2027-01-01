@@ -384,6 +384,11 @@ def build_elf(out, texts, objs, options=None):
     text = _link(texts)
     cwd = os.getcwd()
     os.chdir(work)
+    # elf.json is read from the lowered module, which the AIR compile cache
+    # does not keep; the caller keys the ELF itself (prefill_elf).
+    from air.backend import compile_cache
+
+    cache = os.environ.pop(compile_cache.ENV, None)
     try:
         be = XRTBackend(
             verbose=False,
@@ -397,6 +402,8 @@ def build_elf(out, texts, objs, options=None):
         be.unload()
     finally:
         os.chdir(cwd)
+        if cache is not None:
+            os.environ[compile_cache.ENV] = cache
     device, buffers = _elf_sequences(work / "air_project" / "npu.air.mlir")
     shutil.copy(work / art.output_binary, out / "prefill.elf")
     shutil.copy(work / "params.txt", out / "params.txt")

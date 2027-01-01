@@ -116,6 +116,7 @@ class ElfCtx:
         self._ctx, self.k, self.enc = None, {}, {}
         self.cur, self.need_init = None, True
         self.dummy = []
+        self.runs = []  # the Engine's prepared runs (_Run)
         self.by_op = {}
 
     # ---- engine.Ctx ----
@@ -124,7 +125,13 @@ class ElfCtx:
         pass
 
     def close(self):
+        """Nothing resident and the hw_context released, so the decode runs
+        with no other context open; the next use reopens it."""
         self.park()
+        for r in self.runs:
+            r.x = None
+        self.k.clear()
+        self._ctx = None
 
     def bo(self, nbytes, arg=None):
         return xrt.ext.bo(self.dev, max(int(nbytes), 4096))
@@ -134,7 +141,9 @@ class ElfCtx:
         return i, i
 
     def run(self, insts, n, bos):
-        return _Run(self, insts, bos)
+        r = _Run(self, insts, bos)
+        self.runs.append(r)
+        return r
 
     # ---- kernels ----
 

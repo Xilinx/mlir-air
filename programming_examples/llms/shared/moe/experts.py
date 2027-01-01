@@ -122,7 +122,7 @@ def prefill_elf(build_dir, spec_name, d_model, inter, layers, experts, extra=())
     """The prefill ELF of a MoE model built into build_dir by build(spec_name, d_model, inter, ...): its fused prefill
     device's funcs, the experts' (elf_modules, for `layers` layers of `experts` experts held) and the modules `extra`
     ((text, object directory, aircc options), as AttnO.module gives), in one full ELF on one hw_context
-    (elf_ctx.ElfCtx). Built on first use into build_dir/elf, again when any module changes.
+    (elf_ctx.ElfCtx). Built on first use into build_dir/elf, again when any module or linked object changes.
     """
     import hashlib
     import json
@@ -140,9 +140,11 @@ def prefill_elf(build_dir, spec_name, d_model, inter, layers, experts, extra=())
         texts.append(text)
         objs.append(Path(obj_dir))
         opts.update(o)
-    digest = hashlib.sha256(
-        "\n".join(texts + [json.dumps(opts, sort_keys=True)]).encode()
-    ).hexdigest()[:16]
+    h = hashlib.sha256("\n".join(texts + [json.dumps(opts, sort_keys=True)]).encode())
+    for d in objs:  # the objects the cores link (build_elf links every *.o there)
+        for o in sorted(Path(d).glob("*.o")):
+            h.update(o.name.encode() + o.read_bytes())
+    digest = h.hexdigest()[:16]
     out = build_dir / "elf"
     stamp = out / "digest"
     if not stamp.exists() or stamp.read_text() != digest:
