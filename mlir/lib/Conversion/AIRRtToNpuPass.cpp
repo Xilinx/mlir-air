@@ -5858,13 +5858,13 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
               run, [](const Unit &u) { return !u.prefix.empty(); });
           // Where each feed falls in the burst, and the rounds it spans: the
           // share of its channel's bytes sent before it and by its end, on a
-          // scale of the most trips any channel runs. Neither task count nor
-          // repeat count says what a task pairs with on another channel (a
-          // loop folded into one repeated task vs a task per trip; attention
-          // K/V repeated per query pass vs one task for all passes), and
-          // counting wrong puts a cap wait ahead of the feeds it needs. A
-          // run-time length or repeat falls back to trips; read-back bursts
-          // keep trips, the unit their ordering constraints are stated in.
+          // scale of the most trips any channel runs, or its trips if later.
+          // Neither measure alone says what a task pairs with on another
+          // channel (attention K/V repeated per query pass vs one task for
+          // all passes; a big last task behind small ones), and counting wrong
+          // puts a cap wait ahead of the feeds it needs. A run-time length or
+          // repeat keeps trips; so do read-back bursts, the unit their
+          // ordering constraints are stated in.
           llvm::DenseMap<Operation *, std::pair<unsigned, unsigned>> place;
           if (readsBack) {
             llvm::StringMap<unsigned> at;
@@ -5924,13 +5924,18 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
               uint64_t total = 0;
               for (uint64_t v : w)
                 total += v;
-              uint64_t sofar = 0;
+              // A task goes no earlier than its trips or its bytes say.
+              uint64_t sofar = 0, tripsSoFar = 0;
+              SmallVector<unsigned> at;
               for (auto [u, v] : llvm::zip_equal(kv.second, w)) {
-                unsigned first = sofar * scale / total;
+                at.push_back(
+                    std::max<uint64_t>(tripsSoFar, sofar * scale / total));
                 sofar += v;
-                unsigned next = sofar * scale / total;
-                place[u->cfg] = {first, std::max(next, first + 1) - first};
+                tripsSoFar += trips(*u);
               }
+              at.push_back(std::max<uint64_t>(tripsSoFar, scale));
+              for (auto [i, u] : llvm::enumerate(kv.second))
+                place[u->cfg] = {at[i], std::max(at[i + 1], at[i] + 1) - at[i]};
             }
           }
           auto spanOf = [&](const Unit &u) { return place[u.cfg].second; };

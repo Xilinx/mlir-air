@@ -352,3 +352,79 @@ module {
     return
   }
 }
+
+// -----
+
+// A sends 24 single-trip tasks and then one big one. B sends four tasks of six
+// trips each (repeat_count 5) and then one big one. Both channels send the
+// same bytes, but the big tail takes most of them: by bytes alone, B's first
+// four tasks would come within A's first four, and the cap wait on B0 before
+// B's fifth task would come before A5, which B0's later trips need. Each task
+// is placed no earlier than its trips say, so the wait on B0 follows A's
+// tasks for B0's six trips.
+
+// CHECK-LABEL: aie.runtime_sequence @uneven_tail
+// CHECK: %[[B0:.*]] = aiex.dma_configure_task_for @tailB
+// CHECK: repeat_count = 5
+// CHECK-NOT: aiex.dma_await_task(%[[B0]])
+// CHECK: aiex.dma_configure_task_for @tailA
+// CHECK-NOT: aiex.dma_await_task(%[[B0]])
+// CHECK: aiex.dma_configure_task_for @tailA
+// CHECK-NOT: aiex.dma_await_task(%[[B0]])
+// CHECK: aiex.dma_configure_task_for @tailA
+// CHECK-NOT: aiex.dma_await_task(%[[B0]])
+// CHECK: aiex.dma_configure_task_for @tailA
+// CHECK-NOT: aiex.dma_await_task(%[[B0]])
+// CHECK: aiex.dma_configure_task_for @tailA
+// CHECK: aiex.dma_await_task(%[[B0]])
+module {
+  aie.device(npu2) {
+    %shim_noc_tile_0_0 = aie.tile(0, 0)
+    %shim_noc_tile_1_0 = aie.tile(1, 0)
+    aie.shim_dma_allocation @tailA(%shim_noc_tile_0_0, MM2S, 0)
+    aie.shim_dma_allocation @tailB(%shim_noc_tile_1_0, MM2S, 0)
+  } {sym_name = "tail_seg"}
+  airrt.module_metadata{}
+  func.func @uneven_tail(%arg0: memref<8192xi32>, %arg1: memref<8192xi32>) {
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c6_i64 = arith.constant 6 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %c8192_i64 = arith.constant 8192 : i64
+    %c2_i32 = arith.constant 2 : i32
+    %c3_i32 = arith.constant 3 : i32
+    %p = airrt.segment_load "tail_seg" : i64
+    %0 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %1 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %2 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %3 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %4 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %5 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %6 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %7 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %8 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %9 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %10 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %11 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %12 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %13 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %14 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %15 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %16 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %17 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %18 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %19 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %20 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %21 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %22 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %23 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %24 = airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c8192_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailA} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %25 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c6_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailB} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %26 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c6_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailB} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %27 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c6_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailB} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %28 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c6_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailB} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    %29 = airrt.dma_memcpy_nd(%c3_i32, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c8192_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @tailB} : (i32, i64, i64, memref<8192xi32>) : !airrt.event
+    airrt.wait_all %0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29
+    return
+  }
+}
