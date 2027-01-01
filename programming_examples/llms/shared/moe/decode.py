@@ -352,3 +352,42 @@ def layer_misc(m_in, ab_w, m, misc, lay, j, last, ab):
     else:
         m_in.put(m[lay, 0 : misc[last][1]])
     ab_w.put(m[lay, misc[ab][0] : misc["router"][1]])
+
+
+class KVRows:
+    """The KV cache of a MoE decode (kv_bos.KVBuffers for cap positions): per
+    layer a slab of K's rows, then V's, [cap, DK] bf16 each. A decoder sets
+    DK, self.kv, self.cap, self.kv_layers and self.xrt."""
+
+    def seed(self, kv, n):
+        """A prefill's K and V rows of its n positions, per layer:
+        kv[layer] = (K [n, DK], V [n, DK])."""
+        import numpy as np
+        from ml_dtypes import bfloat16
+
+        to_dev = self.xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE
+        for l, (k, v) in enumerate(kv):
+            bo, off = self.kv.locate(l)
+            for r, t in enumerate((k, v)):
+                rows = np.ascontiguousarray(np.asarray(t[:n], bfloat16)).view(np.uint8)
+                at = off + r * self.cap * self.DK * 2
+                bo.write(rows.ravel(), at)
+                bo.sync(to_dev, rows.nbytes, at)
+
+    def kv_rows(self, r0, r1):
+        """Every layer's K and V rows [r0, r1) (positions r0 to r1 - 1), as
+        seed takes them: ([K [r1 - r0, DK]] per layer, [V ...] per layer)."""
+        import numpy as np
+        from ml_dtypes import bfloat16
+
+        fr = self.xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE
+        nb = (r1 - r0) * self.DK * 2
+        out = ([], [])
+        for l in range(self.kv_layers):
+            bo, off = self.kv.locate(l)
+            for r in range(2):
+                at = off + (r * self.cap + r0) * self.DK * 2
+                bo.sync(fr, nb, at)
+                m = np.frombuffer(bo.map(), np.uint8)[at : at + nb]
+                out[r].append(m.view(bfloat16).reshape(r1 - r0, self.DK).copy())
+        return out

@@ -29,6 +29,17 @@ HOST_THREADS = 16
 BB = D.Q4K_BYTES
 
 
+def _first_rows(blocks, rows):
+    """The first `rows` rows of a list of row blocks, as a list of blocks."""
+    out, r = [], 0
+    for b in blocks:
+        if r >= rows:
+            break
+        out.append(b[: rows - r])
+        r += len(b)
+    return out
+
+
 class MoEPrefill(Engine):
     """The engine holds the experts in the device's layout of their blocks
     (hostops.q4k_prefill), apart from the decode's WE: every layer's, or with
@@ -170,15 +181,14 @@ class MoEPrefill(Engine):
         n = len(ids)
         check_prompt(n, past, self.max_len)
         start = resume_from(self.ids, self.valid, ids, past, D.M)
+        if start:
+            self._keep(start)
+        else:
+            self.kv = {j: ([], []) for j in range(len(self.layers))}
         self.valid = start  # until this prefill's rows are in
         x = np.ascontiguousarray(self.w.embed(ids[start:]), np.float32)
         self.x0 = start  # the row of x's first row
         chunks = self.chunk_rows(n, start)
-        keep = start // D.M
-        self.kv = {
-            j: (self.kv[j][0][:keep], self.kv[j][1][:keep]) if keep else ([], [])
-            for j in range(len(self.layers))
-        }
         whole = not past and self.attn_o.bucket(n) is not None
         for j in range(len(self.layers)):
             if whole:  # the attention half over the whole prompt in one dispatch
@@ -190,9 +200,60 @@ class MoEPrefill(Engine):
             else:
                 self._moe(j, x, self._attn_all(j, x, chunks), chunks)
         self.n = n
-        # attn_o leaves the layers' records as they were
-        self.ids, self.valid = ids, 0 if whole else n
+        # after attn_o, _keep puts the rows a continuation takes into the records
+        self.ids, self.valid = ids, n
         return x[past - start :]
+
+    def _keep(self, rows):
+        """The layers' K | V records and kept K and V rows: the first `rows`
+        rows of the last prompt's (an attn_o prompt's go into the records
+        here, the first time a prompt continues it)."""
+        nkv, dh = self.S.KV_HEADS, self.S.DH
+        for j in range(len(self.layers)):
+            if not rows:
+                self.kv[j] = ([], [])
+            elif self.kv[j] is None:
+                k, v = (a[:rows] for a in self.attn_o.kv(j))
+                shape = (rows, nkv, dh)
+                self.kv_append(self.kvb[j], 0, k.reshape(shape), v.reshape(shape))
+                self.kv[j] = ([k], [v])
+            else:
+                self.kv[j] = tuple(_first_rows(b, rows) for b in self.kv[j])
+
+    def continues_from(self, ids, past):
+        """past, when the prompt ids, whose first past tokens continue the
+        context, runs as a continuation: this prefill still has some of those
+        rows. Otherwise 0, a whole prompt."""
+        ids = [int(t) for t in np.asarray(ids).reshape(-1)]
+        return past if past and resume_from(self.ids, self.valid, ids, past, D.M) else 0
+
+    def forget(self):
+        """The context moves on without this prefill's rows (another prefill
+        ran the prompt)."""
+        self.valid = 0
+
+    def import_kv(self, ids, read):
+        """Takes the keys and values of ids's rows (the tokens of the decode's
+        KV rows) that this prefill did not leave, from the decode: rows from
+        the 128-row chunk the kept ones end in, read(r0, r1) giving every
+        layer's K and V [r1 - r0, NKV * DH] bf16 as the decode holds them
+        (KVRows.kv_rows)."""
+        ids = [int(t) for t in ids]
+        n = len(ids)
+        if not self.valid or n <= self.valid:
+            return
+        r0 = resume_from(self.ids, self.valid, ids, n, D.M)
+        self._keep(r0)
+        self.valid = r0  # until the decode's rows are in
+        keys, values = read(r0, n)
+        shape = (n - r0, self.S.KV_HEADS, self.S.DH)
+        for j in range(len(self.layers)):
+            k = np.asarray(keys[j], bfloat16)
+            v = np.asarray(values[j], bfloat16)
+            self.kv_append(self.kvb[j], r0, k.reshape(shape), v.reshape(shape))
+            self.kv[j][0].append(k)
+            self.kv[j][1].append(v)
+        self.ids, self.valid = ids, n
 
     def kv_rows(self):
         """Per layer (K, V) [n, NKV * DH]: K normed and roped, V raw; one
