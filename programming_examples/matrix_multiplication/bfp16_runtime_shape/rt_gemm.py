@@ -143,6 +143,10 @@ def emit(c, A, B, C, k, ks, gn, mr, nb, kb, partial=False, ddr=None, segment="se
             for x in range(c.hn):
                 if offs[x] or not last:
                     bl2.put(b_group(nxt, x), indices=[x])
+            if ddr is None:
+                window_a()
+
+        def window_a():
             for i in air.sequential(c.gm):
                 for y in range(c.hm):
                     al2.put(a_row(i * c.hm + y), indices=[y])
@@ -151,6 +155,12 @@ def emit(c, A, B, C, k, ks, gn, mr, nb, kb, partial=False, ddr=None, segment="se
         for w in air.sequential(nw - 1):
             window(w, w + 1)
         window(nw - 1, 0, last=True)
+        # With a fixed DDR side, every window's A is one loop: A is the same in every window, and each channel is
+        # issued on its own, so a channel whose rows a BD cannot stride across is one chain of their BDs repeated
+        # per window, not a chain plus the last window's rows as separate tasks.
+        if ddr is not None:
+            for _w in air.sequential(nw):
+                window_a()
 
     with air.segment(name=segment, params=[ks, gn, mr, nb, kb]) as seg:
 
