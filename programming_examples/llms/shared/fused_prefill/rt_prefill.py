@@ -47,6 +47,7 @@ import numpy as np
 from . import hostops as H
 from . import rt_attn as FA
 from . import rt_gemm as G
+from .prompt_rows import check_prompt, resume_from
 from .rt_host import host_lib
 from .rt_models import spec, unit_cols
 
@@ -333,10 +334,7 @@ class RtPrefill:
     def check(self, n, past):
         """Raises if prefill cannot take an n-token prompt that continues past
         rows (before a subclass changes its kept rows)."""
-        if n > self.max_len:
-            raise ValueError(f"prompt of {n} tokens exceeds max_len {self.max_len}")
-        if not 0 <= past < n:
-            raise ValueError(f"past {past} of a {n}-token prompt")
+        check_prompt(n, past, self.max_len)
         if past and FA.padded(n) > FA.caps(self.desc)[1]:
             raise NotImplementedError(
                 f"a continuation to {n} tokens: past the keys the attention's "
@@ -347,10 +345,7 @@ class RtPrefill:
         """The row a prefill of ids continuing past rows runs from: the first
         of the 64-row block the rows end in that the last prefill left (valid)
         and ids still begins with."""
-        held, lim = 0, min(past, self.valid, len(self.ids))
-        while held < lim and self.ids[held] == ids[held]:
-            held += 1
-        return held // 64 * 64
+        return resume_from(self.ids, self.valid, ids, past, 64)
 
     def _run(self, x, b0, b1):
         """Every layer for block [b0, b1) of the prompt, x in place. Its rows go

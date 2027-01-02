@@ -238,6 +238,16 @@ def a_layout(gemm_format, k, chunks=1):
     return np.uint8, (D.HR, steps, chunks, D.A_BFP)
 
 
+def row_groups(blocks):
+    """A projection's Q4_K row blocks [rows / 32, column blocks, Q4K_BYTES] ->
+    its row groups' column blocks [rows / 128 * column blocks, 4, Q4K_BYTES],
+    as Engine.gemm_site takes them (wq 3): still the bundle's blocks, which
+    gemm_site pads and lays out for the device (hostops.q4k_prefill)."""
+    nb, ncb, bb = blocks.shape
+    t = blocks.reshape(nb // 4, 4, ncb, bb).transpose(0, 2, 1, 3)
+    return np.ascontiguousarray(t).reshape(-1, 4, bb)
+
+
 def rs_glu_units(units, rg_gu, ncb_x):
     """A layer's experts as hostops.q4k_prefill takes them (units [experts, groups, 4, block]: each expert's gate |
     up row groups (up slice s, then gate slice s) of ncb_x column blocks each, rg_gu of them, then its down's) with

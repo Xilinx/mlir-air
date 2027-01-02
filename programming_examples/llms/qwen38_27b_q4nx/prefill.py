@@ -40,6 +40,7 @@ import qwen38_27b_q4nx_weights as W  # noqa: E402
 from air_examples.llms.qwen38_27b_q4nx import fused_spec as S  # noqa: E402
 from air_examples.llms.shared.fused_prefill import device as D  # noqa: E402
 from air_examples.llms.shared.fused_prefill import hostops as H  # noqa: E402
+from air_examples.llms.shared.fused_prefill.packing import row_groups  # noqa: E402
 from air_examples.llms.shared.fused_prefill.engine import (  # noqa: E402
     TO,
     Engine,
@@ -62,14 +63,6 @@ def build_host(out):
         (HOST_C, "libq38host.so"),
     ):
         subprocess.run(flags + [str(src), "-o", str(Path(out) / so), "-lm"], check=True)
-
-
-def row_groups(blocks):
-    """A projection's row blocks [rows / 32, column blocks, BB] -> its row
-    groups' column blocks [rows / 128 * column blocks, 4, BB]."""
-    nb, ncb, _ = blocks.shape
-    t = blocks.reshape(nb // 4, 4, ncb, BB).transpose(0, 2, 1, 3)
-    return np.ascontiguousarray(t).reshape(-1, 4, BB)
 
 
 class Qwen38Prefill(Engine):
