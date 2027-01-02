@@ -119,6 +119,11 @@ def kernel(desc, s, e, windowed, rt=False):
     args = runtime_args(s // 256, nlx, w)
     keys = (args[3] if w else args[1]) * 256
     two, held = caps(desc)
+    if w and keys > held:
+        raise NotImplementedError(
+            f"window {w}: a half's keys in view ({keys}) past the keys a "
+            f"memtile holds ({held})"
+        )
     cap = two if keys <= two else held if keys <= held else rows
     return ("rt", nlx, w, cap, rows)
 
@@ -160,6 +165,10 @@ def variants(desc):
                     out.append(v)
     rows = padded(desc.max_len)
     two, held = caps(desc)
+    if desc.window:  # every half's keys in view held (kernel), whatever its place
+        nlx = desc.gms[-1] // 256
+        for lx0 in range(0, desc.window // 128 + 4):
+            kernel(desc, lx0 * 256, (lx0 + nlx) * 256, True)
     # the causal builds' caps (and past the held keys, a streamed build's),
     # the windowed ones' (which hold their keys, SPAN, whatever the pass)
     causal = sorted({two, held} | ({rows} if rows > held else set()))
@@ -495,7 +504,9 @@ class FaAttn:
                 if v[0] == "rt"
                 else []
             )
-            ec.use(ec.device[f], bos)
+            # a run-time build's runs write its memtile chains' buffer
+            # descriptors: run again, its device is configured afresh
+            ec.use(ec.device[f], bos, again=v[0] == "rt")
             return ec.run_now(f"run_{f}", bos, scalars), time.perf_counter(), r0, r1
         if v[0] == "rt":
             r = self.ctx[v].run(r0 // 256, bos)

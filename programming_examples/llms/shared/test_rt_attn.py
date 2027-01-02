@@ -4,9 +4,12 @@
 """rt_attn's run-time attention builds (flash_attn_bfp16's nlx) on the NPU against the fixed kernels of the same
 rows, byte for byte: a continuation's halves take the run-time builds, which must give the output a prompt from its
 first row gets. Muse Glimmer's shape (32 q heads, 2 kv heads, head dim 128, window 2048) on tensors of 8192 rows:
-causal halves whose keys stream through the memtile (past the held keys), from an even and an odd q pass, one
+causal halves whose keys stream through the memtile (past the held keys), from an even and an odd q pass and with
+its keys rounded up to whole windows, one
 whose keys are held, and windowed halves, which load only their window's keys. Every row of pa outside the half
-must stay as it was."""
+must stay as it was. Then one build in a prefill ELF (elf_ctx.ElfCtx), run twice in a row as a block's two halves
+may be: its runs write its memtile chains' buffer descriptors, so the second needs its device configured afresh.
+"""
 
 import os
 import sys
@@ -29,6 +32,8 @@ DESC = RtDesc(6656, 128, 32, 2, 19968, 1, q_gate=True, window=2048, max_len=ROWS
 CASES = {  # name: (first row, end row, windowed)
     "stream": (6144, 8192, False),
     "stream_odd": (6400, 8192, False),
+    # KC (30 blocks) rounded up to whole windows (32)
+    "stream_round": (5632, 7680, False),
     "held": (4096, 6144, False),
     "window": (6144, 8192, True),
     "window_last": (7936, 8192, True),
@@ -95,6 +100,40 @@ def run(dev, v, s, qp, kvp, out):
     return np.frombuffer(bos[2].map(), np.uint8, count=pa_size).copy(), dt
 
 
+def elf_twice(dev, v, other, s, qp, kvp, out):
+    """Build v's pa from two runs in a row of its func in a prefill ELF that also holds build `other` (ElfCtx,
+    configured afresh for each, as FaAttn runs it); every row of each."""
+    import pyxrt as xrt
+
+    from air_examples.llms.shared.builders.flash_attn_bfp16 import (
+        rt_window,
+        runtime_args,
+    )
+    from air_examples.llms.shared.fused_prefill.build import build_elf
+    from air_examples.llms.shared.fused_prefill.elf_ctx import ElfCtx
+
+    texts, objs = FA.elf_texts(out / "elf_src", DESC, [v, other])
+    build_elf(out / "elf", texts, objs, {"omit_pingpong": "L2"})
+    ec = ElfCtx(dev, out / "elf")
+    pa_size = ROWS * DESC.heads * DESC.dh * 9 // 8
+    bos = [xrt.ext.bo(dev, n) for n in (qp.size, kvp.size, pa_size)]
+    for b, a in zip(bos, (qp, kvp)):
+        np.frombuffer(b.map(), np.uint8, count=a.size)[:] = a
+        b.sync(FA.TO)
+    f, outs = FA.elf_name(v), []
+    for _ in range(2):
+        np.frombuffer(bos[2].map(), np.uint8, count=pa_size)[:] = 0xA5
+        bos[2].sync(FA.TO)
+        ec.use(ec.device[f], bos, again=True)
+        args = runtime_args(s // 256, v[1], v[2], rt_window(v[3], DESC.dh))
+        st = FA.poll(ec.run_now(f"run_{f}", bos, args))
+        assert "COMPLETED" in st, f"{f} (ELF) ended in {st}"
+        bos[2].sync(FA.FROM)
+        outs.append(np.frombuffer(bos[2].map(), np.uint8, count=pa_size).copy())
+    ec.park()
+    return outs
+
+
 def main():
     import pyxrt as xrt
 
@@ -131,6 +170,20 @@ def main():
             f"({tr:.2f} vs {tf:.2f} ms) {'PASS' if same and kept else 'FAIL'}",
             flush=True,
         )
+    # the held case's build twice in a prefill ELF
+    s, e, w = CASES["held"]
+    fixed, rt = kernels["held"]
+    qp, kvp = packed(e, lib)
+    want, _ = run(dev, fixed, s, qp, kvp, out)
+    a, b = s // 64 * blk, e // 64 * blk
+    runs = elf_twice(dev, rt, kernels["window"][1], s, qp, kvp, out)
+    same = all(np.array_equal(want[a:b], got[a:b]) for got in runs)
+    ok &= same
+    print(
+        f"elf_twice: {FA.name(*rt)} twice in a prefill ELF: {'bit-identical' if same else 'DIFFERENT'} "
+        f"{'PASS' if same else 'FAIL'}",
+        flush=True,
+    )
     print("PASS!" if ok else "FAIL!")
     sys.exit(0 if ok else 1)
 

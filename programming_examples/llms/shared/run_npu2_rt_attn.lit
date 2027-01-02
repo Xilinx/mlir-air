@@ -11,7 +11,9 @@
 // RUN: %run_on_npu2% %PYTHON %S/test_rt_attn.py | FileCheck %s
 // CHECK: stream: {{.*}} PASS
 // CHECK: stream_odd: {{.*}} PASS
+// CHECK: stream_round: {{.*}} PASS
 // CHECK: held: {{.*}} PASS
 // CHECK: window: {{.*}} PASS
 // CHECK: window_last: {{.*}} PASS
+// CHECK: elf_twice: {{.*}} PASS
 // CHECK: PASS!
