@@ -45,17 +45,17 @@
 // CHECK: aiex.dma_start_task(%[[B3]])
 // The fifth of each channel is the first that must wait: it may not start until
 // the task four back has retired.
-// CHECK: %[[A4:.*]] = aiex.dma_configure_task_for @chanA
 // CHECK: aiex.dma_await_task(%[[A0]])
+// CHECK: %[[A4:.*]] = aiex.dma_configure_task_for @chanA
 // CHECK: aiex.dma_start_task(%[[A4]])
-// CHECK: %[[B4:.*]] = aiex.dma_configure_task_for @chanB
 // CHECK: aiex.dma_await_task(%[[B0]])
+// CHECK: %[[B4:.*]] = aiex.dma_configure_task_for @chanB
 // CHECK: aiex.dma_start_task(%[[B4]])
-// CHECK: %[[A5:.*]] = aiex.dma_configure_task_for @chanA
 // CHECK: aiex.dma_await_task(%[[A1]])
+// CHECK: %[[A5:.*]] = aiex.dma_configure_task_for @chanA
 // CHECK: aiex.dma_start_task(%[[A5]])
-// CHECK: %[[B5:.*]] = aiex.dma_configure_task_for @chanB
 // CHECK: aiex.dma_await_task(%[[B1]])
+// CHECK: %[[B5:.*]] = aiex.dma_configure_task_for @chanB
 // CHECK: aiex.dma_start_task(%[[B5]])
 // An awaited task is freed by its await, so it must not also be freed here.
 // CHECK-NOT: aiex.dma_free_task(%[[A0]])
@@ -151,9 +151,9 @@ module {
 // CHECK-NOT: aiex.dma_await_task(%[[F0]])
 // CHECK-COUNT-8: aiex.dma_configure_task_for @foldB
 // CHECK-NOT: aiex.dma_await_task(%[[F0]])
-// CHECK: %[[F4:.*]] = aiex.dma_configure_task_for @foldA
 // CHECK: aiex.dma_await_task(%[[F0]])
-// CHECK-NEXT: aiex.dma_start_task(%[[F4]])
+// CHECK-NEXT: %[[F4:.*]] = aiex.dma_configure_task_for @foldA
+// CHECK: aiex.dma_start_task(%[[F4]])
 module {
   aie.device(npu1) {
     %shim_noc_tile_0_0 = aie.tile(0, 0)
@@ -270,12 +270,12 @@ module {
 // CHECK: aiex.dma_start_task(%[[K3]])
 // CHECK: %[[Q3:.*]] = aiex.dma_configure_task_for @passQ
 // CHECK: aiex.dma_start_task(%[[Q3]])
-// CHECK: %[[K4:.*]] = aiex.dma_configure_task_for @passK
 // CHECK: aiex.dma_await_task(%[[K0]])
-// CHECK-NEXT: aiex.dma_start_task(%[[K4]])
-// CHECK: %[[Q4:.*]] = aiex.dma_configure_task_for @passQ
+// CHECK-NEXT: %[[K4:.*]] = aiex.dma_configure_task_for @passK
+// CHECK: aiex.dma_start_task(%[[K4]])
 // CHECK: aiex.dma_await_task(%[[Q0]])
-// CHECK-NEXT: aiex.dma_start_task(%[[Q4]])
+// CHECK-NEXT: %[[Q4:.*]] = aiex.dma_configure_task_for @passQ
+// CHECK: aiex.dma_start_task(%[[Q4]])
 module {
   aie.device(npu2) {
     %shim_noc_tile_0_0 = aie.tile(0, 0)

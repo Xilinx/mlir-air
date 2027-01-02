@@ -4035,6 +4035,146 @@ static bool fillsL2BufferReadUnevenly(scf::ForOp for_op) {
   return uneven;
 }
 
+using ShimChannel = std::tuple<int64_t, int64_t, int64_t>;
+static FailureOr<SmallVector<ShimChannel>>
+shimChannelsOf(air::ChannelInterface op);
+
+// The shim allocation symbols air-to-aie gave a host transfer: `metadata`
+// when it is there, else the entry of `metadataArray` the bundle indices pick
+// (all of them when the indices are not constants).
+static FailureOr<SmallVector<StringRef>>
+shimSymbolsOf(air::ChannelInterface op) {
+  SmallVector<StringRef> symbols;
+  if (auto md = op->getAttrOfType<FlatSymbolRefAttr>("metadata")) {
+    symbols.push_back(md.getValue());
+  } else if (auto meta = op->getAttrOfType<ArrayAttr>("metadataArray")) {
+    SmallVector<Attribute> entries(meta.begin(), meta.end());
+    if (getConstantIntValues(getAsOpFoldResult(op.getIndices())) &&
+        air::getChannelDeclarationThroughSymbol(op)) {
+      auto i = air::getIndexToMetadataArrayFromChannelIndices(
+          cast<air::ChannelEndInterface>(op.getOperation()));
+      if (!i || *i < 0 || (size_t)*i >= meta.size())
+        return failure();
+      entries = {meta[*i]};
+    }
+    for (Attribute a : entries) {
+      auto entry = dyn_cast<DictionaryAttr>(a);
+      auto base = entry ? entry.getAs<StringAttr>("base") : StringAttr();
+      if (!base)
+        return failure();
+      symbols.push_back(base.getValue());
+    }
+  }
+  return symbols;
+}
+
+// maxInterleavedHostTransfers for `put`'s shim channel, in the devices that
+// place it: the tile's other channels and the chains their loops in the same
+// func could become, and whether the channel carries transfers outside
+// `for_op` there. The floor when the channel is not known yet.
+static int64_t interleavedChainRoom(scf::ForOp for_op,
+                                    air::ChannelInterface put,
+                                    const air::DmaBdLimits &limits) {
+  auto syms = shimSymbolsOf(put);
+  auto module = for_op->getParentOfType<ModuleOp>();
+  if (failed(syms) || syms->size() != 1 || !module)
+    return air::kMaxInterleavedHostTransfers;
+  // Only the devices that place this channel: other devices (another
+  // kernel's, in a module of several) use the tile at other times.
+  SmallVector<std::pair<AIE::DeviceOp, AIE::ShimDMAAllocationOp>> owners;
+  for (auto device : module.getOps<AIE::DeviceOp>())
+    if (auto alloc =
+            AIE::ShimDMAAllocationOp::getForSymbol(device, syms->front()))
+      owners.push_back({device, alloc});
+  if (owners.empty())
+    return air::kMaxInterleavedHostTransfers;
+  using Channel = std::tuple<Operation *, int64_t, int64_t>;
+  auto channelOf = [](AIE::ShimDMAAllocationOp a) -> Channel {
+    return {a.getTile().getDefiningOp(), int64_t(a.getChannelDir()),
+            int64_t(a.getChannelIndex())};
+  };
+  // Other transfers on the channel in the same program only: another func
+  // (another dispatch of a full ELF) runs at other times.
+  Operation *program = for_op->getParentOfType<func::FuncOp>();
+  if (!program)
+    program = module;
+  // The channels of `device` a host transfer may be queued on; none when the
+  // device does not place it, and failure when that cannot be told.
+  auto channelsIn =
+      [&](air::ChannelInterface c,
+          AIE::DeviceOp device) -> FailureOr<SmallVector<Channel>> {
+    auto cs = shimSymbolsOf(c);
+    if (failed(cs))
+      return failure();
+    SmallVector<Channel> out;
+    for (StringRef sym : *cs)
+      if (auto a = AIE::ShimDMAAllocationOp::getForSymbol(device, sym))
+        out.push_back(channelOf(a));
+    return out;
+  };
+  auto isHostTransfer = [](air::ChannelInterface c) {
+    auto ty = dyn_cast<BaseMemRefType>(c.getMemref().getType());
+    return ty && air::isL3(ty);
+  };
+  int64_t room = std::numeric_limits<int64_t>::max();
+  for (auto &owner : owners) {
+    AIE::DeviceOp device = owner.first;
+    AIE::ShimDMAAllocationOp own = owner.second;
+    SmallVector<Channel> peers;
+    for (auto alloc : device.getOps<AIE::ShimDMAAllocationOp>())
+      if (alloc.getTile().getDefiningOp() == own.getTile().getDefiningOp() &&
+          channelOf(alloc) != channelOf(own) &&
+          !llvm::is_contained(peers, channelOf(alloc)))
+        peers.push_back(channelOf(alloc));
+    bool shared = false;
+    program->walk([&](air::ChannelInterface c) {
+      if (shared || !isHostTransfer(c) || for_op->isAncestor(c))
+        return;
+      auto chs = channelsIn(c, device);
+      shared = failed(chs) || llvm::is_contained(*chs, channelOf(own));
+    });
+    // A peer may chain past the floor too, at the same time: count it at the
+    // transfers a trip of one of its loops sends, nested loops unrolled.
+    SmallVector<int64_t> peerChains(peers.size(), 0);
+    program->walk([&](scf::ForOp loop) {
+      if (loop == for_op || loop->isAncestor(for_op) ||
+          for_op->isAncestor(loop))
+        return;
+      int64_t n = 0;
+      std::optional<Channel> only;
+      bool one = true;
+      std::function<int64_t(Block *)> perTrip = [&](Block *b) -> int64_t {
+        int64_t k = 0;
+        for (Operation &o : *b) {
+          if (auto c = dyn_cast<air::ChannelInterface>(o)) {
+            if (!isHostTransfer(c))
+              continue;
+            auto chs = channelsIn(c, device);
+            if (failed(chs) || chs->size() != 1 || (only && *only != (*chs)[0]))
+              one = false;
+            else
+              only = (*chs)[0];
+            k++;
+          } else if (auto inner = dyn_cast<scf::ForOp>(o)) {
+            auto t = air::getStaticScfForTripCountAsInt(inner);
+            k += t.value_or(limits.numBDs) * perTrip(inner.getBody());
+          }
+        }
+        return k;
+      };
+      n = perTrip(loop.getBody());
+      if (!one || !only || n <= air::kMaxInterleavedHostTransfers)
+        return;
+      for (auto [i, peer] : llvm::enumerate(peers))
+        if (peer == *only)
+          peerChains[i] = std::max(peerChains[i], n);
+    });
+    room = std::min(room, air::maxInterleavedHostTransfers(limits.numBDs,
+                                                           peerChains, shared));
+  }
+  return room;
+}
+
 // Whether `for_op` sends several host transfers in turn on one channel slot,
 // each from an address that moves by a fixed amount every trip (zero for one
 // the trips re-send): all of its transfers are puts from L3 with static sizes
@@ -4049,8 +4189,7 @@ static bool fillsL2BufferReadUnevenly(scf::ForOp for_op) {
 static bool isInterleavedHostTransferLoop(scf::ForOp for_op) {
   SmallVector<air::ChannelInterface> chans(
       for_op.getBody()->getOps<air::ChannelInterface>());
-  if (chans.size() < 2 ||
-      (int64_t)chans.size() > air::kMaxInterleavedHostTransfers)
+  if (chans.size() < 2)
     return false;
   auto trip = air::getStaticScfForTripCountAsInt(for_op);
   auto step = getConstantIntValue(for_op.getStep());
@@ -4060,6 +4199,9 @@ static bool isInterleavedHostTransferLoop(scf::ForOp for_op) {
   air::DmaBdLimits limits =
       air::getDmaBdLimits(first.getOperation(), air::MemorySpace::L3);
   if (limits.dims < 0 || *trip > limits.maxIterWrap)
+    return false;
+  if ((int64_t)chans.size() > air::kMaxInterleavedHostTransfers &&
+      (int64_t)chans.size() > interleavedChainRoom(for_op, first, limits))
     return false;
   for (air::ChannelInterface c : chans) {
     auto ty = dyn_cast<BaseMemRefType>(c.getMemref().getType());
@@ -10671,32 +10813,12 @@ static llvm::SetVector<Value> tokensWaitedOn(Operation *op) {
 // constants, and every device's when devices name its symbol differently.
 // Failure if one of them cannot be told yet (an unplaced shim tile with no
 // column hint).
-using ShimChannel = std::tuple<int64_t, int64_t, int64_t>;
 static FailureOr<SmallVector<ShimChannel>>
 shimChannelsOf(air::ChannelInterface op) {
-  SmallVector<StringRef> symbols;
-  // lowering takes `metadata` when it is there, else the entry of
-  // `metadataArray` the bundle indices pick
-  if (auto md = op->getAttrOfType<FlatSymbolRefAttr>("metadata")) {
-    symbols.push_back(md.getValue());
-  } else if (auto meta = op->getAttrOfType<ArrayAttr>("metadataArray")) {
-    SmallVector<Attribute> entries(meta.begin(), meta.end());
-    if (getConstantIntValues(getAsOpFoldResult(op.getIndices())) &&
-        air::getChannelDeclarationThroughSymbol(op)) {
-      auto i = air::getIndexToMetadataArrayFromChannelIndices(
-          cast<air::ChannelEndInterface>(op.getOperation()));
-      if (!i || *i < 0 || (size_t)*i >= meta.size())
-        return failure();
-      entries = {meta[*i]};
-    }
-    for (Attribute a : entries) {
-      auto entry = dyn_cast<DictionaryAttr>(a);
-      auto base = entry ? entry.getAs<StringAttr>("base") : StringAttr();
-      if (!base)
-        return failure();
-      symbols.push_back(base.getValue());
-    }
-  }
+  auto syms = shimSymbolsOf(op);
+  if (failed(syms))
+    return failure();
+  SmallVector<StringRef> symbols = *syms;
   SmallVector<ShimChannel> channels;
   auto module = op->getParentOfType<ModuleOp>();
   if (!symbols.empty() && !module)

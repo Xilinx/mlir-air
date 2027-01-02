@@ -32,10 +32,10 @@ module {
   // CHECK: dma_configure_task_for @D
   // CHECK: dma_configure_task_for @D
   // CHECK: dma_configure_task_for @D
-  // CHECK: dma_configure_task_for @A
   // CHECK: dma_await_task
   // CHECK: dma_configure_task_for @A
   // CHECK: dma_await_task
+  // CHECK: dma_configure_task_for @A
   // CHECK: dma_await_task
   // CHECK: dma_configure_task_for @D
   func.func @conflicting_caps(%arg0: memref<64xi32>, %arg1: memref<64xi32>, %arg2: memref<64xi32>) {
@@ -90,11 +90,11 @@ module {
   // CHECK: dma_configure_task_for @B
   // CHECK: dma_configure_task_for @B
   // CHECK: dma_configure_task_for @B
+  // CHECK: dma_await_task
   // CHECK: dma_configure_task_for @B
-  // CHECK: dma_await_task
   // CHECK: dma_start_task
-  // CHECK: dma_configure_task_for @C
   // CHECK: dma_await_task
+  // CHECK: dma_configure_task_for @C
   func.func @peer_feed_cap(%arg0: memref<64xi32>, %arg1: memref<64xi32>, %arg2: memref<64xi32>) {
     %c0 = arith.constant 0 : i64
     %c1 = arith.constant 1 : i64

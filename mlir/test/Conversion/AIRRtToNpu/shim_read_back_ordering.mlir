@@ -138,8 +138,8 @@ module {
 // CHECK: aiex.dma_start_task(%[[B2]])
 // CHECK: %[[B3:.*]] = aiex.dma_configure_task_for @B
 // CHECK: aiex.dma_start_task(%[[B3]])
-// CHECK-NEXT: %[[C4:.*]] = aiex.dma_configure_task_for @C
-// CHECK: aiex.dma_await_task(%[[C0]])
+// CHECK-NEXT: aiex.dma_await_task(%[[C0]])
+// CHECK: %[[C4:.*]] = aiex.dma_configure_task_for @C
 // CHECK: aiex.dma_start_task(%[[C4]])
 // CHECK: %[[C5:.*]] = aiex.dma_configure_task_for @C
 // CHECK: aiex.dma_start_task(%[[C5]])
@@ -201,8 +201,8 @@ module {
 // CHECK: aiex.dma_start_task(%[[A3]])
 // CHECK-NEXT: %[[D1:.*]] = aiex.dma_configure_task_for @D
 // CHECK: aiex.dma_start_task(%[[D1]])
-// CHECK-NEXT: %[[A4:.*]] = aiex.dma_configure_task_for @A
-// CHECK: aiex.dma_await_task(%[[A0]])
+// CHECK-NEXT: aiex.dma_await_task(%[[A0]])
+// CHECK: %[[A4:.*]] = aiex.dma_configure_task_for @A
 // CHECK: aiex.dma_start_task(%[[A4]])
 // CHECK: %[[A5:.*]] = aiex.dma_configure_task_for @A
 // CHECK: aiex.dma_start_task(%[[A5]])

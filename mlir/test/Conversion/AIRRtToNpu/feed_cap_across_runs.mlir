@@ -22,12 +22,13 @@
 // CHECK: %[[F3:.*]] = aiex.dma_configure_task_for @feed
 // CHECK-NOT: aiex.dma_await_task
 // CHECK: aiex.dma_start_task(%[[F3]])
-// CHECK: %[[F4:.*]] = aiex.dma_configure_task_for @feed
+// The cap wait precedes the configure: the new task holds its BD from there.
 // CHECK: aiex.dma_await_task(%[[F0]])
-// CHECK-NEXT: aiex.dma_start_task(%[[F4]])
-// CHECK: %[[F5:.*]] = aiex.dma_configure_task_for @feed
+// CHECK-NEXT: %[[F4:.*]] = aiex.dma_configure_task_for @feed
+// CHECK: aiex.dma_start_task(%[[F4]])
 // CHECK: aiex.dma_await_task(%[[F1]])
-// CHECK-NEXT: aiex.dma_start_task(%[[F5]])
+// CHECK-NEXT: %[[F5:.*]] = aiex.dma_configure_task_for @feed
+// CHECK: aiex.dma_start_task(%[[F5]])
 // CHECK-NOT: aiex.dma_free_task(%[[F0]])
 // CHECK-NOT: aiex.dma_free_task(%[[F1]])
 // CHECK: aiex.dma_free_task(%[[F2]])
@@ -247,13 +248,13 @@ module {
 // CHECK: %[[F1:.*]] = aiex.dma_configure_task_for @feed
 // CHECK: aiex.dma_await_task(%[[D:.*]])
 // CHECK: aiex.dma_configure_task_for @feed_alias
-// CHECK-NOT: aiex.dma_await_task
-// CHECK: %[[F4:.*]] = aiex.dma_configure_task_for @feed_alias
+// CHECK-NOT: aiex.dma_configure_task_for
 // CHECK: aiex.dma_await_task(%[[F0]])
-// CHECK-NEXT: aiex.dma_start_task(%[[F4]])
-// CHECK: %[[F5:.*]] = aiex.dma_configure_task_for @feed_alias
+// CHECK-NEXT: %[[F4:.*]] = aiex.dma_configure_task_for @feed_alias
+// CHECK: aiex.dma_start_task(%[[F4]])
 // CHECK: aiex.dma_await_task(%[[F1]])
-// CHECK-NEXT: aiex.dma_start_task(%[[F5]])
+// CHECK-NEXT: %[[F5:.*]] = aiex.dma_configure_task_for @feed_alias
+// CHECK: aiex.dma_start_task(%[[F5]])
 module {
   aie.device(npu2) {
     %t0 = aie.tile(0, 0)

@@ -562,3 +562,199 @@ module {
     return
   }
 }
+
+// -----
+
+// Eight pieces a trip on a shim tile whose two other channels hold at most
+// four tasks each: the chain of eight BDs fits the tile's sixteen.
+
+// CHECK-LABEL: aie.runtime_sequence @room_sequence
+// CHECK: %[[T:.*]] = aiex.dma_configure_task_for @in0 {
+// CHECK-COUNT-7: aie.next_bd
+// CHECK: } {issue_token = true, repeat_count = 6 : i32}
+// CHECK-NOT: aiex.dma_configure_task_for @in0
+module {
+  aie.device(npu2) @room {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @in0(%tile_0_0, MM2S, 1)
+    aie.shim_dma_allocation @in1(%tile_0_0, MM2S, 0)
+    aie.shim_dma_allocation @out0(%tile_0_0, S2MM, 0)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "room"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "room"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @room_host(%arg0: memref<32x312x4608xi8>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c7 = arith.constant 7 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c239616_i64 = arith.constant 239616 : i64
+    %o0 = arith.constant 0 : i64
+    %o1 = arith.constant 5750784 : i64
+    %o2 = arith.constant 11501568 : i64
+    %o3 = arith.constant 17252352 : i64
+    %o4 = arith.constant 23003136 : i64
+    %o5 = arith.constant 28753920 : i64
+    %o6 = arith.constant 34504704 : i64
+    %o7 = arith.constant 40255488 : i64
+    %id = arith.constant 4 : i32
+    %p = airrt.segment_load "room" : i64
+    %h = airrt.herd_load "herd_0" () {segment_name = "room"} : () -> i64
+    %e0 = airrt.wait_all : !airrt.event
+    %r = scf.for %k = %c0 to %c7 step %c1 iter_args(%prev = %e0) -> (!airrt.event) {
+      %d0 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o0], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %d1 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o1], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %d2 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o2], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %d3 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o3], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %d4 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o4], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %d5 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o5], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %d6 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o6], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %d7 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o7], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %w = airrt.wait_all %prev, %d0, %d1, %d2, %d3, %d4, %d5, %d6, %d7 : !airrt.event
+      scf.yield %w : !airrt.event
+    }
+    airrt.wait_all %r {"air.launch_end"}
+    return
+  }
+}
+
+// -----
+
+// With a third other channel on the tile there is room for four BDs only:
+// the loop is not chained.
+
+// CHECK-LABEL: aie.runtime_sequence @no_room_sequence
+// CHECK-NOT: aie.next_bd
+// CHECK: aie.end
+module {
+  aie.device(npu2) @no_room {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @in0(%tile_0_0, MM2S, 1)
+    aie.shim_dma_allocation @in1(%tile_0_0, MM2S, 0)
+    aie.shim_dma_allocation @out0(%tile_0_0, S2MM, 0)
+    aie.shim_dma_allocation @out1(%tile_0_0, S2MM, 1)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "no_room"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "no_room"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @no_room_host(%arg0: memref<32x312x4608xi8>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c7 = arith.constant 7 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c239616_i64 = arith.constant 239616 : i64
+    %o0 = arith.constant 0 : i64
+    %o1 = arith.constant 5750784 : i64
+    %o2 = arith.constant 11501568 : i64
+    %o3 = arith.constant 17252352 : i64
+    %o4 = arith.constant 23003136 : i64
+    %o5 = arith.constant 28753920 : i64
+    %o6 = arith.constant 34504704 : i64
+    %o7 = arith.constant 40255488 : i64
+    %id = arith.constant 4 : i32
+    %p = airrt.segment_load "no_room" : i64
+    %h = airrt.herd_load "herd_0" () {segment_name = "no_room"} : () -> i64
+    %e0 = airrt.wait_all : !airrt.event
+    %r = scf.for %k = %c0 to %c7 step %c1 iter_args(%prev = %e0) -> (!airrt.event) {
+      %d0 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o0], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %d1 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o1], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %d2 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o2], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %d3 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o3], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %d4 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o4], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %d5 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o5], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %d6 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o6], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %d7 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o7], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %w = airrt.wait_all %prev, %d0, %d1, %d2, %d3, %d4, %d5, %d6, %d7 : !airrt.event
+      scf.yield %w : !airrt.event
+    }
+    airrt.wait_all %r {"air.launch_end"}
+    return
+  }
+}
+
+// -----
+
+// Two such loops on the two MM2S channels of one tile: as chains both would
+// hold eight BDs at once, with the drain's four, 20 of 16. Each counts the
+// other at its chain, so neither is chained.
+
+// CHECK-LABEL: aie.runtime_sequence @two_long_sequence
+// CHECK-NOT: aie.next_bd
+// CHECK: aie.end
+module {
+  aie.device(npu2) @two_long {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @in0(%tile_0_0, MM2S, 1)
+    aie.shim_dma_allocation @in1(%tile_0_0, MM2S, 0)
+    aie.shim_dma_allocation @out0(%tile_0_0, S2MM, 0)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "two_long"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "two_long"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @two_long_host(%arg0: memref<32x312x4608xi8>, %arg1: memref<32x312x4608xi8>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c7 = arith.constant 7 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c239616_i64 = arith.constant 239616 : i64
+    %o0 = arith.constant 0 : i64
+    %o1 = arith.constant 5750784 : i64
+    %o2 = arith.constant 11501568 : i64
+    %o3 = arith.constant 17252352 : i64
+    %o4 = arith.constant 23003136 : i64
+    %o5 = arith.constant 28753920 : i64
+    %o6 = arith.constant 34504704 : i64
+    %o7 = arith.constant 40255488 : i64
+    %id = arith.constant 4 : i32
+    %p = airrt.segment_load "two_long" : i64
+    %h = airrt.herd_load "herd_0" () {segment_name = "two_long"} : () -> i64
+    %e0 = airrt.wait_all : !airrt.event
+    %ra = scf.for %k = %c0 to %c7 step %c1 iter_args(%prev = %e0) -> (!airrt.event) {
+      %a0 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o0], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %a1 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o1], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %a2 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o2], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %a3 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o3], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %a4 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o4], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %a5 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o5], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %a6 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o6], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %a7 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %o7], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in0} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %w = airrt.wait_all %prev, %a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7 : !airrt.event
+      scf.yield %w : !airrt.event
+    }
+    %rb = scf.for %k = %c0 to %c7 step %c1 iter_args(%prev = %e0) -> (!airrt.event) {
+      %b0 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %o0], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in1} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %b1 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %o1], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in1} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %b2 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %o2], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in1} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %b3 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %o3], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in1} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %b4 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %o4], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in1} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %b5 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %o5], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in1} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %b6 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %o6], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in1} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %b7 = airrt.dma_memcpy_nd(%id, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %o7], [%c1_i64, %c1_i64, %c1_i64, %c239616_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @in1} : (i32, i64, i64, memref<32x312x4608xi8>) : !airrt.event
+      %w = airrt.wait_all %prev, %b0, %b1, %b2, %b3, %b4, %b5, %b6, %b7 : !airrt.event
+      scf.yield %w : !airrt.event
+    }
+    airrt.wait_all %ra, %rb {"air.launch_end"}
+    return
+  }
+}
