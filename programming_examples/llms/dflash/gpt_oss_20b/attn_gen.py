@@ -541,7 +541,14 @@ def sim_init(seed=0):
 
 itin.TABLE.setdefault(
     "DIVS",
-    ("II_DIVS", "alu", {"d0": 1, "sd_out": 1, "sd": 1, "s0": 1, "s1": 1}, {}, [], None),
+    (
+        "II_DIVS",
+        "alu",
+        {"d0": 1, "sd_out": 1, "sd": 1, "s0": 1, "s1": 1},
+        {},
+        [("L_RM_PORT", 0), ("L_WM_PORT", 0)],
+        None,
+    ),
 )
 
 

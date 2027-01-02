@@ -1297,6 +1297,8 @@ class Sim:
                 self.mem[p : p + 64] = np.frombuffer(bytes(self.fifo[:64]), np.uint8)
                 del self.fifo[:64]
                 p += 64
+            # a partial word goes out too; it stays in the stream, and the next push rewrites the word
+            self.mem[p : p + len(self.fifo)] = np.frombuffer(bytes(self.fifo), np.uint8)
             out += [("p2", p, d("ptr_out"))]
         elif k == "st":
             p = v["ptr"]

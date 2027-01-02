@@ -175,6 +175,14 @@ class Functions(unittest.TestCase):
                     self.assertEqual(text[n - 1], ".p2align 4", line)
 
 
+class WritePorts(unittest.TestCase):
+    def test_move_not_in_a_compare_write_cycle(self):
+        # a compare's scalar result and a mv-slot move share the register write port: the move waits
+        cmp, mov = P.veqz32("r24", "x11"), P.mov_p("r27", "r23")
+        schedule([P.veqz32("r23", "x9"), cmp, mov])
+        self.assertNotEqual(mov.T, cmp.T + 1)
+
+
 class Immediates(unittest.TestCase):
     def test_add_immediate_range(self):
         # the assembler wraps an add immediate past 7 bits to its low bits without an error
