@@ -363,6 +363,7 @@ class RtPrefill:
                 ec.close()
         # a continuation's blocks (from a row past 0) on the attention's
         # run-time builds; a prompt's from its first row on its fixed kernels
+        # while their keys are held (rt_attn.kernel)
         self.fa.prepare(b0, b1, gm, rt=self.x0 > 0)
         self.G = {op: v[gm] for op, v in self.gx.items()}
         self.g = self.G["qgkv"]
