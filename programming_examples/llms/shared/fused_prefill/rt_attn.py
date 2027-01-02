@@ -12,14 +12,16 @@ attention.
 
 A kernel per half: the queries of its rows over the keys up to its end, on
 tensors laid out for the build's longest prompt, causal or (a model with a
-sliding window, past the window) windowed. Where a stage's keys fit its
-memtile, the kernel is a run-time build (flash_attn_bfp16's nlx): one per
-number of q passes, window and key cap (caps: the most keys two memtile
-buffers hold, and one), its first q pass a run-time argument (a full ELF whose
-scratchpad parameters the host writes per first q pass); a half past the held keys
-(the kernel streams them) runs a fixed ELF kernel of its own rows. Each is on
-a hw context of its own, opened when a block needs it. `desc` is an
-rt_models.RtDesc.
+sliding window, past the window) windowed. A prompt from its first row runs
+fixed kernels of its halves' rows; a continuation's halves, which may start at
+any q pass, run run-time builds (flash_attn_bfp16's nlx): one per number of q
+passes, window and key cap (caps: the most keys two memtile buffers hold, and
+one; past those, a causal build whose keys stream, as a fixed kernel's do),
+its first q pass a run-time argument (a full ELF whose scratchpad parameters
+the host writes per first q pass). A windowed build loads only its window's
+keys, which every cap holds. So the run-time builds are as many at any longest
+prompt. Each kernel is on a hw context of its own, opened when a block needs
+it. `desc` is an rt_models.RtDesc.
 
 """
 
@@ -97,19 +99,33 @@ def caps(desc):
 def kernel(desc, s, e, windowed, rt=False):
     """The kernel of a half [s, e) (rows, whole STEPs): the fixed one (seq e,
     window, q0 s, q1 e, rows); with rt (a continuation's half, which may start
-    at any q pass), a run-time build ("rt", q passes, window, key cap, rows)
-    where its keys are held, the smallest cap that holds them (the same
-    memtile buffers as the fixed kernel's of seq e). A sliding layer's half
-    whose keys reach past the window takes the windowed kernel, the causal
-    one otherwise. A prompt from its first row keeps the fixed kernels,
-    which run a little faster than a run-time build of the same rows."""
+    at any q pass), a run-time build ("rt", q passes, window, key cap, rows):
+    the smallest cap whose memtile buffers hold the keys a stage loads (the
+    same as the fixed kernel's of seq e), or past the held cap `rows`, a build
+    whose keys stream as a fixed kernel's do past it. A sliding layer's half
+    whose keys reach past the window takes the windowed kernel, the causal one
+    otherwise; a windowed run-time build loads only the keys from its first
+    pass's window on (flash_attn_bfp16.runtime_args' SPAN), which every cap
+    holds. A prompt from its first row keeps the fixed kernels, which run a
+    little faster than a run-time build of the same rows."""
+    from air_examples.llms.shared.builders.flash_attn_bfp16 import runtime_args
+
     rows = padded(desc.max_len)
     w = desc.window if windowed and desc.window and e > desc.window else None
-    two, held = caps(desc)
-    cap = two if e <= two else held if e <= held else None
-    if cap is None or not rt:
+    if not rt:
         return (e, w, s, e, rows)
-    return ("rt", (e - s) // 256, w, cap, rows)
+    nlx = (e - s) // 256
+    # the key blocks (256 rows each) a stage loads: KC, or with a window SPAN
+    args = runtime_args(s // 256, nlx, w)
+    keys = (args[3] if w else args[1]) * 256
+    two, held = caps(desc)
+    if w and keys > held:
+        raise NotImplementedError(
+            f"window {w}: a half's keys in view ({keys}) past the keys a "
+            f"memtile holds ({held})"
+        )
+    cap = two if keys <= two else held if keys <= held else rows
+    return ("rt", nlx, w, cap, rows)
 
 
 def halves(r0, r1, gm):
@@ -148,13 +164,22 @@ def variants(desc):
                 if v not in out:
                     out.append(v)
     rows = padded(desc.max_len)
-    for cap in sorted(set(caps(desc))):
-        wins = [None] + ([desc.window] if desc.window and cap > desc.window else [])
-        for w in wins:
-            for nlx in range(1, desc.gms[-1] // 256 + 1):
-                v = ("rt", nlx, w, cap, rows)
-                if v not in out:
-                    out.append(v)
+    two, held = caps(desc)
+    if desc.window:  # every half's keys in view held (kernel), whatever its place
+        nlx = desc.gms[-1] // 256
+        for lx0 in range(0, min(desc.window // 128 + 4, rows // 256 - nlx + 1)):
+            kernel(desc, lx0 * 256, (lx0 + nlx) * 256, True, rt=True)
+    # the causal builds' caps (and past the held keys, a streamed build's),
+    # the windowed ones' (which hold their keys, SPAN, whatever the pass)
+    causal = sorted({two, held} | ({rows} if rows > held else set()))
+    builds = [(cap, None) for cap in causal]
+    if desc.window:
+        builds += [(cap, desc.window) for cap in sorted({two, held})]
+    for cap, w in builds:
+        for nlx in range(1, desc.gms[-1] // 256 + 1):
+            v = ("rt", nlx, w, cap, rows)
+            if v not in out:
+                out.append(v)
     return out
 
 
@@ -341,7 +366,10 @@ class _RtKernel:
         self.kern = xrt.ext.kernel(self.hc, path.with_suffix(".kernel").read_text())
         self.params = str(path.with_suffix(".params.txt"))
         self.host = _HostSide(str(path.with_suffix(".host")))
+        from air_examples.llms.shared.builders.flash_attn_bfp16 import rt_window
+
         self.nlx, self.window = key[1], key[2]
+        self.kw = rt_window(key[3], desc.dh)
         self.runs = {}
 
     def run(self, lx0, bos):
@@ -353,7 +381,7 @@ class _RtKernel:
         if lx0 not in self.runs:
             r = xrt.run(self.kern)
             sp = ParameterScratchpad(r, self.params, device=self.dev)
-            args = runtime_args(lx0, self.nlx, self.window)
+            args = runtime_args(lx0, self.nlx, self.window, self.kw)
             scalars = {3 + i: v for i, v in enumerate(args)}
             for nm, v in self.host.parameters(self.params, scalars):
                 sp.write(nm, np.int32(v))
@@ -466,12 +494,19 @@ class FaAttn:
         bos = (self.bos[0], self.kv_bos[j], self.bos[1])
         if self.ec is not None:
             from air_examples.llms.shared.builders.flash_attn_bfp16 import (
+                rt_window,
                 runtime_args,
             )
 
             f, ec = elf_name(v), self.ec
-            scalars = runtime_args(r0 // 256, v[1], v[2]) if v[0] == "rt" else []
-            ec.use(ec.device[f], bos)
+            scalars = (
+                runtime_args(r0 // 256, v[1], v[2], rt_window(v[3], self.desc.dh))
+                if v[0] == "rt"
+                else []
+            )
+            # a run-time build's runs write its memtile chains' buffer
+            # descriptors: run again, its device is configured afresh
+            ec.use(ec.device[f], bos, again=v[0] == "rt")
             return ec.run_now(f"run_{f}", bos, scalars), time.perf_counter(), r0, r1
         if v[0] == "rt":
             r = self.ctx[v].run(r0 // 256, bos)

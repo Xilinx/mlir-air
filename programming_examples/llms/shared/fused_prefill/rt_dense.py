@@ -357,13 +357,12 @@ class RtLayerPrefill(WrappedPrefill):
 
     def continues_from(self, ids, past):
         """past, when a prompt ids whose first past tokens continue the
-        context can run as a continuation: rt still has some of those rows
-        and its attention holds all of ids's keys. Otherwise 0, a whole
-        prompt."""
+        context can run as a continuation: rt still has some of those rows.
+        Otherwise 0, a whole prompt."""
         ids = [int(t) for t in np.asarray(ids).reshape(-1)]
         if not past or not self.rt.resume_row(ids, past):
             return 0
-        return past if FA.padded(len(ids)) <= FA.caps(self.rt.desc)[1] else 0
+        return past
 
     def forget(self):
         """The context moves on without rt's kept keys and values (another

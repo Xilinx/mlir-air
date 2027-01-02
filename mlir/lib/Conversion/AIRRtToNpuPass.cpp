@@ -1021,6 +1021,18 @@ iterationRows(MemRefType memTy, const xilinx::air::DmaBdLimits &limits,
                   : std::make_pair(most, row);
 }
 
+// A contiguous run of n elements as the fewest rows (rows, row elements) that
+// a BD's innermost wrap holds in whole address granules; {0, 0} when none do.
+static std::pair<int64_t, int64_t>
+contiguousRows(int64_t n, int64_t bits,
+               const xilinx::air::DmaBdLimits &limits) {
+  for (int64_t k = 1; k <= std::min<int64_t>(n, limits.maxWrap); k++)
+    if (n % k == 0 && n / k * bits % limits.granuleBits == 0 &&
+        n / k * bits / limits.granuleBits <= limits.maxWrap)
+      return {k, n / k};
+  return {0, 0};
+}
+
 // Move a runtime BD length and an offset taken from a sequence argument into
 // scratchpad parameters, as the DMA lowering does when it can see them.
 static void parameterizeRuntimeBD(ModuleOp module, xilinx::AIE::DMABDOp bd) {
@@ -2164,6 +2176,19 @@ struct DmaToNpuPattern : public OpConversionPattern<airrt::DmaMemcpyNdOp> {
         if (staticSizes[i] > 1 || i == 3)
           dimLayouts.push_back(
               AIE::BDDimLayoutAttr::get(ctx, staticSizes[i], staticStrides[i]));
+      // A lone contiguous run per step past the innermost wrap (a block of
+      // keys, say) goes as rows the wrap holds.
+      if (dimLayouts.size() == 2 && dimLayouts[1].getStride() == 1) {
+        air::DmaBdLimits lim = air::getDmaBdLimits(op, air::MemorySpace::L3);
+        int64_t n = dimLayouts[1].getSize();
+        if (auto [k, row] =
+                contiguousRows(n, memTy.getElementTypeBitWidth(), lim);
+            k > 1) {
+          dimLayouts.pop_back();
+          dimLayouts.push_back(AIE::BDDimLayoutAttr::get(ctx, k, row));
+          dimLayouts.push_back(AIE::BDDimLayoutAttr::get(ctx, row, 1));
+        }
+      }
       transferLen = 0;
       // the dimensions outside it (stride 0 or extent 1, or the one that
       // steps) repeat it
@@ -2290,12 +2315,8 @@ struct DmaToNpuPattern : public OpConversionPattern<airrt::DmaMemcpyNdOp> {
       } else if (staticStrides[3] == 1) {
         // One contiguous run per step: split it into rows the innermost wrap
         // holds.
-        int64_t n = staticSizes[3];
-        for (int64_t k = 1; k <= std::min<int64_t>(n, lim.maxWrap); k++)
-          if (n % k == 0 && wrap(n / k)) {
-            inner = {{k, n / k}, {n / k, 1}};
-            break;
-          }
+        if (auto [k, row] = contiguousRows(staticSizes[3], bits, lim); k)
+          inner = {{k, row}, {row, 1}};
       }
       // The length's unit must be whole 16-byte blocks.
       int64_t unitBits = stepUnit * transferLen * bits;

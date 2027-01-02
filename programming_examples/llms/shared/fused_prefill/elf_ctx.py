@@ -224,12 +224,15 @@ class ElfCtx:
 
     # ---- the array's configuration ----
 
-    def use(self, device, bos=()):
-        """device configured and kept, unless it already is. The switch is
-        queued, not waited for: the context runs its runs in order, so the
-        caller's runs start after it. The previous switch is checked first,
-        so no more than one switch's runs are ever outstanding."""
-        if self.cur == device:
+    def use(self, device, bos=(), again=False):
+        """device configured and kept, unless it already is (with again,
+        configured afresh even so: a device whose runs write the buffer
+        descriptors of its memtile chains, which run on after its run ends,
+        cannot run twice on one configuration). The switch is queued, not
+        waited for: the context runs its runs in order, so the caller's runs
+        start after it. The previous switch is checked first, so no more than
+        one switch's runs are ever outstanding."""
+        if self.cur == device and not again:
             return
         t0 = time.perf_counter()
         self._settle()
