@@ -13,15 +13,15 @@ attention.
 A kernel per half: the queries of its rows over the keys up to its end, on
 tensors laid out for the build's longest prompt, causal or (a model with a
 sliding window, past the window) windowed. A prompt from its first row runs
-fixed kernels of its halves' rows; a continuation's halves, which may start at
-any q pass, run run-time builds (flash_attn_bfp16's nlx): one per number of q
-passes, window and key cap (caps: the most keys two memtile buffers hold, and
-one; past those, a causal build whose keys stream, as a fixed kernel's do),
-its first q pass a run-time argument (a full ELF whose scratchpad parameters
-the host writes per first q pass). A windowed build loads only its window's
-keys, which every cap holds. So the run-time builds are as many at any longest
-prompt. Each kernel is on a hw context of its own, opened when a block needs
-it. `desc` is an rt_models.RtDesc.
+fixed kernels of its halves' rows while their keys are held in a memtile; past
+those, and for a continuation's halves, which may start at any q pass, it runs
+run-time builds (flash_attn_bfp16's nlx): one per number of q passes, window
+and key cap (caps: the most keys two memtile buffers hold, and one; past
+those, a causal build whose keys stream), its first q pass a run-time argument
+(a full ELF whose scratchpad parameters the host writes per first q pass). A
+windowed build loads only its window's keys, which every cap holds. So the
+kernels are as many at any longest prompt. Each kernel is on a hw context of
+its own, opened when a block needs it. `desc` is an rt_models.RtDesc.
 
 """
 
@@ -106,19 +106,21 @@ def kernel(desc, s, e, windowed, rt=False):
     whose keys reach past the window takes the windowed kernel, the causal one
     otherwise; a windowed run-time build loads only the keys from its first
     pass's window on (flash_attn_bfp16.runtime_args' SPAN), which every cap
-    holds. A prompt from its first row keeps the fixed kernels, which run a
-    little faster than a run-time build of the same rows."""
+    holds. A prompt from its first row keeps the fixed kernels while its keys
+    are held (they run a little faster than a run-time build of the same
+    rows); past them its halves take the run-time builds too (as fast where
+    the keys stream, faster where a window holds them)."""
     from air_examples.llms.shared.builders.flash_attn_bfp16 import runtime_args
 
     rows = padded(desc.max_len)
     w = desc.window if windowed and desc.window and e > desc.window else None
-    if not rt:
+    two, held = caps(desc)
+    if not rt and e <= held:
         return (e, w, s, e, rows)
     nlx = (e - s) // 256
     # the key blocks (256 rows each) a stage loads: KC, or with a window SPAN
     args = runtime_args(s // 256, nlx, w)
     keys = (args[3] if w else args[1]) * 256
-    two, held = caps(desc)
     if w and keys > held:
         raise NotImplementedError(
             f"window {w}: a half's keys in view ({keys}) past the keys a "
@@ -154,8 +156,9 @@ def runs(desc, r0, r1, gm, rt=False):
 
 def variants(desc):
     """Every kernel a prompt of up to desc.max_len rows takes (its blocks'
-    halves, half_rows); and every run-time build a continuation takes, whose
-    halves start at any q pass (every number of passes a half holds)."""
+    halves, half_rows: fixed ones while the keys are held); and every
+    run-time build, whose halves start at any q pass (every number of passes a
+    half holds)."""
     out = []
     for n in range(STEP, padded(desc.max_len) + 1, STEP):
         for r0, r1 in blocks(desc, n):

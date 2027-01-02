@@ -72,6 +72,12 @@ def packed(n, lib):
     return qp, kvp
 
 
+def fixed_kernel(s, e, windowed):
+    """The fixed kernel (rt_attn.kernel's tuple) of the queries of rows [s, e), whatever rt_attn picks."""
+    w = DESC.window if windowed and e > DESC.window else None
+    return (e, w, s, e, ROWS)
+
+
 def run(dev, v, s, qp, kvp, out):
     """Kernel v's pa (every row, from a pa of 0xA5 bytes) and its device time in ms."""
     import pyxrt as xrt
@@ -142,7 +148,7 @@ def main():
     out = Path("rt_attn_builds").resolve()
     out.mkdir(exist_ok=True)
     kernels = {
-        nm: (FA.kernel(DESC, s, e, w, rt=False), FA.kernel(DESC, s, e, w, rt=True))
+        nm: (fixed_kernel(s, e, w), FA.kernel(DESC, s, e, w, rt=True))
         for nm, (s, e, w) in CASES.items()
     }
     built = set()
