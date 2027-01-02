@@ -1,11 +1,12 @@
 # Copyright (C) 2027, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """fused_prefill.prompt_rows: the prompt checks and the row a continued prefill runs from (the kept prefix's block),
-as RtPrefill (64-row blocks) and MoEPrefill (128) take them. Host only."""
+as RtPrefill (64-row blocks) and MoEPrefill (128) take them, and the decode rows MoEPrefill.import_kv takes.
+Host only."""
 
 import unittest
 
-from shared.fused_prefill.prompt_rows import check_prompt, resume_from
+from shared.fused_prefill.prompt_rows import check_prompt, import_rows, resume_from
 
 
 class CheckPrompt(unittest.TestCase):
@@ -48,6 +49,22 @@ class ResumeFrom(unittest.TestCase):
         # a shorter prompt than the kept one, past past its end: the scan stops at its length
         ids = self.kept[:150]
         self.assertEqual(resume_from(self.kept, 700, ids, 700, 128), 128)
+
+
+class ImportRows(unittest.TestCase):
+    kept = list(range(1000, 1700))
+
+    def test_rows_past_the_kept_chunk(self):
+        ids = self.kept + [5] * 100  # 100 decoded tokens
+        self.assertEqual(import_rows(self.kept, 700, ids, 4096, 128), (640, 800))
+
+    def test_nothing_to_take(self):
+        self.assertIsNone(import_rows(self.kept, 700, self.kept, 4096, 128))
+        self.assertIsNone(import_rows(self.kept, 0, self.kept + [5], 4096, 128))
+
+    def test_longer_than_max_len(self):
+        with self.assertRaises(ValueError):
+            import_rows(self.kept, 700, self.kept + [5] * 4000, 4096, 128)
 
 
 if __name__ == "__main__":

@@ -459,10 +459,12 @@ def layer_inputs(w, layers, we):
     return np.stack(WD), M, qkn
 
 
-class HyDecoder(DL.Decoder):
+class HyDecoder(MD.KVRows, DL.Decoder):
     """The layers' ELFs and the LM head's, their buffers, and a run of each.
     Per token the host writes x, the layers' RoPE rows and L, and runs the
     layers' ELF with the shortest cache read that covers L."""
+
+    DK = DK
 
     def __init__(self, decs, lart, w, layers, lm_args, waves, pw, cap, we_slack=0):
         """decs: (positions read, ELF artifact, params.txt) per layers' ELF,
@@ -500,6 +502,7 @@ class HyDecoder(DL.Decoder):
         bos = [we_bo] + [self.bo(t) for t in (xs, wd, M, rw)]
         layout = types.SimpleNamespace(kv_layout=lambda c: kv_layout(c, waves * pw))
         self.cap, self.kv = cap, KVBuffers(layout, cap, zeros)
+        self.kv_layers = nl
         self.bos = bos[:4] + [self.kv.kvc] + bos[4:] + list(self.kv.extra)
         self.decs = []
         for read, art, params in sorted(decs, key=lambda d: d[0]):
@@ -538,18 +541,6 @@ class HyDecoder(DL.Decoder):
         """Decode x at position L - 1; returns the logits."""
         self._set(x, L)
         return self._go((self.run, self.lrun), L)
-
-    def seed(self, kv, n):
-        """A prefill's K and V rows of its n positions, per layer:
-        kv[layer] = (K [n, DK], V [n, DK])."""
-        to_dev = self.xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE
-        for l, (k, v) in enumerate(kv):
-            bo, off = self.kv.locate(l)
-            for r, t in enumerate((k, v)):
-                rows = np.ascontiguousarray(np.asarray(t[:n], bfloat16)).view(np.uint8)
-                at = off + r * self.cap * DK * 2
-                bo.write(rows.ravel(), at)
-                bo.sync(to_dev, rows.nbytes, at)
 
 
 def compile_all(waves, maxl, reads=()):

@@ -4,7 +4,8 @@
 python3 check_continuation.py MODEL BUILD_DIR, MODEL a model directory of llms/ (qwen3_coder_30b_a3b_q4k,
 hy_memory_30b_a3b_q4nx), BUILD_DIR its fused_build.py build. The returned rows past on and every layer's K and V
 (kv_rows) must be the whole prompt's bit for bit: past aligned and not to the 128-row chunks, a recomputed tail
-shorter than 32 rows (the router's short batches), and successive continuations. Prints PASS or FAIL.
+shorter than 32 rows (the router's short batches), and successive continuations; and an attn_o prompt continued
+from its own K and V. Prints PASS or FAIL.
 """
 
 import sys
@@ -68,6 +69,27 @@ def main(model, build_dir):
     # rows [2048, 2070) recomputed: a 22-row batch for the router
     check("2070 tokens from past 2060", [(2060, 0), (2070, 2060)], 2070)
     check("1000 tokens in three prefills", [(500, 0), (900, 500), (1000, 900)], 1000)
+    # an attn_o prompt continued from its own rows: its K and V of the kept chunks as attn_o gave them, the rows past
+    # them on the chunks, so against the attn_o whole prompt only close
+    assert pf.attn_o.bucket(1400) is not None, "attn_o takes 1025 to 2048 tokens"
+    pf.prefill(ids[:1400])
+    held = kv(pf)
+    y = pf.prefill(ids[:1500], 1400)
+    keep = 1400 // 128 * 128
+    kept = all(
+        np.array_equal(k[:keep], kh[:keep]) and np.array_equal(v[:keep], vh[:keep])
+        for (k, v), (kh, vh) in zip(kv(pf), held)
+    )
+    z = pf.prefill(ids[:1500])[-1]
+    cos = float(np.dot(y[-1], z) / np.linalg.norm(y[-1]) / np.linalg.norm(z))
+    good = y.shape[0] == 100 and kept and cos > 0.98
+    ok &= good
+    print(
+        f"{model} 1500 tokens from an attn_o prompt of 1400: "
+        f"{'ok' if good else 'DIFFERS'} (kept K / V {'equal' if kept else 'differ'}, last row cos {cos:.5f} against "
+        "the attn_o whole prompt)",
+        flush=True,
+    )
     print("PASS" if ok else "FAIL", flush=True)
     return 0 if ok else 1
 

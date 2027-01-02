@@ -22,3 +22,15 @@ def resume_from(kept, valid, ids, past, block):
     while held < lim and kept[held] == ids[held]:
         held += 1
     return held // block * block
+
+
+def import_rows(kept, valid, ids, max_len, block):
+    """(r0, n), the rows [r0, n) a prefill takes from the decode for a
+    context of the tokens ids (import_kv): from the block-row block the kept
+    rows end in; None when it keeps them all. Raises, before anything moves,
+    when the context is longer than the prefill takes."""
+    n = len(ids)
+    if not valid or n <= valid:
+        return None
+    check_prompt(n, 0, max_len)
+    return resume_from(kept, valid, ids, n, block), n
