@@ -3,10 +3,16 @@
 """Qwen3.6-35B-A3B on the shared fused prefill device (shared/fused_prefill):
 the spec build.py reads.
 
-Every GEMM reads the bundle's Q4_K blocks in the device's layout of them
-(Config.q4k, hostops.q4k_prefill), from the prefill's own copy of the dense
-projections and of the routed experts. Attention: 16 query heads in two groups of 8 on columns 0
-and 7, one KV head each, head_dim 256, causal."""
+The device holds the mixers: the Gated DeltaNet's q | k | v | z and out GEMMs,
+the full attention's q | gate | k | v and o GEMMs, reading the bundle's Q4_K
+blocks in the device's layout of them (Config.q4k, hostops.q4k_prefill) from
+the prefill's own copy, and the attention: 16 query heads in two groups of 8
+on columns 0 and 7, one KV head each, head_dim 256, causal. The experts run on
+the shared experts device (shared/moe/experts.py) at D_MODEL, I.
+
+The shared expert has a routed expert's shape and runs as one more: expert
+slot N_EXPERTS of a layer, every row routed to it with its shared-expert
+gate's score as the weight."""
 
 import sys
 import types
@@ -23,6 +29,10 @@ D_MODEL, DQ, DH = 2048, 4096, 256
 HEADS, KV_HEADS = 16, 2
 QKV, Z = 8192, 4096  # Gated DeltaNet q | k | v, and z
 I = 512  # routed and shared expert width
+N_EXPERTS, TOP_K = 256, 8
+# expert slots of a layer (the routed experts, then the shared one) and the
+# slots a row takes
+SLOTS, ROW_SLOTS = N_EXPERTS + 1, TOP_K + 1
 max_len = 4096
 
 
@@ -36,10 +46,6 @@ SHAPES = {
     "lin_out": (Z, D_MODEL),
     "qgkv": (D_MODEL, 2 * DQ + 2 * KV_HEADS * DH),  # q | gate | k | v
     "o": (DQ, D_MODEL),
-    # experts' up | gate, interleaved per 128 rows as the bundle's WE holds
-    # them, and down; the shared expert takes the same shapes
-    "gu": (D_MODEL, 2 * I),
-    "down": (I, D_MODEL),
 }
 
 

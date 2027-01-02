@@ -337,7 +337,6 @@ class NpuRunner:
             waves,
             Dec.PER_WAVE,
             self.maxl,
-            P.WE_SLACK,
         )
         self.pf = P.Qwen36Prefill(Path(fused), w, layers)
         self.pos = 0

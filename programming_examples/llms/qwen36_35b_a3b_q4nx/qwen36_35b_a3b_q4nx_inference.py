@@ -84,9 +84,7 @@ def main():
     # the device is held from the first context to the last dispatch
     lock = filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock"))
     with lock:
-        npu = Q36Decoder(
-            arts, w, layers, lm_args, a.waves, pw, a.maxl, P.WE_SLACK if fused else 0
-        )
+        npu = Q36Decoder(arts, w, layers, lm_args, a.waves, pw, a.maxl)
         del lm_args
         print(f"weights loaded in {time.time() - t0:.0f}s")
 
