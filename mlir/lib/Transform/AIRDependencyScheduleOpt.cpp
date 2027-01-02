@@ -4117,7 +4117,9 @@ static int64_t interleavedChainRoom(scf::ForOp for_op,
     return ty && air::isL3(ty);
   };
   int64_t room = std::numeric_limits<int64_t>::max();
-  for (auto [device, own] : owners) {
+  for (auto &owner : owners) {
+    AIE::DeviceOp device = owner.first;
+    AIE::ShimDMAAllocationOp own = owner.second;
     SmallVector<Channel> peers;
     for (auto alloc : device.getOps<AIE::ShimDMAAllocationOp>())
       if (alloc.getTile().getDefiningOp() == own.getTile().getDefiningOp() &&
