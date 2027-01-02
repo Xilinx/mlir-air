@@ -38,6 +38,21 @@ class LayersB8GenTests(unittest.TestCase):
         finally:
             L.planmake_model = orig
 
+    def test_the_last_partial_word_is_checked(self):
+        # moe_glu's 288 bytes end in a flushed partial word; a wrong last byte shows
+        orig = L.model
+
+        def wrong(f, b, sc=()):
+            orig(f, b, sc)
+            if f == "moe_glu":
+                b["y"][L.PAY + 287] ^= 1
+
+        try:
+            L.model = wrong
+            self.assertTrue(any(f == "moe_glu" for f, _, _ in L.sim_all()))
+        finally:
+            L.model = orig
+
     def test_rounding_mode(self):
         # the functions the kernels set it in set it; the others round as it stands
         for f in L.FUNCS:

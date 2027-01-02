@@ -2226,7 +2226,7 @@ USE = {
     "pv_zero": "yu",
     "pv_fin2": "yu ot",
     "fr_k": "rnd rw kv",
-    "qk_step": "qs rw qb kf",
+    "qk_step": "qs kbk qb kf mrow srow",
     "qk_blk": "qb kbk kf mrow srow",
     "pv_blk": "srow kbk vf yu",
     "res_xn": "hres wn xsn",
@@ -2598,8 +2598,10 @@ def model(f, b, sc=()):
                 e, m = sm_gen.bfp16_blocks(n)
                 out.append(A.tile_bytes(e, m))
         b["ot"][:] = np.concatenate(out)
-    elif f == "qk_step" and sc[0] == 0:
-        rw = bytes_bf16(b["rw"])
+    elif f == "qk_step" and sc[0] > 0:
+        qkblk_model(b["qb"], b["kbk"], b["mrow"], b["srow"], sc[0] - 1, *sc[1:])
+    elif f == "qk_step":
+        rw = bytes_bf16(b["kbk"])
         qs = bytes_bf16(b["qs"]).reshape(8, 8, 128)
         scale = bytes_bf16(np.array([0x3DB5], np.uint16).view(np.uint8))[0]
         out = []
@@ -2794,6 +2796,9 @@ CASES = [  # (function, scalars)
     ("pv_fin2", ()),
     ("fr_k", ()),
     ("qk_step", (0, 100, 1)),
+    ("qk_step", (3, 60, 1)),
+    ("qk_step", (2, 40, 0)),
+    ("qk_step", (7, 30, 1)),
     ("qk_blk", (0, 5, 1)),
     ("qk_blk", (3, 60, 1)),
     ("qk_blk", (2, 40, 1)),
@@ -2854,8 +2859,6 @@ def sim_all(seed=0):
         want = {n: v.copy() for n, v in b.items()}
         model(f, want, sc)
         got = sim(f, b, sc)
-        if f == "moe_glu":  # the simulator's stream keeps a flush's partial 64 bytes
-            got["y"][PAY + 256 :] = want["y"][PAY + 256 :]
         diff = [
             n
             for n in got
