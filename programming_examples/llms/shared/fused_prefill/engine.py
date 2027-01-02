@@ -264,11 +264,12 @@ class Engine:
 
     # ---- chunk-parallel GEMMs: per chunk A and C buffers, queued dispatches
 
-    def chunk_rows(self, n):
-        """(r0, t) of the prompt's chunks. The GEMMs then run on chunks 2i and
-        2i + 1 together, one weight read for both (_pair)."""
-        chunks = [(r0, min(D.M, n - r0)) for r0 in range(0, n, D.M)]
-        self.n_chunks = len(chunks)
+    def chunk_rows(self, n, start=0):
+        """(r0, t) of the prompt's chunks from row start (a whole number of
+        chunks) on, chunk r0 // M of the whole prompt's. The GEMMs then run on
+        chunks 2i and 2i + 1 together, one weight read for both (_pair)."""
+        chunks = [(r0, min(D.M, n - r0)) for r0 in range(start, n, D.M)]
+        self.n_chunks = -(-n // D.M)
         return chunks
 
     def _pair(self, c):

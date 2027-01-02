@@ -69,9 +69,8 @@ class Q3CPrefill(MoEPrefill):
         )
 
     def route(self, p, h):
-        ht = torch.from_numpy(h)
         # softmax over every expert, the top k renormalized, their weights bf16
-        probs = (ht @ p["router"]).softmax(-1)
+        probs = self.row_gemm(h, p["router"]).softmax(-1)
         top_v, top_i = probs.topk(W.TOP_K, -1)
         top_v = (top_v / top_v.sum(-1, keepdim=True)).to(torch.bfloat16).float()
         return top_i.numpy(), top_v.numpy()
