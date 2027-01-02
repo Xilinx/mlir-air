@@ -335,11 +335,6 @@ class RtPrefill:
         """Raises if prefill cannot take an n-token prompt that continues past
         rows (before a subclass changes its kept rows)."""
         check_prompt(n, past, self.max_len)
-        if past and FA.padded(n) > FA.caps(self.desc)[1]:
-            raise NotImplementedError(
-                f"a continuation to {n} tokens: past the keys the attention's "
-                "run-time builds hold"
-            )
 
     def resume_row(self, ids, past):
         """The row a prefill of ids continuing past rows runs from: the first

@@ -96,3 +96,29 @@ module {
     return
   }
 }
+
+// -----
+
+// A runtime count of 8192-byte runs 16384 apart, read 3 times: a run is past
+// the innermost wrap (2048 words), so each step goes as 4 rows of 2048 bytes.
+
+// ELF-LABEL: aie.runtime_sequence @seg_long_sequence
+// ELF:         aie.dma_bd(%{{.*}} : memref<262144xi8> offset = 0 len = 0 sizes = [16, 4, 2048] strides = [16384, 2048, 1]) {length_parameter = @__air_param_arglen_1, length_unit = 8192 : i32}
+// ELF:       } {repeat_count = 2 : i32}
+module {
+  aie.device(npu2) {
+    %shim_noc_tile_0_0 = aie.tile(0, 0)
+    aie.shim_dma_allocation @airMemcpyId2(%shim_noc_tile_0_0, MM2S, 0)
+  } {sym_name = "seg_long"}
+  func.func @long(%arg0: memref<262144xi8>, %n: i64) {
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c2_i32 = arith.constant 2 : i32
+    %c3_i64 = arith.constant 3 : i64
+    %c8192_i64 = arith.constant 8192 : i64
+    %c16384_i64 = arith.constant 16384 : i64
+    %p = airrt.segment_load "seg_long" : i64
+    airrt.dma_memcpy_nd(%c2_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c3_i64, %n, %c8192_i64], [%c0_i64, %c0_i64, %c16384_i64, %c1_i64]) {metadata = @airMemcpyId2} : (i32, i64, i64, memref<262144xi8>)
+    return
+  }
+}

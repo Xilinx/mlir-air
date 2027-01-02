@@ -1,0 +1,17 @@
+// Copyright (C) 2026, Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+//
+// rt_attn's run-time attention builds against the fixed kernels of the same rows, byte for byte: streamed keys
+// from an even and an odd q pass, held keys, and windowed halves (test_rt_attn.py).
+//
+// REQUIRES: ryzen_ai_npu2, peano
+//
+// RUN: mkdir -p test_rt_attn
+// RUN: cd test_rt_attn
+// RUN: %run_on_npu2% %PYTHON %S/test_rt_attn.py | FileCheck %s
+// CHECK: stream: {{.*}} PASS
+// CHECK: stream_odd: {{.*}} PASS
+// CHECK: held: {{.*}} PASS
+// CHECK: window: {{.*}} PASS
+// CHECK: window_last: {{.*}} PASS
+// CHECK: PASS!

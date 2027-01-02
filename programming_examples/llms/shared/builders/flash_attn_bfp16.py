@@ -18,7 +18,8 @@ arithmetic between them is air.api code.
 
 Each kv-head step's K|V blocks of a stage are loaded into a memtile once and relayed to every q pass, while they
 fit a memtile buffer (head dim 128: up to 6144 keys); past that each q pass streams them from DDR again, in windows
-through two memtile buffers (bodies: STREAM). Tensors laid out for many rows (rows) take a transfer per head where a
+through two memtile buffers (bodies: STREAM), as in a run-time build (the first q pass a run-time argument) of
+that many keys. Tensors laid out for many rows (rows) take a transfer per head where a
 head's stride would be past a shim buffer descriptor's (bodies: SPLIT).
 """
 
@@ -140,14 +141,17 @@ def bodies(
     takes the first seq: a prompt's first rows can then run on a kernel of their own length on the whole prompt's
     tensors.
 
-    runtime (causal only): (NLX, LX0, KC, CL, NR), NLX q passes from the first, LX0, a rank-0 i32 tensor read at run time,
-    on tensors of rows rows, the keys up to seq (the passes' last row at most seq): the queries of rows [256 LX0, 256 (LX0 + NLX)) over the keys up to their last row, so
-    that one build serves every placement of NLX passes, a prompt's continuation after keys already in kvp
-    included. The data moved is the fixed kernel's: q pass i is relayed (and its cores take) the key blocks [c_lo,
-    nch) of its view, a transfer of its own (as the fixed kernel's are) whose bounds come from LX0; KC is the key
-    blocks a stage loads per step (the last pass's nch), and with a window CL holds each pass's c_lo and NR its
-    blocks nch - c_lo (runtime_args: a run-time length or offset is a function of one sequence argument, which the
-    host computes and bounds), else both are empty.
+    runtime (causal only): (NLX, LX0, KC, QX0, SPAN, CL, NR), NLX q passes from the first, LX0, a rank-0 i32 tensor
+    read at run time, on tensors of rows rows: the queries of rows [256 LX0, 256 (LX0 + NLX)) over the keys up to
+    their last row, so that one build serves every placement of NLX passes, a prompt's continuation after keys
+    already in kvp included. QX0 is the first pass's place in qp and pa (LX0 when they hold every row). The data
+    moved is the fixed kernel's: q pass i is relayed (and its cores take) the key blocks [c_lo, nch) of its view, a
+    transfer of its own whose bounds come from the scalars; KC is the key blocks a stage loads per step (the last
+    pass's nch). Past what a memtile buffer holds (seq keys past it) the blocks [0, KC) stream through it once per q
+    pass, in windows of rt_window blocks, as a fixed kernel's do. With a window a stage loads only the blocks from
+    pass 0's c_lo (CL[0]), SPAN of them, so the held keys are the window's whatever the pass: CL holds the later
+    passes' c_lo from it and NR each pass's blocks nch - c_lo (runtime_args: a run-time length or offset is a
+    function of one sequence argument, which the host computes and bounds); else SPAN is None and both are empty.
     """
     lq = lk = seq
     keys = seq if keys is None else keys
@@ -194,7 +198,7 @@ def bodies(
     if RT:
         # keys up to seq (the build's cap: its memtile buffers'), on tensors of rows rows
         assert causal and q0 == 0 and q1 == lq
-        NLX, lx0_t, kc_t, cl_t, nr_t = runtime
+        NLX, lx0_t, kc_t, qx0_t, span_t, cl_t, nr_t = runtime
         assert (
             len(cl_t) == len(nr_t) == (NLX if window else 0)
         ), "a c_lo and a block count per pass with a window, and only then"
@@ -203,12 +207,15 @@ def bodies(
         rtp = {}
         LX0 = lambda: rtp["lx0"].as_index()  # noqa: E731
         LX1 = lambda: rtp["lx0"].as_index() + NLX  # noqa: E731
+        QX0 = lambda: rtp["qx0"].as_index()  # noqa: E731
 
         def nch_rt(i):  # blocks up to pass i's diagonal (nch)
             return lambda: ((LX0() + i) // 2 + 1) * 2
 
-        def clo_rt(i):  # pass i's first block (c_lo)
-            return (lambda: rtp[f"cl{i}"].as_index()) if window else 0
+        def clo_rt(
+            i,
+        ):  # pass i's first block (c_lo), from pass 0's (the first block loaded)
+            return (lambda: rtp[f"cl{i}"].as_index()) if window and i else 0
 
         def nrel_rt(i):  # pass i's blocks [c_lo, nch)
             return (lambda: rtp[f"nr{i}"].as_index()) if window else nch_rt(i)
@@ -244,14 +251,21 @@ def bodies(
     # buffers, every pass the same blocks [CL, CH) (those its first pass's window starts at to those its last pass
     # reaches); a core takes them all and skips the ones outside its q block's view
     STREAM = NB * QW > 7 * 64 * 1024
-    if STREAM and RT:
+    if STREAM and RT and window:
         raise NotImplementedError(
-            "flash_attn_bfp16: a run-time query range on more keys than a memtile buffer holds"
+            "flash_attn_bfp16: a run-time query range with a window on more keys than a memtile buffer holds"
         )
     if RT:
         # the key blocks loaded per step: the pairs up to the last pass's diagonal (KC)
         RCH = lambda: rtp["kc"].as_index()  # noqa: E731
-    if STREAM:
+    if STREAM and RT:
+        # the blocks [0, KC) streamed, KC known at run time in whole windows of KW blocks (rt_window; the host
+        # rounds it up, runtime_args: the blocks past the last pass's diagonal are skipped, as a fixed kernel's
+        # are); steps alternate the two buffers
+        KW = rt_window(lk, hd)
+        NWIN = lambda: RCH() // KW  # noqa: E731
+        CL, CH, PING = 0, RCH, True
+    elif STREAM:
         CL = max(0, (LX0 - WB // NS) // 2 * 2) if WB else 0
         CH = ((LX1 - 1) // 2 + 1) * 2 if causal else CPS
         # the window: the most blocks two buffers of a memtile hold that divide the span, an even number of
@@ -326,7 +340,7 @@ def bodies(
         """The q passes run, as a slice: a run-time build's LX0 read once, so that its size is NLX."""
         if not RT:
             return slice(LX0, LX1)
-        a = LX0()
+        a = QX0()
         return slice(a, a + NLX)
 
     def sel(v, idx, perm):
@@ -367,18 +381,26 @@ def bodies(
         (one transfer repeating them, a stride-0 axis). One transfer over every step unless SPLIT or STREAM.
         """
         ss = NS - 1 - s  # stage s takes blocks 4c + 3 - s (the diagonal on stage 0)
-        a, b = (CL, CH) if STREAM else (0, V(RCH) if RT else CPS)
+        a, b = (CL, V(CH)) if STREAM else (0, V(RCH) if RT else CPS)
+        if RT and window:  # the blocks from pass 0's c_lo, SPAN of them
+            a = rtp["cl0"].as_index()
+            b = a + rtp["span"].as_index()
         if RT:
             # a step's blocks [0, RCH) of the stage, [blocks][K | V^T bytes]: the run-time size the outermost axis
             # (kv head and instance one axis: a run-time size's leading unit axes stay, and the shim takes 4)
+            # (with STREAM repeated once per q pass: a stride-0 axis outside it)
             if HB > 1:  # kv heads g * H + u, once per q head j
                 v = kvp.reshape(G * H, CPSA, NS, 2 * QW)
-                return [v[g * H + u, a:b, ss, :] for _j in range(gqa) for g in range(G)]
-            if gqa > 1:  # every kv head
+                views = [
+                    v[g * H + u, a:b, ss, :] for _j in range(gqa) for g in range(G)
+                ]
+            elif gqa > 1:  # every kv head
                 v = kvp.reshape(NG, CPSA, NS, 2 * BW)
-                return [v[g, a:b, ss, :] for g in range(NG)]
-            v = kvp.reshape(NG * H, CPSA, NS, 2 * BW)  # kv heads g * H + u
-            return [v[g * H + u, a:b, ss, :] for g in range(NG)]
+                views = [v[g, a:b, ss, :] for g in range(NG)]
+            else:
+                v = kvp.reshape(NG * H, CPSA, NS, 2 * BW)  # kv heads g * H + u
+                views = [v[g * H + u, a:b, ss, :] for g in range(NG)]
+            return [w.broadcast_to(NLX, *w.sizes) for w in views] if STREAM else views
         if HB > 1:  # kv heads g * H + u, once per q head j
             v = kvp.reshape(G, H, CPSA, NS, 2, QW)
             if not (SPLIT or STREAM or RT):
@@ -435,6 +457,9 @@ def bodies(
         if RT:
             rtp["lx0"] = air.rtp(lx0_t.value)
             rtp["kc"] = air.rtp(kc_t.value)
+            rtp["qx0"] = air.rtp(qx0_t.value)
+            if span_t is not None:
+                rtp["span"] = air.rtp(span_t.value)
             for i, v in enumerate(cl_t):
                 rtp[f"cl{i}"] = air.rtp(v.value)
             for i, v in enumerate(nr_t):
@@ -508,6 +533,9 @@ def bodies(
                     def here(e):  # e emitted here, as an index leaf (or a constant)
                         return coerce_index(materialize_index(e))
 
+                if RT and STREAM:  # the windows a stage streams per step and q pass
+                    wins = here(V(NWIN))
+                elif RT:
                     relay_bounds = [
                         (
                             here(V(clo_rt(i)) * (2 * QW)),
@@ -515,14 +543,21 @@ def bodies(
                         )
                         for i in range(NLX)
                     ]
-                    load_bytes = here(V(RCH) * (2 * QW))
+                    load_bytes = here(
+                        (rtp["span"].as_index() if window else V(RCH)) * (2 * QW)
+                    )
 
                 for s in range(NS):
                     if (
                         STREAM
                     ):  # per step and q pass, the same windows of blocks [CL, CH), each loaded and relayed
                         nbuf = len(kv_l2[s])
-                        for _i in air.sequential(0, NG * (LX1 - LX0) * NWIN // nbuf):
+                        trips = (
+                            NG * NLX // nbuf * wins
+                            if RT
+                            else NG * (LX1 - LX0) * NWIN // nbuf
+                        )
+                        for _i in air.sequential(0, trips):
                             for kb in kv_l2[s]:
                                 kvin[s].get(kb, indices=[seg_x])
                                 kv2l1[s].put(kb, indices=[seg_x, 0, 0])
@@ -688,21 +723,32 @@ def bodies(
                                         heads()
 
                                 if (
+                                    STREAM
+                                ):  # every block of [CL, CH); those out of view are skipped
+                                    c2s = (
+                                        air.sequential(RCH() // 2)
+                                        if RT
+                                        else air.sequential(CL // 2, CH // 2)
+                                    )
+                                    for c2 in c2s:
+                                        chunk_body(c2 * 2, kv[0], vb[0])
+                                        chunk_body(c2 * 2 + 1, kv[1], vb[1])
+                                elif (
                                     RT
                                 ):  # the pairs up to the diagonal; with a window those the memtile relays
-                                    for c2 in air.sequential(lx // 2 + 1):
+                                    # with a window only the pairs in view, the last P up to the diagonal (pairs before
+                                    # the first are skipped), so a pass far into the keys does not walk the rest
+                                    P = (WB // NS + 1) // 2 + 1 if WB else None
+                                    for c2r in air.sequential(P if WB else lx // 2 + 1):
+                                        c2 = lx // 2 + 1 - P + c2r if WB else c2r
                                         rel = (
-                                            [c2 * 2 + 1 + WB // NS >= lx] if WB else []
+                                            [c2 >= 0, c2 * 2 + 1 + WB // NS >= lx]
+                                            if WB
+                                            else []
                                         )
                                         with _when(*rel):
                                             chunk_body(c2 * 2, kv[0], vb[0])
                                             chunk_body(c2 * 2 + 1, kv[1], vb[1])
-                                elif (
-                                    STREAM
-                                ):  # every block of [CL, CH); those out of view are skipped
-                                    for c2 in air.sequential(CL // 2, CH // 2):
-                                        chunk_body(c2 * 2, kv[0], vb[0])
-                                        chunk_body(c2 * 2 + 1, kv[1], vb[1])
                                 else:
                                     for c2 in air.sequential(0, CPS // 2):
                                         if causal:
@@ -839,21 +885,39 @@ def bodies(
         launch.body(launch_body)
 
 
-def runtime_args(lx0, nlx, window=None):
+def rt_window(seq, hd):
+    """The K|V blocks a window of a run-time build of seq keys takes when its keys stream (past one memtile buffer):
+    the most two buffers hold that divide a stage's blocks, an even number; None when they are held.
+    """
+    qw, cps, mt = 72 * hd, seq // 256, 7 * 64 * 1024
+    if 2 * cps * qw <= mt:
+        return None
+    return max(w for w in range(2, mt // (4 * qw) + 1, 2) if cps % w == 0)
+
+
+def runtime_args(lx0, nlx, window=None, kw=None, qx0=None):
     """The scalar arguments of a runtime build (tensors' runtime) for q passes [lx0, lx0 + nlx): LX0, KC (the key
-    blocks a stage loads: the last pass's nch), then with a window each pass's c_lo, the first key block its view
-    reaches (bodies' c_lo), and each pass's blocks from it to its nch."""
+    blocks a stage loads: the last pass's nch, up to whole windows of kw blocks, rt_window, where they stream), QX0
+    (the first q pass's place in qp and pa; None: LX0), then with a window SPAN (the blocks loaded, from pass 0's
+    c_lo to KC), pass 0's c_lo (bodies' c_lo: the first key block its view reaches), each later pass's c_lo less
+    pass 0's, and each pass's blocks from its c_lo to its nch."""
     kc = ((lx0 + nlx - 1) // 2 + 1) * 2
+    if kw:
+        kc = -(-kc // kw) * kw
+    if qx0 is None:
+        qx0 = lx0
     if not window:
-        return [lx0, kc]
+        return [lx0, kc, qx0]
     w4 = window // 64 // 4
     clo = [max(0, (lx0 + i - w4) // 2 * 2) for i in range(nlx)]
-    return [lx0, kc] + clo + [((lx0 + i) // 2 + 1) * 2 - c for i, c in enumerate(clo)]
+    nr = [((lx0 + i) // 2 + 1) * 2 - c for i, c in enumerate(clo)]
+    rel = [clo[0]] + [c - clo[0] for c in clo[1:]]
+    return [lx0, kc, qx0, kc - clo[0]] + rel + nr
 
 
 def tensors(seq=2048, n_heads=32, n_kv=8, hd=64, nlx=None, window=None):
     """The kernel's tensors, in argument order: qp, kvp (inputs), pa (output); for a runtime build of nlx q passes,
-    then the scalars (runtime_args): LX0, KC, and with a window CL0 .. CL<nlx - 1>, NR0 .. NR<nlx - 1>.
+    then the scalars (runtime_args): LX0, KC, QX0, and with a window SPAN, CL0 .. CL<nlx - 1>, NR0 .. NR<nlx - 1>.
     """
     from types import SimpleNamespace
 
@@ -868,6 +932,8 @@ def tensors(seq=2048, n_heads=32, n_kv=8, hd=64, nlx=None, window=None):
     if nlx:
         t.LX0 = air.tensor([], i32, name="LX0")
         t.KC = air.tensor([], i32, name="KC")
+        t.QX0 = air.tensor([], i32, name="QX0")
+        t.SPAN = air.tensor([], i32, name="SPAN") if window else None
         t.CL = [air.tensor([], i32, name=f"CL{i}") for i in range(nlx if window else 0)]
         t.NR = [air.tensor([], i32, name=f"NR{i}") for i in range(nlx if window else 0)]
     return t
@@ -887,6 +953,7 @@ def build_flash_attn_bfp16(seq=2048, n_heads=32, n_kv=8, hd=64, window=None, q0=
         bodies(
             launch, t, k, seq, n_heads, n_kv, hd,
             window=window, q0=q0, q1=q1, rows=rows,
-            runtime=(nlx, t.LX0, t.KC, t.CL, t.NR) if nlx else None, segment=segment,
+            runtime=(nlx, t.LX0, t.KC, t.QX0, t.SPAN, t.CL, t.NR) if nlx else None,
+            segment=segment,
         )  # fmt: skip
     return launch.build(target="npu2")
