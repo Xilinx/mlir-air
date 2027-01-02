@@ -100,3 +100,43 @@ func.func @other_dispatch(%arg0: memref<32x312x4608xi8>) {
   %0 = air.channel.put async @channel_0[] (%arg0[%c0, %c0, %c0] [%c1, %c52, %c4608] [%c1437696, %c4608, %c1]) {metadata = @a0} : (memref<32x312x4608xi8>)
   return
 }
+
+// Two such loops on two channels of one tile, each eight pieces a trip: as
+// chains both would hold their eight BDs at once, with the drain's four, 20 of
+// 16. The first one decided counts the other at its chain and is unrolled;
+// its channel then holds four BDs at most, and the other is kept.
+
+// CHECK-LABEL: func.func @two_long_chains
+// CHECK: scf.for
+// CHECK-COUNT-8: air.channel.put
+// CHECK: scf.yield
+// CHECK-NOT: scf.for
+// CHECK: return
+func.func @two_long_chains(%arg0: memref<32x312x4608xi8>, %arg1: memref<32x312x4608xi8>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %c7 = arith.constant 7 : index
+  %c8 = arith.constant 8 : index
+  %c52 = arith.constant 52 : index
+  %c4608 = arith.constant 4608 : index
+  %c1437696 = arith.constant 1437696 : index
+  %0 = air.wait_all async
+  %1 = scf.for %w = %c0 to %c7 step %c1 iter_args(%t = %0) -> (!air.async.token) {
+    %2 = scf.for %r = %c0 to %c8 step %c1 iter_args(%u = %t) -> (!air.async.token) {
+      %o = arith.muli %r, %c4 : index
+      %p = air.channel.put async [%u] @channel_0[] (%arg0[%o, %c0, %c0] [%c1, %c52, %c4608] [%c1437696, %c4608, %c1]) {metadata = @a0} : (memref<32x312x4608xi8>)
+      scf.yield %p : !air.async.token
+    }
+    scf.yield %2 : !air.async.token
+  }
+  %3 = scf.for %w = %c0 to %c7 step %c1 iter_args(%t = %0) -> (!air.async.token) {
+    %4 = scf.for %r = %c0 to %c8 step %c1 iter_args(%u = %t) -> (!air.async.token) {
+      %o = arith.muli %r, %c4 : index
+      %p = air.channel.put async [%u] @channel_0[] (%arg1[%o, %c0, %c0] [%c1, %c52, %c4608] [%c1437696, %c4608, %c1]) {metadata = @b0} : (memref<32x312x4608xi8>)
+      scf.yield %p : !air.async.token
+    }
+    scf.yield %4 : !air.async.token
+  }
+  return
+}

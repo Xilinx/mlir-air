@@ -7305,7 +7305,18 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             if (isFeed(cfg) && pending.size() >= kShimFeedsInFlight) {
               AIEX::DMAConfigureTaskForOp oldest = pending.front();
               oldest.setIssueToken(true);
-              OpBuilder before(start);
+              // Before the configure, as boundShimFeedBursts waits, when the
+              // oldest task has started by then: a task holds its BDs from
+              // its configure on.
+              Operation *at = start;
+              bool startedBefore = llvm::any_of(
+                  oldest.getResult().getUsers(), [&](Operation *u) {
+                    return isa<AIEX::DMAStartTaskOp>(u) &&
+                           u->getBlock() == blk && u->isBeforeInBlock(cfg);
+                  });
+              if (startedBefore)
+                at = cfg;
+              OpBuilder before(at);
               AIEX::DMAAwaitTaskOp::create(before, start.getLoc(),
                                            oldest.getResult());
               released.insert(oldest);
@@ -9730,16 +9741,41 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     Operation *program = loop->getParentOfType<func::FuncOp>();
     if (!program)
       program = device;
+    auto channelOfDma = [&](airrt::DmaMemcpyNdOp dma)
+        -> std::optional<std::tuple<Operation *, int64_t, int64_t>> {
+      auto sym = dma->getAttrOfType<FlatSymbolRefAttr>("metadata");
+      auto a =
+          sym ? AIE::ShimDMAAllocationOp::getForSymbol(device, sym.getValue())
+              : AIE::ShimDMAAllocationOp();
+      if (!a)
+        return std::nullopt;
+      return channelOf(a);
+    };
     bool shared = false;
     program->walk([&](airrt::DmaMemcpyNdOp dma) {
-      auto sym = dma->getAttrOfType<FlatSymbolRefAttr>("metadata");
-      if (!sym || loop->isAncestor(dma))
-        return;
-      auto a = AIE::ShimDMAAllocationOp::getForSymbol(device, sym.getValue());
-      shared |= a && channelOf(a) == own;
+      if (!loop->isAncestor(dma))
+        shared |= channelOfDma(dma) == own;
     });
-    return air::maxInterleavedHostTransfers(limits.numBDs, others.size(),
-                                            shared);
+    // A peer may chain past the floor too, at the same time: count it at the
+    // longest chain a loop of its own could become.
+    SmallVector<int64_t> peerChains(others.size(), 0);
+    program->walk([&](scf::ForOp peerLoop) {
+      if (peerLoop == loop)
+        return;
+      auto dmas = peerLoop.getBody()->getOps<airrt::DmaMemcpyNdOp>();
+      int64_t n = std::distance(dmas.begin(), dmas.end());
+      if (n <= air::kMaxInterleavedHostTransfers)
+        return;
+      auto ch = channelOfDma(*dmas.begin());
+      if (!ch || !llvm::all_of(dmas, [&](airrt::DmaMemcpyNdOp d) {
+            return channelOfDma(d) == ch;
+          }))
+        return;
+      for (auto [i, other] : llvm::enumerate(others))
+        if (other == *ch)
+          peerChains[i] = std::max(peerChains[i], n);
+    });
+    return air::maxInterleavedHostTransfers(limits.numBDs, peerChains, shared);
   }
 
   // A host loop whose trips each send several transfers in turn on one shim

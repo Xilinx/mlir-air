@@ -20,12 +20,12 @@
 // CHECK: aiex.dma_configure_task_for @drain
 // CHECK: aiex.dma_await_task
 // CHECK: aiex.dma_configure_task_for @feed
-// CHECK: aiex.dma_configure_task_for @feed
 // CHECK: aiex.dma_await_task(%[[F0]])
-// CHECK-NEXT: aiex.dma_start_task
-// CHECK: aiex.dma_configure_task_for @feed
+// CHECK-NEXT: aiex.dma_configure_task_for @feed
+// CHECK: aiex.dma_start_task
 // CHECK: aiex.dma_await_task(%[[F1]])
-// CHECK-NEXT: aiex.dma_start_task
+// CHECK-NEXT: aiex.dma_configure_task_for @feed
+// CHECK: aiex.dma_start_task
 
 module {
   aie.device(npu3) @seg {

@@ -90,11 +90,13 @@ constexpr int64_t kMaxInterleavedHostTransfers = 4;
 constexpr int64_t kShimTasksInFlight = 4;
 
 // The most transfers such a chained task may take on a shim tile of `numBDs`
-// descriptors whose other `otherChannels` channels are in use: what those
-// leave at kShimTasksInFlight tasks each, less the chain's own channel's other
+// descriptors: what the tile's other channels in use leave (`peerChains`,
+// one entry each: the longest chain that channel may take, at least
+// kShimTasksInFlight tasks of one BD), less the chain's own channel's other
 // tasks when it has some (`sharedChannel`), and never fewer than
 // kMaxInterleavedHostTransfers.
-int64_t maxInterleavedHostTransfers(int64_t numBDs, int64_t otherChannels,
+int64_t maxInterleavedHostTransfers(int64_t numBDs,
+                                    ArrayRef<int64_t> peerChains,
                                     bool sharedChannel);
 
 // Same, for the device that is or contains `op`, else the first device in the

@@ -3314,10 +3314,12 @@ int air::getDmaInnerElementAlignment(BaseMemRefType memrefTy, Operation *op) {
   return addrGenBits / elemBits;
 }
 
-int64_t air::maxInterleavedHostTransfers(int64_t numBDs, int64_t otherChannels,
+int64_t air::maxInterleavedHostTransfers(int64_t numBDs,
+                                         ArrayRef<int64_t> peerChains,
                                          bool sharedChannel) {
-  int64_t free = numBDs - kShimTasksInFlight * otherChannels -
-                 (sharedChannel ? kShimTasksInFlight - 1 : 0);
+  int64_t free = numBDs - (sharedChannel ? kShimTasksInFlight - 1 : 0);
+  for (int64_t chain : peerChains)
+    free -= std::max(kShimTasksInFlight, chain);
   return std::max(kMaxInterleavedHostTransfers, free);
 }
 
