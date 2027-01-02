@@ -167,8 +167,8 @@ def variants(desc):
     two, held = caps(desc)
     if desc.window:  # every half's keys in view held (kernel), whatever its place
         nlx = desc.gms[-1] // 256
-        for lx0 in range(0, desc.window // 128 + 4):
-            kernel(desc, lx0 * 256, (lx0 + nlx) * 256, True)
+        for lx0 in range(0, min(desc.window // 128 + 4, rows // 256 - nlx + 1)):
+            kernel(desc, lx0 * 256, (lx0 + nlx) * 256, True, rt=True)
     # the causal builds' caps (and past the held keys, a streamed build's),
     # the windowed ones' (which hold their keys, SPAN, whatever the pass)
     causal = sorted({two, held} | ({rows} if rows > held else set()))
